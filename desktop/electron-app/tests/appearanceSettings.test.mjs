@@ -25,8 +25,93 @@ async function loadTsModule(relativePath) {
 const {
   ACCENT_COLOR_PRESETS,
   DEFAULT_ACCENT_COLOR,
+  LS_ACCENT_COLOR,
+  LS_CHAT_STYLE,
+  loadAccentColor,
+  saveAccentColor,
+  loadChatStyle,
+  saveChatStyle,
+  applyAccentToRoot,
   computeAccentPalette,
 } = await loadTsModule("src/lib/appearanceSettings.ts");
+
+function overrideGlobal(t, key, value) {
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, key);
+  Object.defineProperty(globalThis, key, { configurable: true, value });
+  t.after(() => {
+    if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+    else delete globalThis[key];
+  });
+}
+
+describe("chat appearance preferences", () => {
+  it("keeps the existing color independently of the style, including after reload and reset", (t) => {
+    const store = new Map([[LS_ACCENT_COLOR, "#64748B"]]);
+    overrideGlobal(t, "localStorage", {
+      getItem: (key) => store.get(key) ?? null,
+      setItem: (key, value) => store.set(key, value),
+      removeItem: (key) => store.delete(key),
+    });
+    assert.equal(loadChatStyle(), "minimal");
+    assert.equal(loadAccentColor(), "#64748b");
+
+    saveChatStyle("classic");
+    assert.equal(loadChatStyle(), "classic");
+    assert.equal(loadAccentColor(), "#64748b");
+    saveAccentColor(null);
+    assert.equal(loadAccentColor(), null);
+    assert.equal(loadChatStyle(), "classic");
+    saveAccentColor(DEFAULT_ACCENT_COLOR);
+    saveChatStyle("minimal");
+    assert.equal(loadAccentColor(), "#9b5cf6");
+    assert.equal(loadChatStyle(), "minimal");
+    store.set(LS_CHAT_STYLE, "unknown");
+    store.set(LS_ACCENT_COLOR, "invalid");
+    assert.equal(loadChatStyle(), "minimal");
+    assert.equal(loadAccentColor(), null);
+  });
+
+  it("still works with blocked storage", (t) => {
+    const blocked = () => { throw new Error("storage unavailable"); };
+    overrideGlobal(t, "localStorage", { getItem: blocked, setItem: blocked, removeItem: blocked });
+    assert.equal(loadChatStyle(), "minimal");
+    assert.equal(loadAccentColor(), null);
+    assert.doesNotThrow(() => saveChatStyle("classic"));
+    assert.doesNotThrow(() => saveAccentColor(null));
+  });
+
+  it("applies every swatch as an explicit choice and restores automatic theme values", (t) => {
+    const vars = new Map();
+    const dataset = {};
+    overrideGlobal(t, "document", {
+      documentElement: {
+        dataset,
+        style: {
+          setProperty: (name, value) => vars.set(name, value),
+          removeProperty: (name) => vars.delete(name),
+        },
+      },
+    });
+    for (const theme of ["light", "dark", "prism", "prism-light"]) {
+      for (const color of [...ACCENT_COLOR_PRESETS.map((preset) => preset.hex), "#fff0f7", "#101010"]) {
+        applyAccentToRoot(color, theme);
+        assert.equal(dataset.accentCustom, "1");
+        assert.equal(vars.get("--bg-user-bubble"), color);
+        assert.equal(vars.get("--accent-bubble"), color);
+        assert.ok(vars.get("--accent-prism-grad").includes(color));
+        assert.ok(vars.has("--fg-user-bubble"));
+      }
+      applyAccentToRoot(null, theme);
+      assert.equal(dataset.accentCustom, undefined);
+      if (theme.startsWith("prism")) {
+        assert.ok(!vars.has("--accent-prism-grad"));
+        assert.ok(!vars.has("--bg-user-bubble"));
+      } else {
+        assert.equal(vars.get("--bg-user-bubble"), theme === "light" ? "#9b5cf6" : "#8c52eb");
+      }
+    }
+  });
+});
 
 function parseHex(hex) {
   const s = hex.replace(/^#/, "");

@@ -10,6 +10,83 @@
    Accent Color & 3D Mode Controls (TitleBar Quick Controls & Settings UI)
    ============================================================================ */
 
+.cy-chat-style-picker {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 3px;
+  padding: 3px;
+  border: 1px solid var(--border-hairline);
+  border-radius: 11px;
+  background: var(--nav-hover);
+}
+
+.cy-chat-style-picker button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 32px;
+  padding-inline: 8px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  font-size: 12.5px;
+  white-space: nowrap;
+  color: var(--fg-muted);
+}
+
+.cy-chat-style-picker button:hover { color: var(--fg-primary); }
+.cy-chat-style-picker button[aria-checked="true"] {
+  color: var(--fg-primary);
+  background: var(--bg-elevated);
+  border-color: var(--accent-border);
+  box-shadow: var(--shadow-xs);
+  font-weight: 550;
+}
+
+.cy-chat-style-picker button:focus-visible,
+.cy-accent-dot:focus-visible,
+.cy-accent-dot-custom:focus-within {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.cy-chat-style-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  width: 20px;
+}
+.cy-chat-style-preview::before,
+.cy-chat-style-preview::after {
+  content: "";
+  align-self: flex-end;
+  width: 12px;
+  height: 6px;
+  border-radius: 3px;
+  background: var(--bg-user-bubble);
+  box-shadow: var(--shadow-user-bubble, none);
+}
+.cy-chat-style-preview::after {
+  align-self: flex-start;
+  width: 15px;
+  background: currentColor;
+  box-shadow: none;
+  opacity: .46;
+}
+[data-style="minimal"] .cy-chat-style-preview::after {
+  height: 2px;
+  margin-bottom: 4px;
+  box-shadow: 0 4px currentColor;
+}
+:root:not([data-accent-custom], [data-theme^="prism"]) [data-style="minimal"] .cy-chat-style-preview::before {
+  background: currentColor;
+  opacity: .72;
+}
+.cy-settings-chat-style .cy-chat-style-picker { min-width: 224px; }
+.cy-settings-accent-meta .cy-accent-automatic { font-size: 12px; color: var(--fg-muted); }
+.cy-tb-popover .cy-chat-style-picker button { padding-inline: 4px; }
+.cy-tb-popover .cy-tb-appearance-head { font-size: 12px; font-weight: 500; }
+
 .cy-tb-3d-btn {
   display: inline-flex;
   align-items: center;
@@ -71,7 +148,7 @@
 }
 
 .cy-tb-popover-theme {
-  min-width: 224px;
+  min-width: min(278px, calc(100vw - 24px));
 }
 
 .cy-tb-appearance-sec {
@@ -95,6 +172,7 @@
 
 .cy-tb-accent-swatches {
   display: flex;
+  justify-content: space-between;
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;

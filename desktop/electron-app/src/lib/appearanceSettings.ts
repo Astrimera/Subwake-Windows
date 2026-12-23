@@ -1,6 +1,27 @@
 import type { ResolvedTheme } from "../types/protocol";
 
 export const LS_ACCENT_COLOR = "subwake-accent-color";
+export const LS_CHAT_STYLE = "subwake-chat-style";
+export type ChatStyle = "minimal" | "classic";
+export const DEFAULT_CHAT_STYLE: ChatStyle = "minimal";
+
+export function loadChatStyle(): ChatStyle {
+  try {
+    const value = localStorage.getItem(LS_CHAT_STYLE);
+    return value === "classic" || value === "minimal" ? value : DEFAULT_CHAT_STYLE;
+  } catch {
+    return DEFAULT_CHAT_STYLE;
+  }
+}
+
+export function saveChatStyle(style: ChatStyle): void {
+  try {
+    localStorage.setItem(LS_CHAT_STYLE, style);
+  } catch {
+    // The selection still applies to the open window.
+  }
+}
+
 export const LS_UI_3D_MODE = "subwake-ui-3d-mode";
 export const DEFAULT_ACCENT_COLOR = "#9b5cf6";
 
@@ -40,17 +61,21 @@ export function matchingAccentPresetId(hex: string): string | null {
   return found ? found.id : null;
 }
 
-export function loadAccentColor(): string {
+// No override follows the active style. Explicitly choosing violet must still
+// tint a minimal chat, even though violet is also the default accent.
+export function loadAccentColor(): string | null {
   try {
-    return normalizeAccentHex(localStorage.getItem(LS_ACCENT_COLOR));
+    const value = localStorage.getItem(LS_ACCENT_COLOR)?.trim();
+    return value && HEX_RE.test(value) ? normalizeAccentHex(value) : null;
   } catch {
-    return DEFAULT_ACCENT_COLOR;
+    return null;
   }
 }
 
-export function saveAccentColor(hex: string): void {
+export function saveAccentColor(hex: string | null): void {
   try {
-    localStorage.setItem(LS_ACCENT_COLOR, normalizeAccentHex(hex));
+    if (hex === null) localStorage.removeItem(LS_ACCENT_COLOR);
+    else localStorage.setItem(LS_ACCENT_COLOR, normalizeAccentHex(hex));
   } catch {
     // ignore storage errors
   }
@@ -310,10 +335,10 @@ export interface DerivedAccentPalette {
  */
 export function computeAccentPalette(
   rawHex: string,
-  resolvedTheme: ResolvedTheme
+  resolvedTheme: ResolvedTheme,
+  isDefault = isDefaultAccentColor(rawHex)
 ): DerivedAccentPalette {
   const hex = normalizeAccentHex(rawHex);
-  const isDefault = hex === DEFAULT_ACCENT_COLOR;
   const isLight = resolvedTheme === "light" || resolvedTheme === "prism-light";
 
   const baseRgb = hexToRgb(hex);
@@ -449,10 +474,10 @@ const MANAGED_ACCENT_VARS = [
  * Computes and applies a complete, contrast-safe accent color palette
  * to `document.documentElement` for the active theme.
  */
-export function applyAccentToRoot(rawHex: string, resolvedTheme: ResolvedTheme): void {
+export function applyAccentToRoot(rawHex: string | null, resolvedTheme: ResolvedTheme): void {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
-  const palette = computeAccentPalette(rawHex, resolvedTheme);
+  const palette = computeAccentPalette(rawHex ?? DEFAULT_ACCENT_COLOR, resolvedTheme, rawHex === null);
   const isLight = resolvedTheme === "light" || resolvedTheme === "prism-light";
   const isPrism = resolvedTheme === "prism" || resolvedTheme === "prism-light";
 

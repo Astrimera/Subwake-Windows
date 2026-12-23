@@ -20,12 +20,7 @@ import {
   type PrismTone,
   type PrismToneConfig,
 } from "../lib/prismSettings";
-import {
-  ACCENT_COLOR_PRESETS,
-  DEFAULT_ACCENT_COLOR,
-  isDefaultAccentColor,
-  matchingAccentPresetId,
-} from "../lib/appearanceSettings";
+import { ChatAppearanceControls, type ChatAppearance } from "./ChatAppearanceControls";
 import {
   SubwakeMarkSmall,
   IconActivity,
@@ -63,8 +58,7 @@ export interface TitleBarProps extends SnowControlProps {
   themePref: ThemePreference;
   resolvedTheme: ResolvedTheme;
   onChangeTheme: (pref: ThemePreference) => void;
-  accentColor?: string;
-  onChangeAccentColor?: (hex: string) => void;
+  chatAppearance: ChatAppearance;
   ui3dMode?: boolean;
   onToggleUi3dMode?: (next?: boolean) => void;
   christmasMode: boolean;
@@ -142,8 +136,7 @@ export function TitleBar({
   themePref,
   resolvedTheme,
   onChangeTheme,
-  accentColor = DEFAULT_ACCENT_COLOR,
-  onChangeAccentColor,
+  chatAppearance,
   ui3dMode = false,
   onToggleUi3dMode,
   christmasMode,
@@ -430,7 +423,7 @@ export function TitleBar({
                   ) : (
                     <IconSun size={15} />
                   )}
-                  <span className="cy-tb-popover-label">{t("titlebar.switchTheme")}</span>
+                  <span className="cy-tb-popover-label">{t("titlebar.themeAndChat")}</span>
                   <small>{themeOptions.find(opt => opt.value === themePref)?.label}</small>
                   <IconChevronRight size={13} />
                 </button>
@@ -497,7 +490,7 @@ export function TitleBar({
                   themePref === "prism" && prismSettings && "cy-tb-popover-prism"
                 )}
                 role="menu"
-                aria-label={t("titlebar.switchTheme")}
+                aria-label={t("titlebar.themeAndChat")}
               >
                 <label className="cy-tb-christmas-toggle" title={t("settings.christmasModeDesc")}>
                   <SnowflakeIcon />
@@ -540,67 +533,7 @@ export function TitleBar({
                     </button>
                   );
                 })}
-                {onChangeAccentColor && (() => {
-                  const activePresetId = matchingAccentPresetId(accentColor);
-                  const isCustom = activePresetId === null;
-                  const isDefault = isDefaultAccentColor(accentColor);
-                  return (
-                    <div
-                      className="cy-tb-appearance-sec"
-                      onClick={(e) => e.stopPropagation()}
-                    >
-                      <div className="cy-tb-appearance-head">
-                        <span>{t("settings.accentColorLabel")}</span>
-                        {!isDefault && (
-                          <button
-                            type="button"
-                            className="cy-tb-prism-link"
-                            onClick={() => onChangeAccentColor(DEFAULT_ACCENT_COLOR)}
-                          >
-                            {t("settings.accentReset")}
-                          </button>
-                        )}
-                      </div>
-                      <div
-                        className="cy-tb-accent-swatches"
-                        role="radiogroup"
-                        aria-label={t("settings.accentColorLabel")}
-                      >
-                        {ACCENT_COLOR_PRESETS.map((preset) => {
-                          const active = activePresetId === preset.id;
-                          return (
-                            <button
-                              key={preset.id}
-                              type="button"
-                              role="radio"
-                              aria-checked={active}
-                              className={cn("cy-accent-dot", active && "is-active")}
-                              style={{ backgroundColor: preset.hex }}
-                              title={t(preset.labelKey)}
-                              aria-label={t(preset.labelKey)}
-                              onClick={() => onChangeAccentColor(preset.hex)}
-                            />
-                          );
-                        })}
-                        <label
-                          className={cn(
-                            "cy-accent-dot cy-accent-dot-custom",
-                            isCustom && "is-active"
-                          )}
-                          title={`${t("settings.accentCustom")} (${accentColor.toUpperCase()})`}
-                        >
-                          <input
-                            type="color"
-                            value={accentColor}
-                            className="cy-accent-color-input"
-                            aria-label={t("settings.accentCustom")}
-                            onChange={(e) => onChangeAccentColor(e.target.value)}
-                          />
-                        </label>
-                      </div>
-                    </div>
-                  );
-                })()}
+                <ChatAppearanceControls {...chatAppearance} compact />
                 {onToggleUi3dMode && (
                   <div
                     className="cy-tb-appearance-sec"

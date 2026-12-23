@@ -81,12 +81,7 @@ import {
   type PrismTone,
   type PrismToneConfig,
 } from "../../lib/prismSettings";
-import {
-  ACCENT_COLOR_PRESETS,
-  DEFAULT_ACCENT_COLOR,
-  isDefaultAccentColor,
-  matchingAccentPresetId,
-} from "../../lib/appearanceSettings";
+import { ChatAppearanceControls, type ChatAppearance } from "../ChatAppearanceControls";
 import {
   IconActivity,
   IconAlert,
@@ -153,8 +148,7 @@ export interface SettingsPageProps extends SnowControlProps {
   desktopUpdate?: DesktopUpdateStatus | null;
   themePref: ThemePreference;
   onChangeTheme: (theme: ThemePreference) => void;
-  accentColor?: string;
-  onChangeAccentColor?: (hex: string) => void;
+  chatAppearance: ChatAppearance;
   ui3dMode?: boolean;
   onToggleUi3dMode?: (next?: boolean) => void;
   superSmooth: boolean;
@@ -669,8 +663,7 @@ export function SettingsPage({
   desktopUpdate,
   themePref,
   onChangeTheme,
-  accentColor = DEFAULT_ACCENT_COLOR,
-  onChangeAccentColor,
+  chatAppearance,
   ui3dMode = false,
   onToggleUi3dMode,
   superSmooth,
@@ -5880,78 +5873,7 @@ export function SettingsPage({
           })()}
 
           <div className="cy-setting-list cy-settings-appearance-rows">
-            {onChangeAccentColor && (() => {
-              const activePresetId = matchingAccentPresetId(accentColor);
-              const isCustom = activePresetId === null;
-              const isDefault = isDefaultAccentColor(accentColor);
-              return (
-                <div className="cy-setting-row cy-settings-accent-row">
-                  <div className="cy-settings-accent-top">
-                    <div className="cy-setting-info">
-                      <span className="cy-setting-label">
-                        {t("settings.accentColorLabel")}
-                      </span>
-                      <span className="cy-setting-desc">
-                        {t("settings.accentColorDesc")}
-                      </span>
-                    </div>
-                    <div className="cy-settings-accent-meta">
-                      <span className="cy-settings-accent-hex-chip cy-tabular">
-                        <span className="cy-settings-accent-preview-dot" />
-                        <span>{accentColor.toUpperCase()}</span>
-                      </span>
-                      {!isDefault && (
-                        <button
-                          type="button"
-                          className="cy-btn cy-btn-ghost cy-btn-sm"
-                          onClick={() => onChangeAccentColor(DEFAULT_ACCENT_COLOR)}
-                        >
-                          <IconRefresh size={12} />
-                          <span>{t("settings.accentReset")}</span>
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                  <div
-                    className="cy-settings-accent-swatches"
-                    role="radiogroup"
-                    aria-label={t("settings.accentColorLabel")}
-                  >
-                    {ACCENT_COLOR_PRESETS.map((preset) => {
-                      const active = activePresetId === preset.id;
-                      return (
-                        <button
-                          key={preset.id}
-                          type="button"
-                          role="radio"
-                          aria-checked={active}
-                          className={cn("cy-accent-dot", active && "is-active")}
-                          style={{ backgroundColor: preset.hex }}
-                          title={t(preset.labelKey)}
-                          aria-label={t(preset.labelKey)}
-                          onClick={() => onChangeAccentColor(preset.hex)}
-                        />
-                      );
-                    })}
-                    <label
-                      className={cn(
-                        "cy-accent-dot cy-accent-dot-custom",
-                        isCustom && "is-active"
-                      )}
-                      title={`${t("settings.accentCustom")} (${accentColor.toUpperCase()})`}
-                    >
-                      <input
-                        type="color"
-                        value={accentColor}
-                        className="cy-accent-color-input"
-                        aria-label={t("settings.accentCustom")}
-                        onChange={(e) => onChangeAccentColor(e.target.value)}
-                      />
-                    </label>
-                  </div>
-                </div>
-              );
-            })()}
+            <ChatAppearanceControls {...chatAppearance} />
 
             {onToggleUi3dMode && (
               <div className="cy-setting-row">

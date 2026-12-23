@@ -187,10 +187,13 @@ import {
 import {
   applyAccentToRoot,
   loadAccentColor,
+  loadChatStyle,
   loadUi3dMode,
   normalizeAccentHex,
   saveAccentColor,
+  saveChatStyle,
   saveUi3dMode,
+  type ChatStyle,
 } from "./lib/appearanceSettings";
 import { ErrorBoundary, ToastStack, type ToastItem, type ToastTone } from "./components/ErrorBoundary";
 import { SubwakeMarkLarge, IconAlert, IconEdit, IconRefresh } from "./components/Icons";
@@ -457,7 +460,8 @@ export function App() {
   const [resolvedTheme, setResolvedTheme] = useState<ResolvedTheme>(() =>
     resolveTheme(themePref, prismSettings.tone)
   );
-  const [accentColor, setAccentColor] = useState<string>(() => loadAccentColor());
+  const [accentColor, setAccentColor] = useState(loadAccentColor);
+  const [chatStyle, setChatStyle] = useState(loadChatStyle);
   const [ui3dMode, setUi3dMode] = useState<boolean>(() => loadUi3dMode());
   const [superSmooth, setSuperSmooth] = useState(() => readStringStorage(SMOOTH_MOTION_KEY, "0") === "1");
   const onToggleSuperSmooth = useCallback((enabled: boolean) => {
@@ -548,11 +552,21 @@ export function App() {
     }));
   }, []);
 
-  const handleChangeAccentColor = useCallback((nextHex: string) => {
-    const normalized = normalizeAccentHex(nextHex);
+  const handleChangeChatStyle = useCallback((style: ChatStyle) => {
+    setChatStyle(style);
+    saveChatStyle(style);
+  }, []);
+
+  const handleChangeAccentColor = useCallback((nextHex: string | null) => {
+    const normalized = nextHex === null ? null : normalizeAccentHex(nextHex);
     setAccentColor(normalized);
     saveAccentColor(normalized);
   }, []);
+
+  const chatAppearance = useMemo(() => ({
+    chatStyle, onChangeChatStyle: handleChangeChatStyle,
+    accentColor, onChangeAccentColor: handleChangeAccentColor,
+  }), [chatStyle, handleChangeChatStyle, accentColor, handleChangeAccentColor]);
 
   const handleToggleUi3dMode = useCallback((next?: boolean) => {
     const target = next ?? !roomEnabled.current;
@@ -1098,7 +1112,7 @@ export function App() {
     };
   }, [themePref, prismSettings.tone]);
 
-  useEffect(() => {
+  React.useLayoutEffect(() => {
     applyAccentToRoot(accentColor, resolvedTheme);
   }, [accentColor, resolvedTheme]);
 
@@ -5058,8 +5072,7 @@ export function App() {
         themePref={themePref}
         resolvedTheme={resolvedTheme}
         onChangeTheme={setThemePref}
-        accentColor={accentColor}
-        onChangeAccentColor={handleChangeAccentColor}
+        chatAppearance={chatAppearance}
         ui3dMode={ui3dMode}
         onToggleUi3dMode={handleToggleUi3dMode}
         prismSettings={prismSettings}
@@ -5221,6 +5234,7 @@ export function App() {
             <div className="cy-thread-stage">
               <ErrorBoundary label="ChatWorkspace">
                 <ChatWorkspace
+                  chatStyle={activePage === "subwake" || ui3dMode ? chatStyle : undefined}
                   historyRevision={activeChat?.history_revision ?? 0}
                   onBranch={canBranch && !isQuickView ? openBranch : undefined}
                   onHistoryChange={canEditHistory ? handleHistoryChange : undefined}
@@ -5473,6 +5487,7 @@ export function App() {
               <div className="cy-quick-stage">
                 <ErrorBoundary label="QuickChatWorkspace">
                   <ChatWorkspace
+                    chatStyle={quickPageVisible ? chatStyle : undefined}
                     historyRevision={activeChat?.history_revision ?? 0}
                     onBranch={canBranch && isQuickView ? openBranch : undefined}
                     onHistoryChange={canEditHistory ? handleHistoryChange : undefined}
@@ -5754,8 +5769,7 @@ export function App() {
                     desktopUpdate={desktopUpdate}
                     themePref={themePref}
                     onChangeTheme={setThemePref}
-                    accentColor={accentColor}
-                    onChangeAccentColor={handleChangeAccentColor}
+                    chatAppearance={chatAppearance}
                     ui3dMode={ui3dMode}
                     onToggleUi3dMode={handleToggleUi3dMode}
                     prismSettings={prismSettings}

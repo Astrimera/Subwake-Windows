@@ -3,6 +3,7 @@
 .cy-app-root {
   --window-tools-w: 264px;
   --window-row: 48px;
+  --nav-current: var(--nav-selection);
   --nav-hover: color-mix(in srgb, var(--fg-primary) 5%, transparent);
   --nav-selection: color-mix(in srgb, var(--fg-primary) 9%, transparent);
   --nav-muted: color-mix(in srgb, var(--fg-primary) 63%, var(--bg-sidebar));
@@ -19,6 +20,8 @@
   --nav-muted: #a4a4a4;
   --nav-selection: rgba(255,255,255,.095);
 }
+[data-accent-custom] .cy-app-root { --nav-current: var(--accent-soft); }
+[data-accent-custom] .cy-app-root .cy-navrail .cy-navrail-btn.is-active { color: var(--accent); }
 .cy-app-root > .cy-titlebar {
   position: absolute;
   inset: 0 0 auto;
@@ -188,7 +191,7 @@
 }
 .cy-app-root .cy-navrail-btn:not(.cy-navrail-update-btn) { border-radius: 10px; }
 .cy-app-root .cy-navrail .cy-navrail-btn.is-active {
-  background: var(--nav-selection);
+  background: var(--nav-current);
   color: var(--fg-primary);
   border-color: transparent;
   box-shadow: none;
@@ -209,7 +212,7 @@
 }
 .cy-host-head { padding-right: 4px; border-radius: 8px; }
 .cy-host-head:is(:hover,:focus-within), .cy-host-session:hover:not(:disabled) { background: var(--nav-hover); }
-.cy-host-head.is-current { background: var(--nav-selection); }
+.cy-host-head.is-current { background: var(--nav-current); }
 .cy-host-toggle { flex: 1; font-weight: 450; padding: 6px 8px; min-height: var(--sidebar-target); }
 .cy-host-toggle > svg, .cy-host-session > svg { flex: none; color: var(--fg-secondary); }
 .cy-host-toggle > span, .cy-host-session > span:last-child {
@@ -285,7 +288,7 @@
   box-shadow: none;
 }
 .cy-app-root .cy-sidebar :is(.cy-sb-global-card,.cy-sb-project-card,.cy-sb-row):is(.is-active,.is-child-active) {
-  background: var(--nav-selection);
+  background: var(--nav-current);
   box-shadow: none;
 }
 .cy-app-root .cy-sidebar :is(.cy-sb-global-icon,.cy-sb-project-card-icon,.cy-sb-models-icon) {

@@ -24,11 +24,45 @@ async function loadTsModule(relativePath) {
 }
 
 const v1Adapters = await loadTsModule("src/lib/v1Adapters.ts");
-const { createTailFollower } = await loadTsModule("src/lib/chatMotion.ts");
+const { createTailFollower, switchChatStyle } = await loadTsModule("src/lib/chatMotion.ts");
 
 function readSource(relPath) {
   return fs.readFileSync(path.resolve(APP_ROOT, relPath), "utf8");
 }
+
+describe("reading position across chat styles", () => {
+  function fixture() {
+    const workspace = { dataset: { chatStyle: "minimal" } };
+    const delta = () => workspace.dataset.chatStyle === "classic" ? 150 : 0;
+    const viewport = {
+      clientHeight: 600, scrollTop: 700,
+      get scrollHeight() { return 2400 + delta(); },
+      classList: { contains: () => false },
+      getBoundingClientRect: () => ({ top: 50 }),
+      querySelectorAll: () => [0, 1, 2].map((index) => ({
+        getBoundingClientRect: () => {
+          const top = 40 + index * (210 + delta()) - (viewport.scrollTop - 700);
+          return { top, bottom: top + 195 };
+        },
+      })),
+    };
+    return { workspace, viewport };
+  }
+
+  it("preserves the visible block while reading history, including a round trip", () => {
+    const { workspace, viewport } = fixture();
+    switchChatStyle(workspace, viewport, "classic", false);
+    assert.equal(viewport.scrollTop, 850);
+    switchChatStyle(workspace, viewport, "minimal", false);
+    assert.equal(viewport.scrollTop, 700);
+  });
+
+  it("goes to the new end immediately when following the latest message", () => {
+    const { workspace, viewport } = fixture();
+    switchChatStyle(workspace, viewport, "classic", true);
+    assert.equal(viewport.scrollTop, viewport.scrollHeight);
+  });
+});
 
 describe("chat tail motion", () => {
   function fixture() {

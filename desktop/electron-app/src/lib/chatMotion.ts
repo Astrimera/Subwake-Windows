@@ -1,4 +1,33 @@
+import type { ChatStyle } from "./appearanceSettings";
+
 type Viewport = Pick<HTMLElement, "clientHeight" | "scrollHeight" | "scrollTop">;
+
+// Reflow only on a user-initiated switch. Preserve the middle visible block
+// rather than a pixel offset, which changes when earlier replies wrap.
+export function switchChatStyle(
+  workspace: HTMLElement,
+  viewport: HTMLElement,
+  style: ChatStyle,
+  followTail: boolean,
+) {
+  if (!workspace.dataset.chatStyle || !viewport.clientHeight || viewport.classList.contains("is-empty")) {
+    workspace.dataset.chatStyle = style;
+    return;
+  }
+  if (followTail) {
+    workspace.dataset.chatStyle = style;
+    viewport.scrollTop = viewport.scrollHeight;
+    return;
+  }
+  const middle = viewport.getBoundingClientRect().top + viewport.clientHeight / 2;
+  const blocks = viewport.querySelectorAll<HTMLElement>("[data-block-id]");
+  const anchor = Array.from(blocks).find((block) => block.getBoundingClientRect().bottom >= middle);
+  const oldTop = anchor?.getBoundingClientRect().top;
+  workspace.dataset.chatStyle = style;
+  if (anchor && oldTop !== undefined) {
+    viewport.scrollTop += anchor.getBoundingClientRect().top - oldTop;
+  }
+}
 type Clock = Pick<Window, "requestAnimationFrame" | "cancelAnimationFrame" | "performance">;
 
 // Follow the live bottom, including new lines that arrive mid-scroll. Decaying

@@ -1,16 +1,13 @@
 /* Keep the reading column and the editor on the same axis. */
 .cy-chat-workspace.cy-chat-bubbles {
-  --reading-width: min(var(--chat-max-w), 756px);
   --composer-paper: var(--bg-surface);
   --composer-ink: var(--fg-primary);
   --composer-line: color-mix(in srgb, var(--fg-primary) 16%, transparent);
   --composer-shadow: 0 2px 6px #0000000a, 0 5px 20px #00000005;
-  --message-paper: var(--bg-surface);
 }
 [data-theme="light"] .cy-app-root .cy-chat-workspace.cy-chat-bubbles {
   --message-paper: #f2f2f2;
   --composer-ink: #202020;
-  background: var(--bg-main);
 }
 [data-theme="prism-light"] .cy-app-root .cy-chat-workspace.cy-chat-bubbles {
   --composer-paper: color-mix(in srgb, var(--bg-surface) 90%, white);
@@ -27,20 +24,26 @@
   --composer-line: #ffffff21;
   --composer-shadow: 0 3px 14px #0000001c;
   --fg-secondary: #bbbbbb;
+}
+/* Classic uses the original bubble surfaces, spacing and column in chat.css.
+   The composer controls and the window header are shared by both styles. */
+:root:not([data-theme^="prism"]) .cy-app-root .cy-chat-workspace.cy-chat-bubbles[data-chat-style="minimal"] {
   background: var(--bg-main);
 }
-.cy-chat-workspace.cy-chat-bubbles .cy-chat-stream,
-.cy-chat-workspace.cy-chat-bubbles .cy-composer-dock-inner { max-width: var(--reading-width); }
+.cy-app-root .cy-chat-bubbles[data-chat-style="minimal"] :is(.cy-chat-stream, .cy-composer-dock-inner) {
+  max-width: min(var(--chat-max-w), 756px);
+}
+.cy-app-root .cy-chat-bubbles[data-chat-style="minimal"] .cy-chat-stream { gap: 20px; }
+:root[data-density] .cy-app-root .cy-chat-bubbles .cy-chat-stream { gap: var(--chat-msg-gap); }
 .cy-app-root .cy-chat-bubbles .cy-composer-dock {
   background: transparent;
   padding: 8px clamp(14px, 2.2vw, 26px) 22px;
 }
-.cy-app-root .cy-chat-bubbles .cy-chat-scroll { padding-inline: clamp(14px, 2.2vw, 26px); scrollbar-gutter: auto; }
+.cy-app-root .cy-chat-bubbles[data-chat-style="minimal"] .cy-chat-scroll { padding-inline: clamp(14px, 2.2vw, 26px); scrollbar-gutter: auto; }
 .cy-app-root .cy-chat-workspace.has-codex-header .cy-chat-scroll {
   mask-image: linear-gradient(transparent 33px, #000 62px);
 }
 .cy-app-root .cy-chat-workspace.has-codex-header .cy-chat-banners + .cy-chat-scroll-wrap .cy-chat-scroll { mask-image: none; }
-.cy-app-root .cy-chat-bubbles .cy-chat-stream { gap: 20px; }
 .cy-app-root .cy-chat-workspace.is-starting-chat::after {
   content: "";
   flex: 1.18 1 0;
@@ -68,20 +71,25 @@
 }
 .cy-draft-action:hover { background: var(--nav-hover); color: var(--fg-primary); }
 .cy-chat-workspace.is-starting-chat:has(.cy-attachments, .cy-composer-voice-bar) .cy-draft-heading { display: none; }
-.cy-app-root .cy-chat-workspace.cy-chat-bubbles .cy-msg-row .cy-msg-assistant-bubble {
+.cy-app-root .cy-chat-bubbles[data-chat-style="minimal"] .cy-msg-row .cy-msg-assistant-bubble {
   padding: 2px 0;
   border: none;
   border-radius: 0;
   background: transparent;
   box-shadow: none;
+  backdrop-filter: none;
 }
-:root:not([data-theme^="prism"]) .cy-app-root .cy-chat-bubbles .cy-msg-row .cy-msg-user-bubble {
+.cy-app-root .cy-chat-bubbles[data-chat-style="minimal"] .cy-msg-assistant-bubble::after { content: none; }
+:root:not([data-theme^="prism"]) .cy-app-root .cy-chat-bubbles[data-chat-style="minimal"] .cy-msg-user-bubble {
   padding: 10px 16px;
+  border-radius: 18px;
+}
+/* Only an automatic, non-Prism minimal chat has monochrome message surfaces.
+   Explicit colors inherit the shared palette, including contrast and hover states. */
+:root:not([data-theme^="prism"], [data-accent-custom]) .cy-app-root .cy-chat-bubbles[data-chat-style="minimal"] .cy-msg-row .cy-msg-user-bubble {
   background: var(--message-paper);
   color: var(--fg-primary);
   box-shadow: none;
-  border: 0;
-  border-radius: 18px;
 }
 .cy-app-root .cy-chat-workspace .cy-composer-shell.is-dot {
   container: editor / inline-size;
@@ -212,15 +220,20 @@
   height: 32px;
   flex: none;
   border-radius: 50%;
+}
+:root:not([data-theme^="prism"], [data-accent-custom]) .cy-app-root .cy-chat-bubbles[data-chat-style="minimal"] .is-dot-controls .cy-composer-dot-send,
+.cy-app-root .is-dot-controls .cy-composer-dot-stop {
   background: var(--composer-ink);
   color: var(--composer-paper);
   border: 0;
   box-shadow: none;
 }
-.cy-app-root .is-dot-controls .cy-composer-dot-send:disabled { opacity: .26; }
-.cy-app-root .cy-chat-workspace .is-dot-controls .cy-composer-send.cy-composer-dot-send.is-ready:hover:not(:disabled), .cy-app-root .is-dot-controls .cy-composer-dot-stop:hover {
+:root:not([data-theme^="prism"], [data-accent-custom]) .cy-app-root .cy-chat-bubbles[data-chat-style="minimal"] .is-dot-controls .cy-composer-dot-send:disabled { opacity: .26; }
+:root:not([data-theme^="prism"], [data-accent-custom]) .cy-app-root .cy-chat-bubbles[data-chat-style="minimal"] .is-dot-controls .cy-composer-dot-send.is-ready:hover:not(:disabled),
+.cy-app-root .is-dot-controls .cy-composer-dot-stop:hover {
   background: color-mix(in srgb, var(--composer-ink) 86%, var(--composer-paper));
-  color: var(--composer-paper); box-shadow: none;
+  color: var(--composer-paper);
+  box-shadow: none;
 }
 .cy-app-root .is-dot-controls .cy-persistent-toggle.is-active { background: var(--nav-hover); color: var(--fg-primary); }
 .cy-app-root .is-dot-controls .cy-persistent-toggle.is-active svg { color: var(--accent); }

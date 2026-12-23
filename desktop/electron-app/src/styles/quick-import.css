@@ -136,7 +136,7 @@
   background: var(--nav-row, transparent);
 }
 .cy-quick-item:is(:hover, :focus-within) { --nav-row: var(--nav-hover); }
-.cy-quick-item.is-selected { --nav-row: var(--nav-selection); }
+.cy-quick-item.is-selected { --nav-row: var(--nav-current); }
 .cy-quick-item.is-selected .cy-quick-item-title { font-weight: 550; }
 .cy-quick-item-title, .cy-quick-reset span {
   min-width: 0;

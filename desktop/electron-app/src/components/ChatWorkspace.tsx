@@ -1,5 +1,6 @@
 import { useChatSearch } from "./useChatSearch";
-import { createTailFollower } from "../lib/chatMotion";
+import { createTailFollower, switchChatStyle } from "../lib/chatMotion";
+import type { ChatStyle } from "../lib/appearanceSettings";
 import { useSmoothPresence } from "../lib/useRoomDisclosure";
 import type { ChatModelDefault, ComposerModel } from "../lib/modelSelection";
 import { ReminderCard, type ReminderControls } from "./ReminderCards";
@@ -130,6 +131,7 @@ export interface ChatHierarchyNav {
 }
 
 export interface ChatWorkspaceProps {
+  chatStyle?: ChatStyle;
   shortcutsEnabled?: boolean;
   pendingRead?: { chatId: string; through: number; add: (id: string, through: number) => void };
   onBranch?: (message: CoordinatorMessage) => void;
@@ -415,6 +417,7 @@ const MessageReceiptRow = React.memo(function MessageReceiptRow({
 });
 
 export function ChatWorkspace({
+  chatStyle,
   shortcutsEnabled = true,
   pendingRead,
   onBranch,
@@ -562,6 +565,7 @@ export function ChatWorkspace({
     nonce: number;
   } | null>(null);
 
+  const workspaceRef = useRef<HTMLElement | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const streamRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
@@ -1003,6 +1007,15 @@ export function ChatWorkspace({
     () => window.matchMedia("(prefers-reduced-motion: reduce)").matches,
   ));
   const cancelAutoScrollGuard = tailFollower.cancel;
+
+  // Defer changes in hidden, keep-alive panes until their reading position is measurable.
+  useLayoutEffect(() => {
+    const workspace = workspaceRef.current;
+    const viewport = scrollRef.current;
+    if (!chatStyle || !workspace || !viewport || workspace.dataset.chatStyle === chatStyle) return;
+    cancelAutoScrollGuard();
+    switchChatStyle(workspace, viewport, chatStyle, stickToBottomRef.current && !loadingOlderRef.current);
+  }, [chatStyle, cancelAutoScrollGuard]);
 
   useEffect(() => cancelAutoScrollGuard, [cancelAutoScrollGuard]);
 
@@ -1816,6 +1829,7 @@ export function ChatWorkspace({
 
   return (
     <main
+      ref={workspaceRef}
       className={cn(
         "cy-chat-workspace",
         "cy-chat-bubbles",
