@@ -2,8 +2,9 @@
 globalThis.CodeYCustomModels = globalThis.CodeYCustomModels || (() => {
   const components = new WeakMap();
   const request = (path, body) => window.codeyBridge.request({ path, body });
+  const levels = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
   const blank = { name: "", model: "", url: "", protocol: "", api_key: "", context_window: "32768",
-    input_price: "", output_price: "", efforts: [], vision: false };
+    input_price: "", output_price: "", efforts: [...levels], vision: false };
   const providers = [
     ["OpenAI", "https://api.openai.com/v1", "responses"],
     ["Anthropic", "https://api.anthropic.com/v1", "chat_completions"],
@@ -20,7 +21,6 @@ globalThis.CodeYCustomModels = globalThis.CodeYCustomModels || (() => {
     ["OpenRouter", "https://openrouter.ai/api/v1", "chat_completions"],
     ["Together AI", "https://api.together.xyz/v1", "chat_completions"],
   ];
-  const levels = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
   const emptyPreferences = [null, null, null, null, null];
 
   function settingsComponent(requireNative) {

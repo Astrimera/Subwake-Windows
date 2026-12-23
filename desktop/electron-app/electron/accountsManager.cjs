@@ -15,6 +15,15 @@ const DEFAULT_LOGIN_EXPIRY_MS = 10 * 60 * 1000;
 const MAX_ACCOUNTS = 200;
 const MAX_AUTH_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_LABEL_LEN = 120;
+const DEFAULT_REASONING_EFFORTS = Object.freeze([
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+]);
 
 const PROVIDER_PRESETS = Object.freeze({
   chatgpt: Object.freeze({
@@ -2157,6 +2166,8 @@ class AccountsManager {
         connectPayload.efforts = input.efforts.filter(
           (e) => typeof e === "string" && e.trim().length > 0
         );
+      } else {
+        connectPayload.efforts = [...DEFAULT_REASONING_EFFORTS];
       }
       if (typeof input.vision === "boolean") {
         connectPayload.vision = input.vision;

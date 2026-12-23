@@ -4,6 +4,19 @@ use crate::types::nonempty;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 
+/// Standard seven-level reasoning capability set used for newly imported API
+/// models when the provider does not advertise a list.
+pub const DEFAULT_REASONING_EFFORTS: [&str; 7] = [
+    "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+];
+
+pub fn default_reasoning_efforts() -> Vec<String> {
+    DEFAULT_REASONING_EFFORTS
+        .iter()
+        .map(|value| (*value).to_owned())
+        .collect()
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Wire {
