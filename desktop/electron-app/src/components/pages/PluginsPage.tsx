@@ -1,3 +1,4 @@
+import { PageSearch } from "./PageSearch";
 import { useDeleteConfirmation } from "./useDeleteConfirmation";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
@@ -26,7 +27,6 @@ import {
   IconPlug,
   IconPuzzle,
   IconRefresh,
-  IconSearch,
   IconShield,
   IconSparkles,
   IconTerminal,
@@ -490,29 +490,7 @@ export function PluginsPage({
 
         {/* Search & Summary Strip */}
         <div className="cy-eco-toolbar">
-          <div className="cy-eco-search-wrap">
-            <span className="cy-eco-search-icon" aria-hidden="true">
-              <IconSearch size={14} />
-            </span>
-            <input
-              type="text"
-              className="cy-eco-search-input"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder={t("plugins.searchPlaceholder")}
-              aria-label={t("plugins.searchPlaceholder")}
-            />
-            {searchQuery ? (
-              <button
-                type="button"
-                className="cy-eco-search-clear"
-                aria-label={t("app.close")}
-                onClick={() => setSearchQuery("")}
-              >
-                <IconX size={12} />
-              </button>
-            ) : null}
-          </div>
+          <PageSearch value={searchQuery} onChange={setSearchQuery} placeholder={t("plugins.searchPlaceholder")} />
 
           <div className="cy-mcp-inspector-meta">
             <span className="cy-eco-chip cy-eco-chip-mint">

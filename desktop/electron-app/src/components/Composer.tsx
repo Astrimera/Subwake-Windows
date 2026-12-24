@@ -1746,7 +1746,7 @@ function DraftComposer({
         aria-haspopup="listbox"
         aria-expanded={openMenu === "model"}
         onClick={() => toggleMenu("model")}
-        title={selectionTitle}
+        title={selectionTitle} aria-label={t("inspector.modelLabel") + " · " + activeModelLabel}
       >
         <IconCpu size={13} />
         <span className="cy-composer-trigger-label">
@@ -1904,7 +1904,7 @@ function DraftComposer({
         >
           <IconSparkles size={13} />
           <span className="cy-composer-trigger-label">
-            {effortText}
+            {isDot && <span className="cy-effort-caption">{t("v1.effortShort")} </span>}{effortText}
           </span>
           <IconChevronDown size={12} className="cy-composer-trigger-caret" />
         </button>
@@ -1985,6 +1985,7 @@ function DraftComposer({
         aria-haspopup="menu"
         aria-expanded={openMenu === "permissions"}
         onClick={() => toggleMenu("permissions")}
+        aria-label={permissionLabel + " · " + activeSandboxLabel}
         title={permTriggerTooltip}
       >
         <IconShield size={13} />
@@ -2485,6 +2486,7 @@ function DraftComposer({
         disabled={disabled} onClick={() => toggleMenu("options")}
         aria-haspopup="dialog" aria-expanded={openMenu === morePanel} aria-label={t("v1.quickMenu")}>
         {canSetSpeed && activeChatgptSpeedTier ? <IconZap size={16} /> : <IconSliders size={16} />}
+        <span className="cy-options-caption">{canSetSpeed && activeChatgptSpeedTier ? activeSpeedTierLabel : t("v1.optionsShort")}</span>
         {devModeEnabled && injectionSummary.activeCount > 0 && <span className="cy-options-indicator" />}
       </button>
       {paintedMenu === "options" && (
@@ -2661,7 +2663,7 @@ function DraftComposer({
 
       {showNewChatBanner && newChatTarget ? (
         onChangeNewChatTarget ? (
-          <div className="cy-composer-banner cy-composer-banner-wrap" data-cy-popover="target">
+          <div className="cy-composer-banner cy-composer-banner-wrap" data-assigned={newChatTarget.kind === "project" || undefined} data-cy-popover="target">
             <button
               type="button"
               className={cn(
@@ -2922,7 +2924,13 @@ function DraftComposer({
           </button>}
         </div>
       )}
-      <div className={cn("cy-composer-input-row", isDot && "is-dot-row")}>
+      <div className={cn("cy-composer-input-row", isDot && "is-dot-row")}
+        onMouseDown={event => {
+          if (event.target === event.currentTarget && event.button === 0) {
+            event.preventDefault();
+            textareaRef.current?.focus();
+          }
+        }}>
         <textarea
           ref={textareaRef}
           data-draft-key={draftKey}
@@ -3049,9 +3057,13 @@ function DraftComposer({
             </>
           ) : null}
 
-          {isDot && !desktopBound && permissionControl}
           {harnessControl}
-          {isDot ? moreControl : (
+          {isDot ? (
+            <>
+              {modelControl}
+              {effortControl}
+            </>
+          ) : (
             <>
               {modelControl}
               {desktopBound && activeCliWorker ? (
@@ -3164,8 +3176,8 @@ function DraftComposer({
                   key={activeCliWorker.id + ":" + activeCliWorker.command + ":" + contextChatId} />
               )}
 
-              {modelControl}
-              {effortControl}
+              {!desktopBound && permissionControl}
+              {moreControl}
               <button
                 type="button"
                 className={cn(

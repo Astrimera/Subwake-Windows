@@ -3,12 +3,13 @@ import { createPortal } from "react-dom";
 import { useI18n } from "../i18n";
 import { cn } from "../lib/format";
 
-type ChatMenuAction = {
+export type ChatMenuAction = {
   id: string;
   icon: React.ReactNode;
   label: string;
   run: () => void;
   dividerBefore?: boolean;
+  danger?: boolean;
 };
 
 interface Props {
@@ -18,10 +19,12 @@ interface Props {
   onClose: () => void;
   actions: ChatMenuAction[];
   trigger?: HTMLElement;
+  popoverOwner?: string;
+  label?: string;
 }
 
 /** All chat menus render outside the scroll container, including the first and last rows. */
-export function ChatActionMenu({ x, y, alignRight, actions, onClose, trigger }: Props) {
+export function ChatActionMenu({ x, y, alignRight, actions, onClose, trigger, popoverOwner, label }: Props) {
   const { t } = useI18n();
   const menuRef = useRef<HTMLDivElement>(null);
   const [coords, setCoords] = useState<{ left: number; top: number; ready: boolean }>({
@@ -72,7 +75,7 @@ export function ChatActionMenu({ x, y, alignRight, actions, onClose, trigger }: 
         onClose();
         return;
       }
-      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      if (["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) {
         const items = menuRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]');
         if (!items || items.length === 0) return;
         e.preventDefault();
@@ -81,15 +84,17 @@ export function ChatActionMenu({ x, y, alignRight, actions, onClose, trigger }: 
         const delta = e.key === "ArrowDown" ? 1 : -1;
         const nextIdx =
           current === -1 ? (delta > 0 ? 0 : list.length - 1) : (current + delta + list.length) % list.length;
-        list[nextIdx]?.focus();
+        const target = e.key === "Home" ? 0 : e.key === "End" ? list.length - 1 : nextIdx;
+        list[target]?.focus();
       }
     };
     const onResize = () => onClose();
     const onBlur = () => onClose();
     const onScroll = (e: Event) => {
-      if (menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) {
-        return;
-      }
+      if (!(e.target instanceof Node) || menuRef.current?.contains(e.target)) return;
+      // A streaming reply, a resize or a background panel can scroll without
+      // moving the menu's anchor. Dismiss only when the anchor itself moves.
+      if (trigger?.isConnected && !e.target.contains(trigger)) return;
       onClose();
     };
 
@@ -110,10 +115,11 @@ export function ChatActionMenu({ x, y, alignRight, actions, onClose, trigger }: 
   return createPortal(
     <div
       ref={menuRef}
+      data-cy-popover={popoverOwner}
       className={cn("cy-ctx-menu cy-context-menu cy-chat-actions", coords.ready && "is-ready")}
       style={{ left: `${coords.left}px`, top: `${coords.top}px` }}
       role="menu"
-      aria-label={t("sidebar.chatActions")}
+      aria-label={label ?? t("sidebar.chatActions")}
     >
       {actions.map((action) => (
         <React.Fragment key={action.id}>
@@ -121,9 +127,10 @@ export function ChatActionMenu({ x, y, alignRight, actions, onClose, trigger }: 
           <button
             type="button"
             role="menuitem"
-            className="cy-ctx-item"
+            className={cn("cy-ctx-item", action.danger && "is-danger")}
             data-action={action.id}
             onClick={() => {
+              trigger?.focus({ preventScroll: true });
               onClose();
               action.run();
             }}

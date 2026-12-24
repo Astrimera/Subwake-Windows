@@ -1,3 +1,4 @@
+import { PageSearch } from "./PageSearch";
 import { useDeleteConfirmation } from "./useDeleteConfirmation";
 import { parseMcpMapping, validEnvName } from "../../lib/mcpMapping";
 import { formatCommandArgs, parseCommandArgs } from "../../lib/commandArgs";
@@ -30,7 +31,6 @@ import {
   IconPlug,
   IconPlus,
   IconRefresh,
-  IconSearch,
   IconShield,
   IconTerminal,
   IconTrash,
@@ -856,29 +856,7 @@ export function McpPage({
 
         {/* Search & Summary Strip */}
         <div className="cy-eco-toolbar">
-          <div className="cy-eco-search-wrap">
-            <span className="cy-eco-search-icon" aria-hidden="true">
-              <IconSearch size={14} />
-            </span>
-            <input
-              type="text"
-              className="cy-eco-search-input"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder={t("mcp.searchPlaceholder")}
-              aria-label={t("mcp.searchPlaceholder")}
-            />
-            {searchQuery ? (
-              <button
-                type="button"
-                className="cy-eco-search-clear"
-                aria-label={t("app.close")}
-                onClick={() => setSearchQuery("")}
-              >
-                <IconX size={12} />
-              </button>
-            ) : null}
-          </div>
+          <PageSearch value={searchQuery} onChange={setSearchQuery} placeholder={t("mcp.searchPlaceholder")} />
 
           <div className="cy-mcp-inspector-meta">
             <span className="cy-eco-chip cy-eco-chip-mint">
@@ -1300,7 +1278,7 @@ export function McpPage({
       ) : null}
 
       {/* Master-Detail Workspace */}
-      <div className="cy-mcp-workspace">
+      <div className="cy-mcp-workspace" data-empty={!filteredServers.length || undefined}>
         {/* Left Server Rail */}
         <aside className="cy-mcp-list-pane" aria-label={t("mcp.title")}>
           {loading && servers.length === 0 ? (
@@ -1317,12 +1295,25 @@ export function McpPage({
               <div className="cy-eco-empty-icon">
                 <IconPlug size={22} />
               </div>
-              <p className="cy-eco-empty-text">{t(servers.length ? "mcp.noMatches" : "mcp.noServers")}</p>
-              {servers.length > 0 && (
+              <p className="cy-eco-empty-text">{t(searchQuery.trim() ? "mcp.noMatches" : "mcp.emptyTitle")}</p>
+              {searchQuery.trim() ? (
                 <button type="button" className="cy-btn cy-btn-sm" onClick={() => setSearchQuery("")}>
                   {t("common.clear")}
                 </button>
-              )}
+              ) : !addFormOpen && !pendingImport ? (
+                <>
+                  <p className="cy-library-tip">{t("mcp.getStarted")}</p>
+                  <div className="cy-library-buttons">
+                    <button type="button" className="cy-btn cy-btn-mint cy-btn-sm" onClick={() => setAddFormOpen(true)}>
+                      <IconPlus size={14} />{t("v1.extAddMcp")}
+                    </button>
+                    <button type="button" className="cy-btn cy-btn-sm" disabled={importingPreview || committingImport}
+                      onClick={() => void handleStartMcpJsonImport()}>
+                      <IconDownload size={14} />{t("v1.extImportMcp")}
+                    </button>
+                  </div>
+                </>
+              ) : null}
             </div>
           ) : (
             filteredServers.map((entry) => {

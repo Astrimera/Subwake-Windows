@@ -1,14 +1,13 @@
-import { ChatActionMenu } from "./ChatActionMenu";
-import { AgentFolders } from "./ConnectedChats";
+import { SidebarSearch } from "./SidebarSearch";
+import { ChatActionMenu, type ChatMenuAction } from "./ChatActionMenu";
+import { AgentFolders, useMatchingHosts } from "./ConnectedChats";
 import React, {
   useCallback,
   useEffect,
-  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
-import { createPortal } from "react-dom";
 import type {
   LocalProject,
   ModelConnections,
@@ -50,7 +49,6 @@ import {
   IconMore,
   IconPin,
   IconPlus,
-  IconSearch,
   IconSummary,
   IconTerminal,
   IconMonitor,
@@ -218,6 +216,7 @@ function getSessionStatusDisplay(session: SessionSummary): {
 }
 
 interface SessionContextMenuProps {
+  trigger?: HTMLElement;
   session: SessionSummary;
   x: number;
   y: number;
@@ -230,6 +229,7 @@ interface SessionContextMenuProps {
 }
 
 function SessionContextMenu({
+  trigger,
   session,
   x,
   y,
@@ -275,10 +275,11 @@ function SessionContextMenu({
     }] : []),
   ];
 
-  return <ChatActionMenu x={x} y={y} alignRight={alignRight} onClose={onClose} actions={actions} />;
+  return <ChatActionMenu trigger={trigger} popoverOwner="sidebar" x={x} y={y} alignRight={alignRight} onClose={onClose} actions={actions} />;
 }
 
 interface ProjectContextMenuProps {
+  trigger?: HTMLElement;
   onOpenGoals?: (projectId: string) => void;
   onGoalChat?: (projectId: string) => void;
   group: ProjectGroup;
@@ -302,6 +303,7 @@ interface ProjectContextMenuProps {
 }
 
 function ProjectContextMenu({
+  trigger,
   onOpenGoals,
   onGoalChat,
   group,
@@ -324,97 +326,7 @@ function ProjectContextMenu({
   onCancelSessionRun,
 }: ProjectContextMenuProps) {
   const { t, locale } = useI18n();
-  const menuRef = useRef<HTMLDivElement>(null);
-  const [coords, setCoords] = useState<{ left: number; top: number; ready: boolean }>({
-    left: x,
-    top: y,
-    ready: false,
-  });
-
-  useLayoutEffect(() => {
-    const el = menuRef.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const pad = 8;
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-
-    let left = alignRight ? x - rect.width : x;
-    if (left + rect.width > vw - pad) {
-      left = vw - rect.width - pad;
-    }
-    if (left < pad) left = pad;
-
-    let top = y;
-    if (top + rect.height > vh - pad) {
-      top = Math.max(pad, y - rect.height - 4);
-    }
-    if (top < pad) top = pad;
-
-    setCoords({ left, top, ready: true });
-  }, [x, y, alignRight, group.id]);
-
-  useEffect(() => {
-    const onPointerDown = (e: PointerEvent) => {
-      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
-        onClose();
-      }
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        onClose();
-        return;
-      }
-      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
-        const items = menuRef.current?.querySelectorAll<HTMLButtonElement>(
-          '[role="menuitem"]'
-        );
-        if (!items || items.length === 0) return;
-        e.preventDefault();
-        const list = Array.from(items);
-        const current = list.indexOf(document.activeElement as HTMLButtonElement);
-        const delta = e.key === "ArrowDown" ? 1 : -1;
-        const nextIdx =
-          current === -1
-            ? delta > 0
-              ? 0
-              : list.length - 1
-            : (current + delta + list.length) % list.length;
-        list[nextIdx]?.focus();
-      }
-    };
-    const onScroll = (e: Event) => {
-      if (menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) {
-        return;
-      }
-      onClose();
-    };
-    const onResize = () => onClose();
-    const onBlur = () => onClose();
-
-    window.addEventListener("pointerdown", onPointerDown, true);
-    window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("scroll", onScroll, true);
-    window.addEventListener("resize", onResize);
-    window.addEventListener("blur", onBlur);
-    return () => {
-      window.removeEventListener("pointerdown", onPointerDown, true);
-      window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("scroll", onScroll, true);
-      window.removeEventListener("resize", onResize);
-      window.removeEventListener("blur", onBlur);
-    };
-  }, [onClose]);
-
-  const managerActions: Array<{
-    id: string;
-    icon: React.ReactNode;
-    label: string;
-    run: () => void;
-    dividerBefore?: boolean;
-    danger?: boolean;
-  }> =
+  const managerActions: ChatMenuAction[] =
     singleProjectManager && managerSession
       ? [
           ...(onTogglePin
@@ -471,14 +383,7 @@ function ProjectContextMenu({
           },
         ];
 
-  const actions: Array<{
-    id: string;
-    icon: React.ReactNode;
-    label: string;
-    run: () => void;
-    dividerBefore?: boolean;
-    danger?: boolean;
-  }> = [
+  const actions: ChatMenuAction[] = [
     ...managerActions,
     ...(project && onGoalChat ? [{
       id: "project-goal-chat",
@@ -547,35 +452,11 @@ function ProjectContextMenu({
       : []),
   ];
 
-  return createPortal(
-    <div
-      ref={menuRef}
-      className={cn("cy-ctx-menu cy-context-menu", coords.ready && "is-ready")}
-      style={{ left: `${coords.left}px`, top: `${coords.top}px` }}
-      role="menu"
-      aria-label={t("sidebar.projectActions")}
-    >
-      {actions.map((action) => (
-        <React.Fragment key={action.id}>
-          {action.dividerBefore && <div className="cy-ctx-divider" role="separator" />}
-          <button
-            type="button"
-            role="menuitem"
-            className={cn("cy-ctx-item", action.danger && "is-danger")}
-            onClick={() => {
-              onClose();
-              action.run();
-            }}
-          >
-            <span className="cy-ctx-icon" aria-hidden="true">
-              {action.icon}
-            </span>
-            <span className="cy-ctx-label">{action.label}</span>
-          </button>
-        </React.Fragment>
-      ))}
-    </div>,
-    document.body
+  return (
+    <ChatActionMenu
+      trigger={trigger} popoverOwner="sidebar" label={t("sidebar.projectActions")}
+      x={x} y={y} alignRight={alignRight} actions={actions} onClose={onClose}
+    />
   );
 }
 
@@ -627,19 +508,7 @@ export function Sidebar({
   const [menuState, setMenuState] = useState<ContextMenuState | null>(null);
   const [projectMenuState, setProjectMenuState] =
     useState<ProjectContextMenuState | null>(null);
-  const filterInputRef = useRef<HTMLInputElement>(null);
-
-  const hasActiveFilter =
-    filterQuery.trim().length > 0 || statusFilter !== "all";
-  const isFiltering = hasActiveFilter;
-
-  useEffect(() => {
-    if (!filterOpen) return;
-    const frame = window.requestAnimationFrame(() => {
-      filterInputRef.current?.focus();
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, [filterOpen]);
+  const isFiltering = filterQuery.trim().length > 0 || statusFilter !== "all";
 
   useEffect(() => {
     if (!open) {
@@ -831,6 +700,12 @@ export function Sidebar({
     [projects]
   );
 
+  const menuOpener = useRef<HTMLElement | null>(null);
+  const rememberOpener = (event: React.MouseEvent) => {
+    menuOpener.current = (event.target as Element).closest<HTMLElement>("button")
+      ?? event.currentTarget.querySelector<HTMLElement>("button");
+  };
+
   const openMenuAtPoint = useCallback(
     (session: SessionSummary, x: number, y: number, alignRight = false) => {
       setProjectMenuState(null);
@@ -853,6 +728,7 @@ export function Sidebar({
         return;
       }
       const rect = e.currentTarget.getBoundingClientRect();
+      rememberOpener(e);
       openMenuAtPoint(session, rect.right, rect.bottom + 4, true);
     },
     [menuState?.sessionId, openMenuAtPoint]
@@ -862,6 +738,7 @@ export function Sidebar({
     (e: React.MouseEvent, session: SessionSummary) => {
       e.preventDefault();
       e.stopPropagation();
+      rememberOpener(e);
       openMenuAtPoint(session, e.clientX, e.clientY, false);
     },
     [openMenuAtPoint]
@@ -888,6 +765,7 @@ export function Sidebar({
         return;
       }
       const rect = e.currentTarget.getBoundingClientRect();
+      rememberOpener(e);
       openProjectMenuAtPoint(group, rect.right, rect.bottom + 4, true);
     },
     [openProjectMenuAtPoint, projectMenuState?.group.id]
@@ -897,6 +775,7 @@ export function Sidebar({
     (e: React.MouseEvent, group: ProjectGroup) => {
       e.preventDefault();
       e.stopPropagation();
+      rememberOpener(e);
       openProjectMenuAtPoint(group, e.clientX, e.clientY, false);
     },
     [openProjectMenuAtPoint]
@@ -969,14 +848,15 @@ export function Sidebar({
   const cliOpen = isFiltering || !collapsed["section:cli"];
 
   const enabledCliCount = (cliWorkers || []).filter((w) => w.enabled).length;
-  const showCliSection = cliSessions.length > 0 || (enabledCliCount > 0 && !isFiltering);
+  const connected = useMatchingHosts(cliSessions, filterQuery, statusFilter);
+  const chatCount = connected.count + cliSessions.length + groups.loose.length;
+  const showCliSection = connected.count > 0 || cliSessions.length > 0 || (enabledCliCount > 0 && !isFiltering);
   const showLooseSection =
     groups.loose.length > 0 || newTarget?.kind === "loose";
   const hasAnyFilteredResults =
     groups.pinned.length > 0 ||
     groups.projects.length > 0 ||
-    cliSessions.length > 0 ||
-    groups.loose.length > 0;
+    chatCount > 0;
 
   const customApiCount = connections?.models?.length ?? 0;
   const hasChatGPT = Boolean(connections?.chatgpt);
@@ -1093,6 +973,7 @@ export function Sidebar({
     <aside
       className={cn("cy-sidebar", !open && "is-collapsed")}
       aria-hidden={!open}
+      ref={element => { if (element) element.inert = !open; }}
     >
       <div className="cy-sidebar-inner">
         <div className="cy-sb-actions">
@@ -1100,19 +981,7 @@ export function Sidebar({
             aria-label={t("titlebar.toggleSidebar")} aria-expanded={open} onClick={onToggleSidebar}>
             <IconSidebarLeft size={16} />
           </button>
-          <button
-            type="button"
-            className={cn(
-              "cy-sb-action-btn",
-              newTarget?.kind === "loose" && "is-active"
-            )}
-            onClick={() => onStartNewChat({ kind: "loose" })}
-            title={t("sidebar.newChatTip")}
-            aria-label={t("sidebar.newChat")}
-          >
-            <IconCompose size={18} />
-          </button>
-
+          <span className="cy-sidebar-title">{t("sidebar.workspaceTitle")}</span>
           <button
             type="button"
             className="cy-sb-action-btn"
@@ -1125,25 +994,6 @@ export function Sidebar({
 
           <button
             type="button"
-            className={cn(
-              "cy-sb-action-btn",
-              (filterOpen || hasActiveFilter) && "is-active"
-            )}
-            onClick={() => setFilterOpen((prev) => !prev)}
-            title={t("sidebar.searchTip")}
-            aria-label={t("sidebar.search")}
-            aria-pressed={filterOpen}
-          >
-            <span className="cy-sb-action-icon-wrap">
-              <IconSearch size={18} />
-              {hasActiveFilter && (
-                <span className="cy-sb-filter-dot" aria-hidden="true" />
-              )}
-            </span>
-          </button>
-
-          <button
-            type="button"
             className="cy-sb-action-btn"
             onClick={onOpenHistory}
             title={t("sidebar.historyTip")}
@@ -1152,48 +1002,32 @@ export function Sidebar({
             <IconHistory size={18} />
           </button>
           {draftButton}
+          <button
+            type="button"
+            className={cn(
+              "cy-sb-action-btn cy-sidebar-compose",
+              newTarget?.kind === "loose" && "is-active"
+            )}
+            onClick={() => onStartNewChat({ kind: "loose" })}
+            title={t("sidebar.newChatTip") + " (Ctrl+N)"}
+            aria-label={t("sidebar.newChat")}
+          >
+            <IconCompose size={18} />
+          </button>
+
         </div>
 
-        {/* Smooth animated inline filter input & quick status pills */}
-        <div className="cy-accordion-body cy-sb-filter-wrap" data-open={filterOpen}>
+        <SidebarSearch scope="workspace" value={filterQuery} onChange={setFilterQuery}
+          placeholder={t("sidebar.searchInputPlaceholder")}
+          expanded={filterOpen || statusFilter !== "all"} filtered={statusFilter !== "all"}
+          onToggle={() => {
+            if (statusFilter !== "all") setStatusFilter("all");
+            setFilterOpen(!filterOpen && statusFilter === "all");
+          }}
+          onReset={() => { setFilterOpen(false); setStatusFilter("all"); }}
+        />
+        <div className="cy-accordion-body cy-sb-filter-wrap" data-open={filterOpen || statusFilter !== "all"}>
           <div className="cy-accordion-inner">
-            <div className="cy-sb-filter-box">
-              <IconSearch size={13} className="cy-sb-filter-icon" />
-              <input
-                ref={filterInputRef}
-                type="text"
-                className="cy-sb-filter-input"
-                value={filterQuery}
-                onChange={(e) => setFilterQuery(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Escape") {
-                    e.preventDefault();
-                    setFilterQuery("");
-                    setStatusFilter("all");
-                    setFilterOpen(false);
-                  }
-                }}
-                placeholder={t("sidebar.searchInputPlaceholder")}
-                aria-label={t("sidebar.searchInputPlaceholder")}
-                tabIndex={filterOpen && open ? 0 : -1}
-              />
-              {filterQuery && (
-                <button
-                  type="button"
-                  className="cy-sb-filter-clear"
-                  onClick={() => {
-                    setFilterQuery("");
-                    filterInputRef.current?.focus();
-                  }}
-                  title={t("app.close")}
-                  aria-label={t("app.close")}
-                  tabIndex={filterOpen && open ? 0 : -1}
-                >
-                  <IconX size={12} />
-                </button>
-              )}
-            </div>
-
             <div
               className="cy-sb-status-pills"
               role="group"
@@ -1220,7 +1054,7 @@ export function Sidebar({
                     )}
                     data-tone={opt.tone}
                     aria-pressed={isSelected}
-                    tabIndex={filterOpen && open ? 0 : -1}
+                    tabIndex={(filterOpen || statusFilter !== "all") && open ? 0 : -1}
                     onClick={() =>
                       setStatusFilter((prev) =>
                         prev === opt.id && opt.id !== "all" ? "all" : opt.id
@@ -1791,9 +1625,9 @@ export function Sidebar({
                       <span className="cy-status-dot is-breathing" data-tone="done" aria-hidden="true" />
                       <span>{activeCliCount}</span>
                     </span>
-                  ) : (cliSessions.length + groups.loose.length) > 0 ? (
+                  ) : chatCount > 0 ? (
                     <span className="cy-sb-section-count cy-tabular">
-                      {(cliSessions.length + groups.loose.length)}
+                      {chatCount}
                     </span>
                   ) : null}
                 </button>
@@ -1813,7 +1647,7 @@ export function Sidebar({
               <div className="cy-accordion-body" data-open={cliOpen}>
                 <div className="cy-accordion-inner">
                   <div className="cy-sb-list">
-                  <AgentFolders sessions={cliSessions} loose={groups.loose} query={filterQuery}
+                  <AgentFolders hosts={connected.hosts} sessions={cliSessions} loose={groups.loose} query={filterQuery}
                     render={s => renderSessionRow(s, false)} selected={selectedSessionId}
                     draft={newTarget?.kind === "loose" ? renderDraftRow(false) : null} />
                   </div>
@@ -1873,6 +1707,7 @@ export function Sidebar({
       {/* Portal Context Menus (immune to sidebar scroll clipping) */}
       {menuState && activeMenuSession && (
         <SessionContextMenu
+          trigger={menuOpener.current ?? undefined}
           session={activeMenuSession}
           x={menuState.x}
           y={menuState.y}
@@ -1887,6 +1722,7 @@ export function Sidebar({
 
       {activeProjectMenu && (
         <ProjectContextMenu
+          trigger={menuOpener.current ?? undefined}
           onOpenGoals={onOpenGoals}
           onGoalChat={onGoalChat}
           group={activeProjectMenu.group}

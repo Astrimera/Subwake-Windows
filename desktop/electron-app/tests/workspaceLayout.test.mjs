@@ -47,9 +47,11 @@ describe("Workspace layout & performance regressions", () => {
     assert.match(sidebar, /className="cy-sb-global-icon"[\s\S]*?data-accent="indigo"/);
     assert.match(sidebar, /className="cy-sb-project-card-icon"[\s\S]*?data-accent="blue"/);
     assert.match(sidebar, /className="cy-sb-models-icon"[\s\S]*?data-accent="emerald"/);
-    assert.match(settingsPage, /cy-settings-nav-group/);
-    assert.match(settingsPage, /cy-settings-nav-icon/);
-    assert.match(settingsPage, /data-accent=\{item\.accent\}/);
+    assert.match(settingsPage, /<SettingsNavigation\b/);
+    const settingsNavigation = readAppFile("src/components/pages/SettingsNavigation.tsx");
+    assert.match(settingsNavigation, /cy-settings-nav-group/);
+    assert.match(settingsNavigation, /cy-settings-nav-icon/);
+    assert.match(settingsNavigation, /data-accent=\{item\.accent\}/);
 
     assert.match(codexCss, /\.cy-navrail-btn\[data-accent="indigo"\]/);
     assert.match(shellCss, /\.cy-sb-projects-list\s*\{[\s\S]*?border-radius:\s*14px;/);

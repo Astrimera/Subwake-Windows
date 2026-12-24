@@ -630,7 +630,7 @@ export function ChatgptSubscriptionCard({
           </span>
           <div className="cy-cgpt-title-block">
             <div className="cy-cgpt-title-row">
-              <h3 className="cy-models-section-title">
+              <h3 className="cy-models-section-title" data-setting="subscription">
                 {bi("ChatGPT 订阅", "ChatGPT Subscription")}
               </h3>
               <span

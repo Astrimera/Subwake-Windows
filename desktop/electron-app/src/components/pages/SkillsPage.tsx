@@ -1,3 +1,4 @@
+import { PageSearch } from "./PageSearch";
 import { useDeleteConfirmation } from "./useDeleteConfirmation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
@@ -27,9 +28,7 @@ import {
   IconFolder,
   IconFolderOpen,
   IconRefresh,
-  IconSearch,
   IconTrash,
-  IconX,
   IconZap,
 } from "../Icons";
 
@@ -498,27 +497,7 @@ export function SkillsPage({
 
       {/* Search & Source Filter Toolbar */}
       <div className="cy-page-toolbar">
-        <div className="cy-input-icon-wrap cy-page-search">
-          <IconSearch size={14} className="cy-input-leading-icon" />
-          <input
-            type="text"
-            className="cy-input cy-input-with-icon"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder={t("skills.searchPlaceholder")}
-            aria-label={t("skills.searchPlaceholder")}
-          />
-          {query ? (
-            <button
-              type="button"
-              className="cy-input-clear-btn"
-              onClick={() => setQuery("")}
-              aria-label={t("app.close")}
-            >
-              <IconX size={13} />
-            </button>
-          ) : null}
-        </div>
+        <PageSearch value={query} onChange={setQuery} placeholder={t("skills.searchPlaceholder")} />
 
         <div className="cy-page-filter-pills" role="group" aria-label={t("skills.scopeAll")}>
           {(
@@ -778,7 +757,7 @@ export function SkillsPage({
       ) : null}
 
       {/* Main Split Master-Detail Body */}
-      <div className="cy-page-split">
+      <div className="cy-page-split" data-empty={!filteredSkills.length || undefined}>
         {/* Left Master List */}
         <div className="cy-page-list-col" role="list" aria-label={t("skills.title")}>
           {loading && unifiedSkills.length === 0 ? (
@@ -800,6 +779,7 @@ export function SkillsPage({
                 <IconBook size={20} />
               </div>
               <p className="cy-empty-desc">{t("skills.noSkills")}</p>
+              <p className="cy-library-tip">{t("skills.getStarted")}</p>
               <button
                 type="button"
                 className="cy-btn cy-btn-mint cy-btn-sm"

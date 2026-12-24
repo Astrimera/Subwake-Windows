@@ -139,17 +139,39 @@ export function HostRefresh({ host }: { host: Host }) {
   </button> : null;
 }
 
-export function AgentFolders({ sessions, loose, query, render, draft, selected }: {
+export function useMatchingHosts(sessions: SessionSummary[], query: string, status: string) {
+  const { hosts } = useContext(ConnectedChats);
+  return useMemo(() => {
+    const q = query.trim().toLowerCase();
+    const seen = new Set(sessions.map(session => session.id));
+    let count = 0;
+    const matches = hosts.map(host => {
+      const rows = host.rows.filter(row => {
+        if (row.local && seen.has(row.local)) return false;
+        if (status !== "all" && !(status === "running" && row.session.busy)) return false;
+        if (q && ![row.session.title, row.projectName, row.root, host.worker.name, host.worker.kind]
+            .some(field => field?.toLowerCase().includes(q))) return false;
+        if (row.local) seen.add(row.local);
+        return true;
+      });
+      count += rows.length;
+      return { ...host, rows };
+    });
+    return { hosts: matches, count };
+  }, [hosts, sessions, query, status]);
+}
+
+export function AgentFolders({ hosts, sessions, loose, query, render, draft, selected }: {
+  hosts: Host[];
   sessions: SessionSummary[]; loose: SessionSummary[]; query: string; selected?: string | null;
   render: (s: SessionSummary) => React.ReactNode; draft: React.ReactNode;
 }) {
   const { t } = useI18n();
-  const { hosts, open, load, busy, error } = useContext(ConnectedChats);
+  const { open, load, busy, error } = useContext(ConnectedChats);
   const start = useContext(DesktopLaunchContext);
   const [expanded, toggle] = useStoredFlags("subwake.agents.expanded.v1");
   const [fold, toggleLocal] = useStoredFlags("subwake.local.fold.v1");
   const q = query.trim().toLowerCase();
-  const locals = new Set(sessions.map(s => s.id));
   const groups: { id: string; name: string; host?: Host; local: SessionSummary[] }[] = [
     { id: "local", name: "Subwake", local: loose },
     ...hosts.map(host => ({ id: host.worker.id, host, name: host.worker.name, local: sessions.filter(s => s.acp_worker_id === host.worker.id) })),
@@ -162,8 +184,7 @@ export function AgentFolders({ sessions, loose, query, render, draft, selected }
   return <div className="cy-host-list">
     {error && <div role="alert" className="cy-host-error">{error}</div>}
     {groups.map(({ id, host, name, local }) => {
-      const remote = (host?.rows || []).filter(r => !(r.local && locals.has(r.local)) &&
-        (!q || [r.session.title, r.projectName, name, r.root].join(" ").toLowerCase().includes(q)));
+      const remote = host?.rows || [];
       const localGroup = id === "local";
       const count = remote.length + local.length;
       if (!count && (q || (localGroup && !draft))) return null;

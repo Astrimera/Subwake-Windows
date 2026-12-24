@@ -1,3 +1,4 @@
+import { loopDialogTab } from "./lib/dialogFocus";
 import { createChatRefreshQueue, createReadReceiptQueue, createRefreshGuard, streamCursorAfterSnapshot } from "./lib/chatRefresh";
 import { appendTaskHistory, refreshTaskHistory, type TaskHistory } from "./lib/v1TaskPages";
 import {
@@ -196,7 +197,7 @@ import {
   type ChatStyle,
 } from "./lib/appearanceSettings";
 import { ErrorBoundary, ToastStack, type ToastItem, type ToastTone } from "./components/ErrorBoundary";
-import { SubwakeMarkLarge, IconAlert, IconEdit, IconRefresh } from "./components/Icons";
+import { SubwakeMarkLarge, IconAlert, IconEdit, IconRefresh, IconUsers } from "./components/Icons";
 
 const SkillsPage = React.lazy(() =>
   import("./components/pages/SkillsPage").then((m) => ({ default: m.SkillsPage }))
@@ -675,6 +676,7 @@ export function App() {
   const [quickSearchQuery, setQuickSearchQuery] = useState<string>("");
   const [quickProjectFilter, setQuickProjectFilter] = useState<string>("");
   const [quickShowArchived, setQuickShowArchived] = useState<boolean>(false);
+  const [quickError, setQuickError] = useState<{key: string; message: string} | null>(null);
   const [quickNextCursor, setQuickNextCursor] = useState<string | null>(null);
   const quickQueryKey = JSON.stringify([quickSearchQuery.trim(), quickProjectFilter, quickShowArchived]);
   const latestQuickQuery = useRef(quickQueryKey);
@@ -1200,11 +1202,16 @@ export function App() {
   }, [compactSplit, activePage, selectedSessionId, selectedQuickChatId, isNewDraft, isNewQuickDraft]);
   useEffect(() => {
     if (!drawerOpen) return;
+    // Menus are portalled to body. Keep the drawer mounted through the
+    // menu's click and let the frontmost surface consume Escape first.
+    const overlay = '[data-cy-popover="sidebar"], [aria-modal="true"]';
     const dismiss = (event: PointerEvent) => {
-      if (!(event.target as Element)?.closest(".cy-sidebar, .cy-quick-sb, .cy-tb-icon-btn")) setDrawerOpen(false);
+      if (event.target instanceof Element &&
+          !event.target.closest(".cy-sidebar, .cy-quick-sb, .cy-tb-icon-btn, " + overlay)) setDrawerOpen(false);
     };
     const close = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setDrawerOpen(false);
+      if (event.key === "Escape" && !event.defaultPrevented && !event.isComposing &&
+          !document.querySelector(overlay)) setDrawerOpen(false);
     };
     document.addEventListener("pointerdown", dismiss, true);
     document.addEventListener("keydown", close);
@@ -1917,6 +1924,7 @@ export function App() {
     async (opts?: { cursor?: string | null; append?: boolean }) => {
       if (!bridgeAvailable || !backendReady || !hasV1Feature(v1CapabilitiesRef.current, "quick_chat")) return;
       const request = ++quickRequestSeq.current;
+      setQuickError(null);
       const isAppend = Boolean(opts?.append && opts?.cursor);
       if (isAppend) setLoadingMoreQuick(true);
       try {
@@ -1944,7 +1952,7 @@ export function App() {
         setQuickNextCursor(res.next_cursor ?? null);
       } catch (error) {
         if (request === quickRequestSeq.current && latestQuickQuery.current === quickQueryKey) {
-          setSidebarError(error instanceof Error ? error.message : String(error));
+          setQuickError({ key: quickQueryKey, message: error instanceof Error ? error.message : String(error) });
         }
       } finally {
         if (request === quickRequestSeq.current) setLoadingMoreQuick(false);
@@ -3004,6 +3012,13 @@ export function App() {
     [allSessions]
   );
 
+  // Full-text hits augment the local + connected index. Searching a title
+  // must also find workspace CLI sessions that the quick endpoint omits.
+  const quickSearchMatches = useMemo(() => {
+    if (!quickSearchQuery.trim() || quickMatches.key !== quickQueryKey) return undefined;
+    return new Set(quickMatches.rows.filter(row => !row.project_id || projectsById.has(row.project_id)).map(row => row.id));
+  }, [quickSearchQuery, quickMatches, quickQueryKey, projectsById]);
+
   const projectRoot = activeChat?.project_id ? projectsById.get(activeChat.project_id)?.root || "" : "";
   const workerWorkspace = useAgentWorkspace(activeChat, projectRoot, activePage === "subwake" || isQuickView);
   const activeSession = useMemo(() => {
@@ -3351,6 +3366,7 @@ export function App() {
       Boolean(svgDocument);
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Tab") return loopDialogTab(e);
       const mod = e.ctrlKey || e.metaKey;
       if (!mod || e.altKey || e.defaultPrevented || hasOpenModal || e.isComposing || e.keyCode === 229) return;
       const key = e.key.toLowerCase();
@@ -3362,16 +3378,38 @@ export function App() {
         setCommandOpen((prev) => !prev);
       } else if (key === ",") {
         e.preventDefault();
-        setActivePage("settings");
+        if (!e.repeat) setActivePage(activePage === "settings" ? browserChatPage.current : "settings");
       } else if (railPage) {
         e.preventDefault();
         selectRailPage(railPage);
+      } else if (key === "f" && e.shiftKey && (isQuickView || activePage === "subwake")) {
+        e.preventDefault();
+        if (e.repeat) return;
+        const focusSearch = () => {
+          const scope = isQuickView ? "quick" : "workspace";
+          const input = document.querySelector<HTMLInputElement>('.cy-sidebar-search[data-scope="' + scope + '"] input');
+          input?.focus({ preventScroll: true });
+          input?.select();
+        };
+        if (visibleSidebar) focusSearch();
+        else {
+          handleToggleSidebar();
+          requestAnimationFrame(focusSearch);
+        }
+      } else if (key === "f" && !e.shiftKey && !isQuickView && activePage !== "subwake") {
+        const search = Array.from(document.querySelectorAll<HTMLInputElement>(".cy-page-stage input[data-page-search]"))
+          .find(input => input.checkVisibility() && !input.closest("[inert]"));
+        if (search && !document.querySelector('[role="dialog"][aria-modal="true"]')) {
+          e.preventDefault();
+          search.focus();
+          search.select();
+        }
       } else if (key === "b") {
         e.preventDefault();
         handleToggleSidebar();
       } else if (key === "n" && !e.shiftKey) {
         const editor = document.activeElement;
-        if (!editor?.matches("input,textarea,[contenteditable=true]") || editor.matches(".cy-composer-textarea")) {
+        if (!editor?.matches("input,textarea,[contenteditable=true]") || editor.matches(".cy-composer-textarea, .cy-sidebar-search input")) {
           e.preventDefault();
           if (!e.repeat) {
             if (isQuickView) handleStartNewQuickChat();
@@ -3388,7 +3426,7 @@ export function App() {
   }, [
     toggleInspector,
     handleToggleSidebar,
-    openStandalone, handleStartNewQuickChat, isQuickView,
+    openStandalone, handleStartNewQuickChat, isQuickView, activePage, visibleSidebar,
     selectRailPage,
     commandOpen,
     titlebarPopoverOpen,
@@ -3569,9 +3607,10 @@ export function App() {
     activeChat.kind !== "agent" && !activeChat.archived && !activeChat.is_responsibility &&
     !activeChat.settings.acp_worker_id ? (
       <button type="button" className="cy-btn cy-btn-sm cy-goal-chat-action"
+        aria-label={locale === "zh-CN" ? "让负责人跟进" : "Assign in chat"}
         title={locale === "zh-CN" ? "在当前对话中交给项目负责人跟进" : "Ask the project manager to follow this work"}
         onClick={() => (isQuickView ? setQuickPrefill : setSubwakePrefill)({text:goalPrompt,nonce:Date.now()})}>
-        {locale === "zh-CN" ? "让负责人跟进" : "Assign in chat"}
+        <IconUsers size={16} /><span>{locale === "zh-CN" ? "让负责人跟进" : "Assign in chat"}</span>
       </button>
     ) : null;
 
@@ -5022,7 +5061,7 @@ export function App() {
   return (
     <DesktopLaunchContext.Provider value={handleStartCliChat}>
     <ConnectedChatsProvider workers={v1CliWorkers} links={cliLinks} visible={backendReady && (activePage === "subwake" || isQuickView)}>
-    <div className="cy-app-root" data-workspace-page={activePage}
+    <div className="cy-app-root" data-workspace-page={activePage} data-room-mode={ui3dMode || undefined}
       data-sidebar-visible={visibleSidebar ? "yes" : "no"} data-browser-split={splitChat ? "yes" : "no"}>
       {isPrismTheme && !ui3dMode ? (
         <PrismAtmosphere
@@ -5433,16 +5472,8 @@ export function App() {
                 <QuickChatSidebar
                   onToggleSidebar={handleToggleSidebar}
                   draftButton={draftButton}
-                  sessions={quickSearchQuery.trim()
-                    ? (quickMatches.key === quickQueryKey
-                      ? quickMatches.rows
-                          .filter((row) => row.kind !== "agent" && !row.is_responsibility &&
-                            (!row.project_id || projectsById.has(row.project_id)))
-                          .map((row) =>
-                            mapV1ChatToSessionSummary(chatsById.get(row.id) || row, projectsById, runsByChatId, v1Tasks)
-                          )
-                      : [])
-                    : quickSessions}
+                  sessions={quickSessions}
+                  searchMatches={quickSearchMatches}
                   projects={projects}
                   selectedSessionId={
                     isNewQuickDraft
@@ -5458,6 +5489,9 @@ export function App() {
                   onProjectFilterChange={setQuickProjectFilter}
                   showArchived={quickShowArchived}
                   onToggleArchived={() => setQuickShowArchived((v) => !v)}
+                  searching={Boolean(quickSearchQuery.trim() && quickMatches.key !== quickQueryKey && quickError?.key !== quickQueryKey)}
+                  searchError={quickError?.key === quickQueryKey ? quickError.message : ""}
+                  onRetry={() => void fetchQuickChats()}
                   hasMore={Boolean(quickNextCursor)}
                   loadingMore={loadingMoreQuick}
                   onLoadMore={() => {
@@ -5763,6 +5797,8 @@ export function App() {
               <RoomStation page="settings" selected={activePage === "settings"} className="cy-page-stage">
                 <ErrorBoundary label="SettingsPage">
                   <SettingsPage
+                    returnToQuick={browserQuick}
+                    onReturnToChat={() => setActivePage(browserChatPage.current)}
                     {...snowControls}
                     superSmooth={superSmooth}
                     onToggleSuperSmooth={onToggleSuperSmooth}
@@ -5975,6 +6011,8 @@ export function App() {
           setHistoryOpen(true);
         }}
         onNewChat={openStandalone}
+        quickActive={isQuickView}
+        onNewQuickChat={quickSupported ? handleStartNewQuickChat : undefined}
         onNewProject={() => void handleCreateProject()}
         onOpenGlobal={handleOpenGlobal}
         onOpenHistory={() => setHistoryOpen(true)}

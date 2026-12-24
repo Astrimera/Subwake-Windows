@@ -1,3 +1,4 @@
+import { SettingsNavigation } from "./SettingsNavigation";
 import type { SettingsSectionId, SettingsTarget } from "../../lib/settingsSearch";
 import { measureChatTitle } from "../../lib/composerDraft";
 import { revealSection } from "../../lib/smoothMotion";
@@ -119,6 +120,7 @@ import {
   IconRefresh,
   IconSave,
   IconSearch,
+  IconArrowLeft,
   IconShield,
   IconSliders,
   IconSparkles,
@@ -199,6 +201,8 @@ export interface SettingsPageProps extends SnowControlProps {
   liveCliTurns?: Record<string, V1CliStatusSnapshot>;
   onStartCliChat?: (opts: StartCliChatOptions) => Promise<void> | void;
   onOpenChat?: (chatId: string) => void;
+  onReturnToChat: () => void;
+  returnToQuick: boolean;
   onCancelRun?: (runId: string) => Promise<void> | void;
 }
 
@@ -715,6 +719,8 @@ export function SettingsPage({
   liveCliTurns,
   onStartCliChat,
   onOpenChat,
+  onReturnToChat,
+  returnToQuick,
   onCancelRun,
 }: SettingsPageProps) {
   const { t, locale, preference, setPreference } = useI18n();
@@ -728,6 +734,11 @@ export function SettingsPage({
   const trackDraft = useCallback((id: SettingsSectionId, dirty: boolean) => {
     setEdited((prev) => Boolean(prev[id]) === dirty ? prev : { ...prev, [id]: dirty });
   }, []);
+  const [jump, setJump] = useState<SettingsTarget | null>(null);
+  const navigateToSetting = (target: SettingsTarget) => {
+    setSection(target.section);
+    setJump(target);
+  };
   const lastRequestedSectionNonceRef = useRef<number | null>(null);
   const [prismStudioExpanded, setPrismStudioExpanded] = useState<boolean>(false);
 
@@ -777,6 +788,7 @@ export function SettingsPage({
     if (lastRequestedSectionNonceRef.current === requestedSection.nonce) return;
     lastRequestedSectionNonceRef.current = requestedSection.nonce;
     setSection(requestedSection.section);
+    setJump(requestedSection);
   }, [requestedSection]);
 
   const paneRef = useRef<HTMLElement>(null);
@@ -789,14 +801,14 @@ export function SettingsPage({
   useEffect(() => {
     const pane = paneRef.current;
     if (!pane) return;
-    const anchor = requestedSection?.section === section ? requestedSection.anchor : undefined;
+    const anchor = jump?.section === section ? jump.anchor : undefined;
     const target = anchor ? pane.querySelector<HTMLElement>(`[data-setting="${anchor}"]`) : null;
     if (!target) {
       pane.scrollTop = 0;
       return;
     }
     const frame = requestAnimationFrame(() => {
-      const row = target.closest<HTMLElement>(".cy-setting-row, .cy-page-card") ?? target;
+      const row = target.closest<HTMLElement>(".cy-setting-row, .cy-page-card, .cy-cgpt-card") ?? target;
       // Only scroll the settings pane. Scrolling its ancestors can move the 3D room.
       pane.scrollTop += row.getBoundingClientRect().top - pane.getBoundingClientRect().top - 20;
       target.tabIndex = -1;
@@ -809,7 +821,7 @@ export function SettingsPage({
       clearTimeout(timer);
       pane.querySelector("[data-jump]")?.removeAttribute("data-jump");
     };
-  }, [section, requestedSection]);
+  }, [section, jump]);
 
   // Account & Usage state
   const [accountInfo, setAccountInfo] = useState<NativeAccountInfo | null>(null);
@@ -3922,164 +3934,6 @@ export function SettingsPage({
         />
       )}
 
-      {/* Legacy Subwake custom-models.json Quick-Import Card */}
-      {hasV1Bridge && (
-        <section className="cy-page-card">
-          <div className="cy-page-card-head">
-            <div className="cy-page-card-title-row">
-              <span className="cy-page-card-icon">
-                <IconDownload size={15} />
-              </span>
-              <div>
-                <h2 data-setting="subscription" className="cy-page-card-title">
-                  {bi(
-                    "导入旧版 Subwake 自定义 API 模型",
-                    "Import Legacy Subwake Custom API Models"
-                  )}
-                </h2>
-                <p className="cy-page-card-desc">
-                  {bi(
-                    "从旧版 Subwake 的 custom-models.json 导入自定义 API 模型。",
-                    "Import custom API models from a legacy custom-models.json file."
-                  )}
-                </p>
-              </div>
-            </div>
-            <div className="cy-page-card-actions">
-              <button
-                type="button"
-                className="cy-btn cy-btn-sm"
-                disabled={legacyBusy}
-                onClick={() => void handlePickLegacyImport("models")}
-              >
-                {legacyBusy ? (
-                  <IconRefresh size={13} className="cy-spin" />
-                ) : (
-                  <IconDownload size={13} />
-                )}
-                <span>{t("v1.legacyPickModels")}</span>
-              </button>
-            </div>
-          </div>
-
-          <p className="cy-page-card-desc">{t("v1.legacyKeyNotice")}</p>
-
-          {legacyError && (
-            <div className="cy-alert" role="alert">
-              <span className="cy-alert-inline">
-                <IconAlert size={14} />
-                <span>{legacyError}</span>
-              </span>
-              <button
-                type="button"
-                className="cy-icon-btn"
-                aria-label={t("app.close")}
-                onClick={() => setLegacyError("")}
-              >
-                <IconX size={13} />
-              </button>
-            </div>
-          )}
-
-          {legacyPreview && legacyPreview.kind === "models" && (
-            <div className="cy-legacy-preview-box">
-              <div className="cy-legacy-preview-head">
-                <div className="cy-legacy-preview-meta">
-                  <span className="cy-legacy-preview-title">
-                    {t("v1.legacyPreviewTitle")}
-                  </span>
-                  <span
-                    className="cy-pill"
-                    data-tone={legacyPreview.committed ? "done" : "active"}
-                  >
-                    {legacyPreview.committed
-                      ? t("v1.legacyStatusImported")
-                      : "custom-models.json"}
-                  </span>
-                  <span className="cy-pill cy-tabular">
-                    {legacyPreview.response.entries.length}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  className="cy-icon-btn"
-                  aria-label={t("app.close")}
-                  onClick={() => setLegacyPreview(null)}
-                >
-                  <IconX size={13} />
-                </button>
-              </div>
-              <div
-                className="cy-legacy-preview-path cy-mono"
-                title={legacyPreview.file}
-              >
-                {legacyPreview.file}
-              </div>
-              {legacyPreview.response.entries.length > 0 && (
-                <div className="cy-legacy-table-wrap">
-                  <table className="cy-legacy-table">
-                    <thead>
-                      <tr>
-                        <th>{bi("名称", "Name")}</th>
-                        <th>{bi("状态", "Status")}</th>
-                        <th>{bi("说明", "Detail")}</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {legacyPreview.response.entries.map((entry, idx) => {
-                        const meta = legacyStatusMeta(entry.status);
-                        return (
-                          <tr key={`${entry.name}-${idx}`}>
-                            <td className="cy-legacy-cell-name cy-mono">
-                              {entry.name}
-                            </td>
-                            <td>
-                              <span className="cy-pill" data-tone={meta.tone}>
-                                {meta.label}
-                              </span>
-                            </td>
-                            <td className="cy-legacy-cell-detail">
-                              {entry.detail || "—"}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-              {!legacyPreview.committed && (
-                <div className="cy-legacy-preview-footer">
-                  <button
-                    type="button"
-                    className="cy-btn cy-btn-ghost cy-btn-sm"
-                    disabled={legacyBusy}
-                    onClick={() => setLegacyPreview(null)}
-                  >
-                    {t("app.cancel")}
-                  </button>
-                  <button
-                    type="button"
-                    className="cy-btn cy-btn-primary cy-btn-sm"
-                    disabled={
-                      legacyBusy || legacyPreview.response.entries.length === 0
-                    }
-                    onClick={() => void handleCommitLegacyImport()}
-                  >
-                    {legacyBusy ? (
-                      <IconRefresh size={12} className="cy-spin" />
-                    ) : (
-                      <IconCheck size={12} />
-                    )}
-                    <span>{t("v1.legacyCommitBtn")}</span>
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
-        </section>
-      )}
-
       {/* Rust v1 Shared Model Services Card */}
       {hasV1Bridge && v1ServicesSupported && (
         <section className="cy-page-card" aria-label={t("v1.servicesTitle")}>
@@ -5205,6 +5059,164 @@ export function SettingsPage({
           </div>
         )}
       </section>
+
+      {/* Legacy Subwake custom-models.json Quick-Import Card */}
+      {hasV1Bridge && (
+        <section className="cy-page-card">
+          <div className="cy-page-card-head">
+            <div className="cy-page-card-title-row">
+              <span className="cy-page-card-icon">
+                <IconDownload size={15} />
+              </span>
+              <div>
+                <h2 data-setting="legacy" className="cy-page-card-title">
+                  {bi(
+                    "导入旧版 Subwake 自定义 API 模型",
+                    "Import Legacy Subwake Custom API Models"
+                  )}
+                </h2>
+                <p className="cy-page-card-desc">
+                  {bi(
+                    "从旧版 Subwake 的 custom-models.json 导入自定义 API 模型。",
+                    "Import custom API models from a legacy custom-models.json file."
+                  )}
+                </p>
+              </div>
+            </div>
+            <div className="cy-page-card-actions">
+              <button
+                type="button"
+                className="cy-btn cy-btn-sm"
+                disabled={legacyBusy}
+                onClick={() => void handlePickLegacyImport("models")}
+              >
+                {legacyBusy ? (
+                  <IconRefresh size={13} className="cy-spin" />
+                ) : (
+                  <IconDownload size={13} />
+                )}
+                <span>{t("v1.legacyPickModels")}</span>
+              </button>
+            </div>
+          </div>
+
+          <p className="cy-page-card-desc">{t("v1.legacyKeyNotice")}</p>
+
+          {legacyError && (
+            <div className="cy-alert" role="alert">
+              <span className="cy-alert-inline">
+                <IconAlert size={14} />
+                <span>{legacyError}</span>
+              </span>
+              <button
+                type="button"
+                className="cy-icon-btn"
+                aria-label={t("app.close")}
+                onClick={() => setLegacyError("")}
+              >
+                <IconX size={13} />
+              </button>
+            </div>
+          )}
+
+          {legacyPreview && legacyPreview.kind === "models" && (
+            <div className="cy-legacy-preview-box">
+              <div className="cy-legacy-preview-head">
+                <div className="cy-legacy-preview-meta">
+                  <span className="cy-legacy-preview-title">
+                    {t("v1.legacyPreviewTitle")}
+                  </span>
+                  <span
+                    className="cy-pill"
+                    data-tone={legacyPreview.committed ? "done" : "active"}
+                  >
+                    {legacyPreview.committed
+                      ? t("v1.legacyStatusImported")
+                      : "custom-models.json"}
+                  </span>
+                  <span className="cy-pill cy-tabular">
+                    {legacyPreview.response.entries.length}
+                  </span>
+                </div>
+                <button
+                  type="button"
+                  className="cy-icon-btn"
+                  aria-label={t("app.close")}
+                  onClick={() => setLegacyPreview(null)}
+                >
+                  <IconX size={13} />
+                </button>
+              </div>
+              <div
+                className="cy-legacy-preview-path cy-mono"
+                title={legacyPreview.file}
+              >
+                {legacyPreview.file}
+              </div>
+              {legacyPreview.response.entries.length > 0 && (
+                <div className="cy-legacy-table-wrap">
+                  <table className="cy-legacy-table">
+                    <thead>
+                      <tr>
+                        <th>{bi("名称", "Name")}</th>
+                        <th>{bi("状态", "Status")}</th>
+                        <th>{bi("说明", "Detail")}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {legacyPreview.response.entries.map((entry, idx) => {
+                        const meta = legacyStatusMeta(entry.status);
+                        return (
+                          <tr key={`${entry.name}-${idx}`}>
+                            <td className="cy-legacy-cell-name cy-mono">
+                              {entry.name}
+                            </td>
+                            <td>
+                              <span className="cy-pill" data-tone={meta.tone}>
+                                {meta.label}
+                              </span>
+                            </td>
+                            <td className="cy-legacy-cell-detail">
+                              {entry.detail || "—"}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+              {!legacyPreview.committed && (
+                <div className="cy-legacy-preview-footer">
+                  <button
+                    type="button"
+                    className="cy-btn cy-btn-ghost cy-btn-sm"
+                    disabled={legacyBusy}
+                    onClick={() => setLegacyPreview(null)}
+                  >
+                    {t("app.cancel")}
+                  </button>
+                  <button
+                    type="button"
+                    className="cy-btn cy-btn-primary cy-btn-sm"
+                    disabled={
+                      legacyBusy || legacyPreview.response.entries.length === 0
+                    }
+                    onClick={() => void handleCommitLegacyImport()}
+                  >
+                    {legacyBusy ? (
+                      <IconRefresh size={12} className="cy-spin" />
+                    ) : (
+                      <IconCheck size={12} />
+                    )}
+                    <span>{t("v1.legacyCommitBtn")}</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+        </section>
+      )}
     </>
   );
 
@@ -5263,6 +5275,8 @@ export function SettingsPage({
       { label: t("settings.shortcutCommandPalette"), keys: ["Ctrl", "K"] },
       { label: t("command.openDrafts"), keys: ["Ctrl", "Shift", "K"] },
       { label: t("settings.shortcutSearchChat"), keys: ["Ctrl", "F"] },
+      { label: t("settings.shortcutSearchSidebar"), keys: ["Ctrl", "Shift", "F"] },
+      { label: t("settings.shortcutBrowserAddress"), keys: ["Ctrl", "L"] },
       { label: t("settings.shortcutNewChat"), keys: ["Ctrl", "N"] },
       { label: t("settings.shortcutToggleSidebar"), keys: ["Ctrl", "B"] },
       { label: t("settings.shortcutToggleWorkspace"), keys: ["Ctrl", "J"] },
@@ -5285,69 +5299,6 @@ export function SettingsPage({
           </div>
         </header>
 
-        {/* Global Coordinator Name Card */}
-        <section className="cy-page-card">
-          <div className="cy-page-card-head">
-            <div className="cy-page-card-title-row">
-              <span className="cy-page-card-icon">
-                <IconEdit size={15} />
-              </span>
-              <div>
-                <h2 data-setting="coordinator" className="cy-page-card-title">
-                  {t("settings.coordinatorNameTitle")}
-                </h2>
-                <p className="cy-page-card-desc">
-                  {t("settings.coordinatorNameDesc")}
-                </p>
-              </div>
-            </div>
-          </div>
-          <div className="cy-coord-name-form">
-            <input
-              type="text"
-              className="cy-input cy-coord-name-input"
-              aria-label={t("settings.coordinatorNameLabel")}
-              value={coordinatorNameDraft}
-              aria-invalid={Boolean(coordinatorWarning)}
-              disabled={coordinatorNameSaving}
-              placeholder={t("settings.coordinatorNamePlaceholder")}
-              onChange={(e) => {
-                setCoordinatorNameDraft(e.target.value);
-                if (coordinatorNameError) setCoordinatorNameError("");
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229) {
-                  e.preventDefault();
-                  if (coordinatorTitle.title !== v1CoordinatorProfile?.name) void handleSaveCoordinatorName();
-                }
-              }}
-            />
-            <button
-              type="button"
-              className="cy-btn cy-btn-primary cy-btn-sm"
-              disabled={
-                coordinatorNameSaving ||
-                !coordinatorTitle.valid ||
-                coordinatorNameDraft.trim() === (v1CoordinatorProfile?.name || "").trim()
-              }
-              onClick={() => void handleSaveCoordinatorName()}
-            >
-              <IconSave size={13} />
-              <span>
-                {coordinatorNameSaving
-                  ? t("settings.coordinatorNameSaving")
-                  : t("settings.coordinatorNameSave")}
-              </span>
-            </button>
-          </div>
-          {coordinatorWarning ? (
-            <div className="cy-update-callout" data-tone="error" role="alert">
-              <IconAlert size={14} className="cy-update-callout-icon" />
-              <span>{coordinatorWarning}</span>
-            </div>
-          ) : null}
-        </section>
-
         {/* Visual Theme & Language Card */}
         <section className="cy-page-card">
           <div className="cy-page-card-head">
@@ -5357,56 +5308,6 @@ export function SettingsPage({
               </span>
               <h2 data-setting="theme" className="cy-page-card-title">{t("settings.themeLabel")}</h2>
             </div>
-          </div>
-
-          <div className="cy-setting-list cy-christmas-card">
-            <div className="cy-setting-row">
-              <div className="cy-setting-info">
-                <span data-setting="smooth" className="cy-setting-label">{t("settings.superSmoothLabel")}</span>
-                <span className="cy-setting-desc" id="cy-smooth-desc">
-                  {t("settings.superSmoothDesc")}
-                  {superSmooth && <span className="cy-smooth-reduced"> {t("settings.superSmoothReduced")}</span>}
-                </span>
-              </div>
-              <button
-                type="button"
-                className="cy-switch"
-                role="switch"
-                aria-label={t("settings.superSmoothLabel")}
-                aria-describedby="cy-smooth-desc"
-                aria-checked={superSmooth}
-                onClick={() => onToggleSuperSmooth(!superSmooth)}
-              >
-                <span className="cy-switch-thumb" />
-              </button>
-            </div>
-            <div className="cy-setting-row">
-              <div className="cy-setting-info">
-                <span data-setting="snow" className="cy-setting-label">{t("settings.christmasModeLabel")}</span>
-                <span className="cy-setting-desc" id="cy-christmas-desc">
-                  {t("settings.christmasModeDesc")}
-                  {christmasMode && " " + t("snowPlay.hint")}
-                </span>
-              </div>
-              <button
-                type="button"
-                className="cy-switch"
-                role="switch"
-                aria-label={t("settings.christmasModeLabel")}
-                aria-describedby="cy-christmas-desc"
-                aria-checked={christmasMode}
-                onClick={() => onToggleChristmasMode(!christmasMode)}
-              >
-                <span className="cy-switch-thumb" />
-              </button>
-            </div>
-            {christmasMode && (
-              <SnowControls
-                snowDensity={snowDensity} onChangeSnowDensity={onChangeSnowDensity}
-                snowPlayEnabled={snowPlayEnabled} onToggleSnowPlay={onToggleSnowPlay}
-                onClearSnow={onClearSnow}
-              />
-            )}
           </div>
 
           <div
@@ -6016,6 +5917,119 @@ export function SettingsPage({
               </div>
             </div>
           </div>
+          <div className="cy-setting-list cy-christmas-card">
+            <div className="cy-setting-row">
+              <div className="cy-setting-info">
+                <span data-setting="smooth" className="cy-setting-label">{t("settings.superSmoothLabel")}</span>
+                <span className="cy-setting-desc" id="cy-smooth-desc">
+                  {t("settings.superSmoothDesc")}
+                  {superSmooth && <span className="cy-smooth-reduced"> {t("settings.superSmoothReduced")}</span>}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="cy-switch"
+                role="switch"
+                aria-label={t("settings.superSmoothLabel")}
+                aria-describedby="cy-smooth-desc"
+                aria-checked={superSmooth}
+                onClick={() => onToggleSuperSmooth(!superSmooth)}
+              >
+                <span className="cy-switch-thumb" />
+              </button>
+            </div>
+            <div className="cy-setting-row">
+              <div className="cy-setting-info">
+                <span data-setting="snow" className="cy-setting-label">{t("settings.christmasModeLabel")}</span>
+                <span className="cy-setting-desc" id="cy-christmas-desc">
+                  {t("settings.christmasModeDesc")}
+                  {christmasMode && " " + t("snowPlay.hint")}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="cy-switch"
+                role="switch"
+                aria-label={t("settings.christmasModeLabel")}
+                aria-describedby="cy-christmas-desc"
+                aria-checked={christmasMode}
+                onClick={() => onToggleChristmasMode(!christmasMode)}
+              >
+                <span className="cy-switch-thumb" />
+              </button>
+            </div>
+            {christmasMode && (
+              <SnowControls
+                snowDensity={snowDensity} onChangeSnowDensity={onChangeSnowDensity}
+                snowPlayEnabled={snowPlayEnabled} onToggleSnowPlay={onToggleSnowPlay}
+                onClearSnow={onClearSnow}
+              />
+            )}
+          </div>
+
+        </section>
+
+        {/* Global Coordinator Name Card */}
+        <section className="cy-page-card">
+          <div className="cy-page-card-head">
+            <div className="cy-page-card-title-row">
+              <span className="cy-page-card-icon">
+                <IconEdit size={15} />
+              </span>
+              <div>
+                <h2 data-setting="coordinator" className="cy-page-card-title">
+                  {t("settings.coordinatorNameTitle")}
+                </h2>
+                <p className="cy-page-card-desc">
+                  {t("settings.coordinatorNameDesc")}
+                </p>
+              </div>
+            </div>
+          </div>
+          <div className="cy-coord-name-form">
+            <input
+              type="text"
+              className="cy-input cy-coord-name-input"
+              aria-label={t("settings.coordinatorNameLabel")}
+              value={coordinatorNameDraft}
+              aria-invalid={Boolean(coordinatorWarning)}
+              disabled={coordinatorNameSaving}
+              placeholder={t("settings.coordinatorNamePlaceholder")}
+              onChange={(e) => {
+                setCoordinatorNameDraft(e.target.value);
+                if (coordinatorNameError) setCoordinatorNameError("");
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.nativeEvent.isComposing && e.keyCode !== 229) {
+                  e.preventDefault();
+                  if (coordinatorTitle.title !== v1CoordinatorProfile?.name) void handleSaveCoordinatorName();
+                }
+              }}
+            />
+            <button
+              type="button"
+              className="cy-btn cy-btn-primary cy-btn-sm"
+              disabled={
+                coordinatorNameSaving ||
+                !coordinatorTitle.valid ||
+                coordinatorNameDraft.trim() === (v1CoordinatorProfile?.name || "").trim()
+              }
+              onClick={() => void handleSaveCoordinatorName()}
+            >
+              <IconSave size={13} />
+              <span>
+                {coordinatorNameSaving
+                  ? t("settings.coordinatorNameSaving")
+                  : t("settings.coordinatorNameSave")}
+              </span>
+            </button>
+          </div>
+          {coordinatorWarning ? (
+            <div className="cy-update-callout" data-tone="error" role="alert">
+              <IconAlert size={14} className="cy-update-callout-icon" />
+              <span>{coordinatorWarning}</span>
+            </div>
+          ) : null}
         </section>
 
         {/* Desktop Behavior Card */}
@@ -7316,10 +7330,8 @@ export function SettingsPage({
     </>
   );
 
-  const navIndex = navItems.findIndex(item => item.id === section);
   return (
     <div className="cy-settings-page">
-      {/* Left Navigation Rail (210px) */}
       <aside
         className="cy-settings-rail"
         aria-label={t("settings.title")}
@@ -7328,47 +7340,18 @@ export function SettingsPage({
           <h2 className="cy-settings-rail-title">{t("settings.title")}</h2>
         </div>
 
-        <nav className="cy-settings-nav" role="tablist" aria-orientation="vertical">
-          <div className="cy-settings-nav-group">
-            {superSmooth && navIndex >= 0 && (
-              <span className="cy-settings-selection" aria-hidden="true"
-                style={{ transform: `translateY(${navIndex * 100}%)` }} />
-            )}
-            {navItems.map((item) => {
-              const active = section === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  className={cn("cy-settings-nav-item", active && "is-active")}
-                  onClick={() => setSection(item.id)}
-                >
-                  <span
-                    className="cy-settings-nav-icon"
-                    data-accent={item.accent}
-                    aria-hidden="true"
-                  >
-                    {item.icon}
-                  </span>
-                  <span className="cy-settings-nav-label">{item.label}</span>
-                  {edited[item.id] && (
-                    <span className="cy-settings-draft-dot" role="img"
-                      title={t("settings.unsavedDraft")} aria-label={t("settings.unsavedDraft")} />
-                  )}
-                </button>
-              );
-            })}
-          </div>
-        </nav>
+        <SettingsNavigation
+          items={navItems} section={section} edited={edited} smooth={superSmooth}
+          developerMode={developerModeEnabled} onNavigate={navigateToSetting}
+          requestNonce={requestedSection?.nonce}
+        />
 
         <div className="cy-settings-rail-footer">
           <button
             type="button"
             className="cy-settings-native-chip"
             title={nativeStatusLabel}
-            onClick={() => setSection("memory")}
+            onClick={() => navigateToSetting({ section: "memory" })}
           >
             <span className="cy-status-dot" data-tone={nativeStatusTone} />
             <span className="cy-settings-native-chip-text">
@@ -7378,87 +7361,94 @@ export function SettingsPage({
         </div>
       </aside>
 
-      {/* Right Scrollable Settings Content Pane */}
-      <main ref={paneRef} className="cy-settings-content">
-        <div
-          className={cn(
-            "cy-settings-container",
-            section === "cli" && "is-wide"
-          )}
-        >
-          {section === "account" && renderAccountSection()}
-          {section === "models" && renderModelsSection()}
-          {section === "cli" && (
-            <>
-              <div className="cy-settings-section-header">
-                <div>
-                  <h1 className="cy-settings-section-title">{t("settings.cliTitle")}</h1>
-                  <p className="cy-settings-section-subtitle">
-                    {t("settings.cliSubtitle")}
-                  </p>
-                </div>
-              </div>
-              <CliWorkersPanel
-                showSearch
-                desktopTarget={requestedSection?.desktop}
-                onDesktopTargetHandled={onDesktopTargetHandled}
-                onNotify={onNotify}
-                projects={projects}
-                liveCliTurns={liveCliTurns}
-                onStartCliChat={onStartCliChat}
-                onOpenChat={onOpenChat}
-                onCancelRun={onCancelRun}
-              />
-            </>
-          )}
-          {/* Retain only unsaved forms when navigating between sections. */}
-          {(section === "intensity" || edited.intensity) && (
-            <div style={{ display: section === "intensity" ? "contents" : "none" }}>
-              <IntensitySettingsSection
-                onDraft={trackDraft}
-                v1Capabilities={effectiveV1Caps}
-                v1Models={v1Models}
-                intensitySettings={v1IntensitySettings}
-                onIntensitySettingsSaved={onIntensitySettingsSaved}
-                onNavigateModels={() => setSection("models")}
-                onNotify={onNotify}
-              />
-            </div>
-          )}
-          {(section === "orchestration" || edited.orchestration) && (
-            <div style={{ display: section === "orchestration" ? "contents" : "none" }}>
-              <OrchestrationSettingsSection
-                onDraft={trackDraft}
-                v1Capabilities={effectiveV1Caps}
-                v1Models={routingModels}
-                orchestrationSettings={v1OrchestrationSettings}
-                onOrchestrationSettingsSaved={onOrchestrationSettingsSaved}
-                onNavigateModels={() => setSection("models")}
-                onNotify={onNotify}
-              />
-            </div>
-          )}
-          {(section === "architecture" || edited.architecture) && (
-            <div style={{ display: section === "architecture" ? "contents" : "none" }}>
-              <AgentArchitectureSettingsSection onDraft={trackDraft} />
-            </div>
-          )}
-          {developerModeEnabled && (section === "prompts" || edited.prompts) && (
-            <div style={{ display: section === "prompts" ? "contents" : "none" }}>
-              <PromptInjectionSettingsSection
-                onDraft={trackDraft}
-                promptInjectionSettings={v1PromptInjectionSettings}
-                onPromptInjectionSettingsSaved={onPromptInjectionSettingsSaved}
-                onNotify={onNotify}
-              />
-            </div>
-          )}
-          {section === "general" && renderGeneralSection()}
-          {section === "permissions" && renderPermissionsSection()}
-          {section === "projects" && renderProjectsSection()}
-          {section === "memory" && renderMemorySection()}
+      <div className="cy-settings-view">
+        <div className="cy-settings-toolbar">
+          <button type="button" onClick={onReturnToChat} aria-keyshortcuts="Control+,">
+            <IconArrowLeft size={16} />
+            {returnToQuick ? t("settings.backQuick") : t("settings.backWorkspace")}
+          </button>
         </div>
-      </main>
+        <main ref={paneRef} className="cy-settings-content">
+          <div
+            className={cn(
+              "cy-settings-container",
+              section === "cli" && "is-wide"
+            )}
+          >
+            {section === "account" && renderAccountSection()}
+            {section === "models" && renderModelsSection()}
+            {section === "cli" && (
+              <>
+                <div className="cy-settings-section-header">
+                  <div>
+                    <h1 className="cy-settings-section-title">{t("settings.cliTitle")}</h1>
+                    <p className="cy-settings-section-subtitle">
+                      {t("settings.cliSubtitle")}
+                    </p>
+                  </div>
+                </div>
+                <CliWorkersPanel
+                  showSearch
+                  desktopTarget={requestedSection?.desktop}
+                  onDesktopTargetHandled={onDesktopTargetHandled}
+                  onNotify={onNotify}
+                  projects={projects}
+                  liveCliTurns={liveCliTurns}
+                  onStartCliChat={onStartCliChat}
+                  onOpenChat={onOpenChat}
+                  onCancelRun={onCancelRun}
+                />
+              </>
+            )}
+            {/* Retain only unsaved forms when navigating between sections. */}
+            {(section === "intensity" || edited.intensity) && (
+              <div style={{ display: section === "intensity" ? "contents" : "none" }}>
+                <IntensitySettingsSection
+                  onDraft={trackDraft}
+                  v1Capabilities={effectiveV1Caps}
+                  v1Models={v1Models}
+                  intensitySettings={v1IntensitySettings}
+                  onIntensitySettingsSaved={onIntensitySettingsSaved}
+                  onNavigateModels={() => setSection("models")}
+                  onNotify={onNotify}
+                />
+              </div>
+            )}
+            {(section === "orchestration" || edited.orchestration) && (
+              <div style={{ display: section === "orchestration" ? "contents" : "none" }}>
+                <OrchestrationSettingsSection
+                  onDraft={trackDraft}
+                  v1Capabilities={effectiveV1Caps}
+                  v1Models={routingModels}
+                  orchestrationSettings={v1OrchestrationSettings}
+                  onOrchestrationSettingsSaved={onOrchestrationSettingsSaved}
+                  onNavigateModels={() => setSection("models")}
+                  onNotify={onNotify}
+                />
+              </div>
+            )}
+            {(section === "architecture" || edited.architecture) && (
+              <div style={{ display: section === "architecture" ? "contents" : "none" }}>
+                <AgentArchitectureSettingsSection onDraft={trackDraft} />
+              </div>
+            )}
+            {developerModeEnabled && (section === "prompts" || edited.prompts) && (
+              <div style={{ display: section === "prompts" ? "contents" : "none" }}>
+                <PromptInjectionSettingsSection
+                  onDraft={trackDraft}
+                  promptInjectionSettings={v1PromptInjectionSettings}
+                  onPromptInjectionSettingsSaved={onPromptInjectionSettingsSaved}
+                  onNotify={onNotify}
+                />
+              </div>
+            )}
+            {section === "general" && renderGeneralSection()}
+            {section === "permissions" && renderPermissionsSection()}
+            {section === "projects" && renderProjectsSection()}
+            {section === "memory" && renderMemorySection()}
+          </div>
+        </main>
+      </div>
     </div>
   );
 }

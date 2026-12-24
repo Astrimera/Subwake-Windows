@@ -1991,13 +1991,13 @@ describe("prism background customization settings", () => {
 });
 
 it("keeps older distinct messages from the same request searchable", async () => {
-  const { olderConversationBlocks, matchingChatBlocks } = await loadTsModule("src/lib/chatSearch.ts");
+  const { olderConversationBlocks, indexChatMatches } = await loadTsModule("src/lib/chatSearch.ts");
   const pair = ["early", "late"].map((id) => ({
     id, session_id: "chat", request_id: "same", role:"assistant", phase:"final_answer", text:id,
   }));
   const older = olderConversationBlocks(pair,[pair[1]]);
-  assert.deepEqual(matchingChatBlocks(older,"early"), ["early"]);
-  assert.deepEqual(matchingChatBlocks(older,"late"), []);
+  assert.deepEqual([...indexChatMatches([older], "early").ids], ["early"]);
+  assert.deepEqual([...indexChatMatches([older], "late").ids], []);
 });
 
 it("formats live model retry status with attempt/max progress in zh-CN and en-US", () => {

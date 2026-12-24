@@ -17,7 +17,7 @@ type ChatHost = {
   projects: ReadonlyMap<string, { name: string; roots: string[] }>;
 };
 
-type Filters = { query: string; project: string; host?: string; archived: boolean };
+type Filters = { searchMatches?: ReadonlySet<string>; query: string; project: string; host?: string; archived: boolean };
 type Flags = Readonly<Record<string, boolean>>;
 type Folder = { name: string; sessions: SessionSummary[] };
 const pathKey = (s: string) => s.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
@@ -44,6 +44,7 @@ export function quickChatIndex(
   const remoteProjects = new Map<string, string>();
   const query = filter.query.trim().toLowerCase();
   const counts = new Map<string, number>();
+  const workers = new Map(hosts.map(host => [host.worker.id, host.worker]));
   for (const host of hosts) {
     for (const [id, group] of host.projects) {
       if (id === "other") continue;
@@ -56,12 +57,6 @@ export function quickChatIndex(
       const id = row.local && byId.has(row.local) ? row.local : "linked:" + row.key;
       if (rows.has(id)) continue;
       const local = byId.get(id);
-      if (
-        !local &&
-        query &&
-        ![row.worker.name, row.projectName, row.root, row.session.title].join(" ").toLowerCase().includes(query)
-      )
-        continue;
       const folder = row.worker.id + "|" + row.project;
       const projectId =
         local?.project_id ||
@@ -118,7 +113,14 @@ export function quickChatIndex(
           : filter.project && session.project_id !== filter.project
       )
         return false;
-      const source = rows.get(session.id)?.worker.id || session.acp_worker_id;
+      const row = rows.get(session.id);
+      const source = row?.worker.id || session.acp_worker_id;
+      if (query && !filter.searchMatches?.has(session.id)) {
+        const worker = source ? workers.get(source) : undefined;
+        const fields = [session.title, session.cwd, session.project_id && labels.get(session.project_id),
+          row?.session.title, row?.projectName, row?.root, worker?.name, worker?.kind, !source && "Subwake"];
+        if (!fields.some(field => field && field.toLowerCase().includes(query))) return false;
+      }
       if (source) counts.set(source, (counts.get(source) || 0) + 1);
       return !filter.host || source === filter.host;
     })
@@ -139,23 +141,20 @@ export function quickChatIndex(
   return { rows, items, groups, counts };
 }
 
+export type ChatListView = "recent" | "projects" | "pinned";
+
+// Tabs are independent projections of one reconciled index. Expanding a project
+// must never change the order or membership of Recents or the search results.
 export function quickChatSections(
   index: ReturnType<typeof quickChatIndex>,
   pins: Flags,
-  expanded: Flags,
-  options: { filtered: boolean; projectsClosed: boolean; allProjects: boolean }
+  view: ChatListView,
+  filtered: boolean,
 ) {
-  if (options.filtered) return { pinned: [], folders: [], recent: index.items, hidden: 0 };
-  const sorted = [...index.groups].sort(([a], [b]) => Number(Boolean(pins[b])) - Number(Boolean(pins[a])));
-  // Keep Recents within reach even if a connected client has dozens of roots.
-  // Pinned projects stay in front. Hidden folders never swallow recent chats.
-  const limit = Math.max(6, sorted.filter(([key]) => pins[key]).length);
-  const folders = options.allProjects ? sorted : sorted.slice(0, limit);
-  const visible = new Set(options.projectsClosed ? [] : folders.filter(([id]) => expanded[id]).map(([id]) => id));
-  return {
-    pinned: index.items.filter((s) => s.pinned),
-    folders,
-    hidden: Math.max(0, sorted.length - limit),
-    recent: index.items.filter((s) => !s.pinned && !(s.project_id && visible.has(s.project_id))),
-  };
+  if (filtered || view === "recent") return { chats: index.items, folders: [] };
+  const folders = [...index.groups]
+    .filter(([id]) => view === "projects" || pins[id])
+    .sort(([a], [b]) => Number(Boolean(pins[b])) - Number(Boolean(pins[a])));
+  const chats = index.items.filter(s => view === "pinned" ? s.pinned : !s.project_id);
+  return { chats, folders };
 }

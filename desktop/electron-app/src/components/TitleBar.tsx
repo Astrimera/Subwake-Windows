@@ -361,20 +361,20 @@ export function TitleBar({
         </div>
       </div>
 
-
       <div className="cy-tb-right" ref={controlsRef}>
+        <button
+          type="button"
+          className="cy-tb-cmd-pill"
+          onClick={onOpenCommandPalette}
+          title={commandPaletteFullLabel}
+          aria-label={commandPaletteFullLabel}
+          aria-keyshortcuts="Control+K"
+        >
+          <IconSearch size={16} className="cy-tb-cmd-icon" />
+          <span className="cy-tb-cmd-label">{t("app.searchPlaceholder")}</span>
+          <kbd className="cy-kbd cy-tb-cmd-kbd">{t("app.shortcutHint")}</kbd>
+        </button>
         <div className="cy-tb-actions">
-          <button
-            type="button"
-            className="cy-tb-cmd-pill"
-            onClick={onOpenCommandPalette}
-            title={commandPaletteFullLabel}
-            aria-label={commandPaletteFullLabel}
-          >
-            <IconSearch size={16} className="cy-tb-cmd-icon" />
-            <span className="cy-tb-cmd-label">{t("app.searchPlaceholder")}</span>
-            <kbd className="cy-kbd cy-tb-cmd-kbd">{t("app.shortcutHint")}</kbd>
-          </button>
         {desktopPrompt}
         {onToggleBrowserDock ? (
           <button
@@ -829,7 +829,6 @@ export function TitleBar({
             )}
           </div>
         </div>
-
         </div>
 
         <div className="cy-tb-win-controls">

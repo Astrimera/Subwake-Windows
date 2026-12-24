@@ -1,3 +1,4 @@
+import { PageSearch } from "./PageSearch";
 import { useDeleteConfirmation } from "./useDeleteConfirmation";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
@@ -32,7 +33,6 @@ import {
   IconPlus,
   IconRefresh,
   IconSave,
-  IconSearch,
   IconShield,
   IconTerminal,
   IconTrash,
@@ -863,27 +863,7 @@ export function AgentsHooksPage({
         <>
           {/* Search Toolbar */}
           <div className="cy-page-toolbar">
-            <div className="cy-input-icon-wrap cy-page-search">
-              <IconSearch size={14} className="cy-input-leading-icon" />
-              <input
-                type="text"
-                className="cy-input cy-input-with-icon"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder={t("monitor.filterPlaceholder")}
-                aria-label={t("monitor.filterPlaceholder")}
-              />
-              {searchQuery ? (
-                <button
-                  type="button"
-                  className="cy-input-clear-btn"
-                  onClick={() => setSearchQuery("")}
-                  aria-label={t("app.close")}
-                >
-                  <IconX size={13} />
-                </button>
-              ) : null}
-            </div>
+            <PageSearch value={searchQuery} onChange={setSearchQuery} placeholder={t("monitor.filterPlaceholder")} />
           </div>
 
           {rolesError ? (
@@ -904,7 +884,7 @@ export function AgentsHooksPage({
             </div>
           ) : null}
 
-          <div className="cy-page-split">
+          <div className="cy-page-split" data-empty={!filteredRoles.length || undefined}>
             {/* Left List */}
             <div className="cy-page-list-col" role="list" aria-label={t("agentsPage.tabRoles")}>
               {rolesLoading && roles.length === 0 ? (
@@ -924,6 +904,7 @@ export function AgentsHooksPage({
                     <IconBot size={20} />
                   </div>
                   <p className="cy-empty-desc">{t("agentsPage.noRoles")}</p>
+                  <p className="cy-library-tip">{t("agentsPage.getStarted")}</p>
                   <button
                     type="button"
                     className="cy-btn cy-btn-mint cy-btn-sm"
@@ -1107,27 +1088,7 @@ export function AgentsHooksPage({
         /* ================================================================ */
         <>
           <div className="cy-page-toolbar">
-            <div className="cy-input-icon-wrap cy-page-search">
-              <IconSearch size={14} className="cy-input-leading-icon" />
-              <input
-                type="text"
-                className="cy-input cy-input-with-icon"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder={t("cli.searchHint")}
-                aria-label={t("cli.search")}
-              />
-              {searchQuery ? (
-                <button
-                  type="button"
-                  className="cy-input-clear-btn"
-                  onClick={() => setSearchQuery("")}
-                  aria-label={t("app.close")}
-                >
-                  <IconX size={13} />
-                </button>
-              ) : null}
-            </div>
+            <PageSearch value={searchQuery} onChange={setSearchQuery} placeholder={t("cli.searchHint")} label={t("cli.search")} />
           </div>
           <div className="cy-cli-page-scroll">
             <div className="cy-cli-page-inner">
@@ -1149,7 +1110,7 @@ export function AgentsHooksPage({
         /* ================================================================ */
         /* TAB 3: Local TOML Viewer / Editor                                */
         /* ================================================================ */
-        <div className="cy-page-split">
+        <div className="cy-page-split" data-empty={!creatingLocal && !localRoles.length || undefined}>
           <div className="cy-page-list-col" role="list" aria-label="TOML">
             {localError && (!conflict || creatingLocal) ? (
               <div className="cy-alert" role="alert">
@@ -1171,6 +1132,16 @@ export function AgentsHooksPage({
                   <IconFileCode size={20} />
                 </div>
                 <p className="cy-empty-desc">{t("agentsPage.noRoles")}</p>
+                {!creatingLocal && (
+                  <button type="button" className="cy-btn cy-btn-mint cy-btn-sm" disabled={savingLocal}
+                    onClick={() => {
+                      if (!createTouched) setCreateRoot(projectCwd);
+                      setCreatingLocal(true);
+                    }}>
+                    <IconPlus size={14} />
+                    {t(createTouched ? "agentsPage.resumeRole" : "agentsPage.newRole")}
+                  </button>
+                )}
               </div>
             ) : (
               localRoles.map((role) => {

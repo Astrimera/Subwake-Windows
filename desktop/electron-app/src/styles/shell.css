@@ -935,60 +935,6 @@ body.cy-is-resizing .cy-sidebar {
   margin-bottom: 8px;
 }
 
-.cy-sb-filter-box {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  height: 31px;
-  padding: 0 8px 0 10px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
-  transition: border-color var(--dur-fast) var(--ease-smooth),
-    box-shadow var(--dur-fast) var(--ease-smooth);
-}
-.cy-sb-filter-box:focus-within {
-  border-color: var(--accent);
-  box-shadow: var(--shadow-glow-accent);
-}
-
-.cy-sb-filter-icon {
-  color: var(--fg-muted);
-  flex-shrink: 0;
-}
-
-.cy-sb-filter-input {
-  flex: 1;
-  min-width: 0;
-  border: 0;
-  background: transparent;
-  color: var(--fg-primary);
-  font-size: 12.5px;
-  outline: none;
-}
-.cy-sb-filter-input::placeholder {
-  color: var(--fg-muted);
-  opacity: 0.72;
-}
-
-.cy-sb-filter-clear {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 18px;
-  height: 18px;
-  border-radius: 50%;
-  color: var(--fg-muted);
-  flex-shrink: 0;
-  transition: background var(--dur-fast) var(--ease-smooth),
-    color var(--dur-fast) var(--ease-smooth);
-}
-.cy-sb-filter-clear:hover {
-  background: var(--bg-surface-hover);
-  color: var(--fg-primary);
-}
-
-/* Quick Status Filter Pills */
 .cy-sb-status-pills {
   display: flex;
   flex-wrap: wrap;

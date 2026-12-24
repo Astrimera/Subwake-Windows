@@ -89,6 +89,38 @@ export function decodeBase64Utf8(base64: string): string {
   }
 }
 
+// A kept-alive workspace has multiple independently mounted event consumers.
+// Cross Electron's context bridge once per event and detach on last unmount.
+const eventSubscribers = new Set<(event: V1Event) => void>();
+let detachEvents: (() => void) | undefined;
+
+function subscribeToEvents(listener: (event: V1Event) => void) {
+  const bridge = getBridge();
+  if (!bridge.onV1Event) return () => {};
+  // Two components may subscribe the same callback with separate lifetimes.
+  const subscriber = (event: V1Event) => listener(event);
+  if (!detachEvents) {
+    detachEvents = bridge.onV1Event(event => {
+      for (const notify of Array.from(eventSubscribers)) {
+        if (!eventSubscribers.has(notify)) continue;
+        try {
+          notify(event);
+        } catch (error) {
+          // One faulty panel must not interrupt delivery to other panels.
+          console.error("Subwake event subscriber failed", error);
+        }
+      }
+    });
+  }
+  eventSubscribers.add(subscriber);
+  return () => {
+    if (!eventSubscribers.delete(subscriber) || eventSubscribers.size) return;
+    const detach = detachEvents;
+    detachEvents = undefined;
+    detach?.();
+  };
+}
+
 export const desktopBridge = {
   pickFolder: () => getBridge().pickFolder(),
   pickFiles: (options?: {
@@ -402,8 +434,7 @@ export const desktopBridge = {
       : Promise.resolve({ ok: false, cursor: afterSeq || 0 }),
   v1StreamStop: (): Promise<{ ok: boolean }> =>
     getBridge().v1StreamStop ? getBridge().v1StreamStop!() : Promise.resolve({ ok: true }),
-  onV1Event: (listener: (event: V1Event) => void) =>
-    getBridge().onV1Event ? getBridge().onV1Event!(listener) : () => {},
+  onV1Event: subscribeToEvents,
   onV1StreamStatus: (listener: (status: V1StreamStatusPayload) => void) =>
     getBridge().onV1StreamStatus ? getBridge().onV1StreamStatus!(listener) : () => {},
   v1StartMcpOAuth: (serverId: string): Promise<{ ok: boolean; expires_at?: number }> => {

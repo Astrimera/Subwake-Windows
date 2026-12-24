@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { chatBlockId, matchingChatBlocks, olderConversationBlocks } from "../lib/chatSearch";
+import { chatBlockId, indexChatMatches, olderConversationBlocks } from "../lib/chatSearch";
 import { extendExcerpt, loadExcerpt, type ExcerptWindow } from "../lib/chatExcerpt";
 import { type ConversationBlock } from "../lib/format";
 import { buildV1ConversationMessages } from "../lib/v1Adapters";
@@ -84,11 +84,10 @@ export function useChatSearch(
     [messages, liveMessages]
   );
   const matches = useMemo(
-    () => [...matchingChatBlocks(older, query), ...matchingChatBlocks(liveBlocks, query)],
+    () => indexChatMatches([older, liveBlocks], query),
     [older, liveBlocks, query]
   );
-  const safeIndex = matches.length ? ((index % matches.length) + matches.length) % matches.length : 0;
-  const activeId = matches[safeIndex] ?? null;
+  const { safeIndex, activeId, occurrence } = matches.at(index);
   const anchor = (query ? activeId : retained ?? remoteJump) ?? "";
   const position = useMemo(() => anchor ? older.findIndex(block => chatBlockId(block) === anchor) : -1,
     [anchor, older]);
@@ -137,7 +136,7 @@ export function useChatSearch(
     setRange({ anchor, above: above + (earlier ? 40 : 0), below: below + (earlier ? 0 : 40) });
   };
   return {
-    matches, activeId, safeIndex, displayedBlocks, paging,
+    matches, activeId, safeIndex, occurrence, displayedBlocks, paging,
     excerpt: position >= 0 ? {
       hasEarlier: start > 0 || !!snapshot?.window?.earlier,
       hasGap: end < older.length || moreLater,

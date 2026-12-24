@@ -52,7 +52,7 @@ describe("chat appearance preferences", () => {
       setItem: (key, value) => store.set(key, value),
       removeItem: (key) => store.delete(key),
     });
-    assert.equal(loadChatStyle(), "minimal");
+    assert.equal(loadChatStyle(), "classic");
     assert.equal(loadAccentColor(), "#64748b");
 
     saveChatStyle("classic");
@@ -67,14 +67,14 @@ describe("chat appearance preferences", () => {
     assert.equal(loadChatStyle(), "minimal");
     store.set(LS_CHAT_STYLE, "unknown");
     store.set(LS_ACCENT_COLOR, "invalid");
-    assert.equal(loadChatStyle(), "minimal");
+    assert.equal(loadChatStyle(), "classic");
     assert.equal(loadAccentColor(), null);
   });
 
   it("still works with blocked storage", (t) => {
     const blocked = () => { throw new Error("storage unavailable"); };
     overrideGlobal(t, "localStorage", { getItem: blocked, setItem: blocked, removeItem: blocked });
-    assert.equal(loadChatStyle(), "minimal");
+    assert.equal(loadChatStyle(), "classic");
     assert.equal(loadAccentColor(), null);
     assert.doesNotThrow(() => saveChatStyle("classic"));
     assert.doesNotThrow(() => saveAccentColor(null));
@@ -226,7 +226,7 @@ describe("appearanceSettings custom accent color math", () => {
     assert.ok(contrast(dark.accentMain, "#10121a") >= 4.0);
   });
 
-  it("preserves default violet and all 8 preset colors with white bubble text", () => {
+  it("preserves exact preset colors and keeps text readable both at rest and on hover", () => {
     const defLight = computeAccentPalette(DEFAULT_ACCENT_COLOR, "light");
     assert.equal(defLight.isDefault, true);
     assert.equal(defLight.bubbleHex, "#9b5cf6");
@@ -238,11 +238,12 @@ describe("appearanceSettings custom accent color math", () => {
     assert.equal(defDark.fgUserBubble, "#ffffff");
 
     for (const preset of ACCENT_COLOR_PRESETS) {
-      if (preset.hex === DEFAULT_ACCENT_COLOR) continue;
       for (const theme of ["light", "dark"]) {
-        const pal = computeAccentPalette(preset.hex, theme);
+        // Explicit color selection, including choosing the violet swatch.
+        const pal = computeAccentPalette(preset.hex, theme, false);
         assert.equal(pal.bubbleHex, preset.hex);
-        assert.equal(pal.fgUserBubble, "#ffffff");
+        assert.ok(contrast(pal.bubbleHex, pal.fgUserBubble) >= 4.5, preset.id);
+        assert.ok(contrast(pal.bubbleHoverHex, pal.fgUserBubble) >= 4.5, preset.id);
         assert.equal(pal.shadowUserBubble, "none");
       }
     }

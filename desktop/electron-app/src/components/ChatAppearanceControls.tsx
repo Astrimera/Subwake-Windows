@@ -52,7 +52,7 @@ export function ChatAppearanceControls({
           <div className="cy-tb-appearance-head">{styleLabel}</div>
         ) : (
           <div className="cy-setting-info">
-            <span className="cy-setting-label">{styleLabel}</span>
+            <span className="cy-setting-label" data-setting="chat-style">{styleLabel}</span>
             <span className="cy-setting-desc">{t("settings.chatStyleDesc")}</span>
           </div>
         )}
@@ -83,7 +83,7 @@ export function ChatAppearanceControls({
         ) : (
           <div className="cy-settings-accent-top">
             <div className="cy-setting-info">
-              <span className="cy-setting-label">{colorLabel}</span>
+              <span className="cy-setting-label" data-setting="accent">{colorLabel}</span>
               <span className="cy-setting-desc">{t("settings.accentColorDesc")}</span>
             </div>
             <div className="cy-settings-accent-meta">

@@ -1,3 +1,4 @@
+import { PageSearch } from "./PageSearch";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   ModelConnections,
@@ -40,7 +41,6 @@ import {
   IconFile,
   IconLayers,
   IconRefresh,
-  IconSearch,
   IconStop,
   IconTerminal,
   IconX,
@@ -1362,27 +1362,7 @@ export function MonitorPage({
                 options={monitorScopes.map(value => ({ value, label: t(scopeLabels[value]) }))}
                 onChange={value => setScope(value as MonitorScope)}
               />
-              <div className="cy-monitor-search">
-              <IconSearch size={14} className="cy-monitor-search-icon" />
-              <input
-                type="search"
-                className="cy-input cy-monitor-search-input"
-                value={query}
-                placeholder={t("monitor.filterPlaceholder")}
-                aria-label={t("monitor.filterPlaceholder")}
-                onChange={(e) => setQuery(e.target.value)}
-              />
-              {query ? (
-                <button
-                  type="button"
-                  className="cy-monitor-search-clear"
-                  aria-label={t("app.close")}
-                  onClick={() => setQuery("")}
-                >
-                  <IconX size={12} />
-                </button>
-              ) : null}
-              </div>
+              <PageSearch value={query} onChange={setQuery} placeholder={t("monitor.filterPlaceholder")} className="cy-monitor-search" />
             </div>
           </div>
 

@@ -1,3 +1,4 @@
+import { useModalDialog } from "../lib/dialogFocus";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { settingsShortcuts, type SettingsTarget } from "../lib/settingsSearch";
 import { catalogSearch } from "../lib/catalogSearch";
@@ -52,6 +53,8 @@ export interface CommandPaletteProps {
   onSelectSession: (id: string) => void;
   onNavigatePage?: (page: AppPageId) => void;
   onNewChat: () => void;
+  quickActive?: boolean;
+  onNewQuickChat?: () => void;
   onNewProject: () => void;
   onOpenGlobal: () => void;
   onOpenHistory: () => void;
@@ -97,6 +100,8 @@ export function CommandPalette({
   onSelectSession,
   onNavigatePage,
   onNewChat,
+  quickActive,
+  onNewQuickChat,
   onNewProject,
   onOpenGlobal,
   onOpenHistory,
@@ -118,21 +123,11 @@ export function CommandPalette({
   const inputRef = useRef<HTMLInputElement>(null);
   const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
 
-  useEffect(() => {
+  const dialogRef = useModalDialog(open, inputRef);
+  React.useLayoutEffect(() => {
     if (!open) return;
-    const opener = document.activeElement;
     setQuery("");
     setActiveIndex(0);
-    const frame = window.requestAnimationFrame(() => {
-      inputRef.current?.focus();
-    });
-    return () => {
-      window.cancelAnimationFrame(frame);
-      if (opener instanceof HTMLElement && opener.isConnected && opener.getClientRects().length &&
-          document.activeElement === document.body) {
-        opener.focus({ preventScroll: true });
-      }
-    };
   }, [open]);
 
   const allItems = useMemo<PaletteItem[]>(() => {
@@ -140,7 +135,7 @@ export function CommandPalette({
       {
         id: "act:new-chat",
         group: "actions",
-        shortcut: "Ctrl+N",
+        shortcut: quickActive && onNewQuickChat ? undefined : "Ctrl+N",
         label: t("command.newChat"),
         keywords: "new chat conversation compose 新对话 新建对话 独立",
         icon: <IconCompose size={15} />,
@@ -303,6 +298,18 @@ export function CommandPalette({
       },
     ];
 
+    if (onNewQuickChat) {
+      actions.splice(quickActive ? 0 : 1, 0, {
+        id: "act:new-quick-chat",
+        group: "actions",
+        shortcut: quickActive ? "Ctrl+N" : undefined,
+        label: t("v1.quickNew"),
+        keywords: "quick chat new conversation 快速对话 新建对话",
+        icon: <IconCompose size={15} />,
+        run: onNewQuickChat,
+      });
+    }
+
     const sortedSessions = [...sessions].sort(
       (a, b) => (b.updated || b.created) - (a.updated || a.created)
     );
@@ -409,6 +416,8 @@ export function CommandPalette({
     locale,
     t,
     onNewChat,
+    onNewQuickChat,
+    quickActive,
     onNewProject,
     onOpenGlobal,
     onOpenHistory,
@@ -478,7 +487,7 @@ export function CommandPalette({
     }
 
     const groups: Array<{
-      key: "actions" | "sessions" | "appearance" | "history" | "plans";
+      key: "actions" | "sessions" | "appearance" | "history" | "plans" | "recent" | "more";
       title: string;
       items: PaletteItem[];
     }> = [];
@@ -487,8 +496,12 @@ export function CommandPalette({
       groups.push({
         key: "actions",
         title: t("command.groupActions"),
-        items: actions,
+        items: !search && sessionMatches.length ? actions.splice(0, 3) : actions,
       });
+    }
+    if (!search && sessionMatches.length) {
+      groups.push({ key: "recent", title: t("v1.quickRecentSection"), items: sessionMatches.splice(0, 4) });
+      if (actions.length) groups.push({ key: "more", title: t("command.moreActions"), items: actions });
     }
     if (search && plans?.length && onOpenPlan) {
       const results: PaletteItem[] = [];
@@ -570,7 +583,7 @@ export function CommandPalette({
         onClose();
         return;
       }
-      if (flatItems.length === 0) return;
+      if (flatItems.length === 0 || e.target !== inputRef.current) return;
       if (e.key === "ArrowDown") {
         e.preventDefault();
         setActiveIndex((prev) => (prev + 1) % flatItems.length);
@@ -585,7 +598,7 @@ export function CommandPalette({
       } else if (e.key === "End") {
         e.preventDefault();
         setActiveIndex(flatItems.length - 1);
-      } else if (e.key === "Enter" && !e.isComposing && e.target === inputRef.current) {
+      } else if (e.key === "Enter") {
         e.preventDefault();
         executeItem(flatItems[activeIndex]);
       }
@@ -600,18 +613,18 @@ export function CommandPalette({
   let runningIndex = 0;
 
   return (
-    <div
+    <dialog
+      ref={dialogRef}
+      role="dialog"
       className="cy-modal-backdrop cy-cmd-backdrop"
+      aria-modal="true"
+      aria-label={t("titlebar.commandPalette")}
+      onCancel={(event) => { event.preventDefault(); onClose(); }}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div
-        className="cy-cmd-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-label={t("titlebar.commandPalette")}
-      >
+      <div className="cy-cmd-dialog">
         <div className="cy-cmd-input-row">
           <IconSearch size={16} className="cy-cmd-search-icon" />
           <input
@@ -672,9 +685,11 @@ export function CommandPalette({
                       type="button"
                       id={listId + "-" + idx}
                       role="option"
+                      tabIndex={-1}
                       aria-selected={isActive}
                       className={cn("cy-cmd-item", isActive && "is-active")}
-                      onMouseEnter={() => setActiveIndex(idx)}
+                      onMouseDown={(event) => event.preventDefault()}
+                      onMouseMove={() => setActiveIndex(idx)}
                       onClick={() => executeItem(item)}
                     >
                       <span className="cy-cmd-item-icon" aria-hidden="true">
@@ -729,6 +744,6 @@ export function CommandPalette({
           </span>
         </div>
       </div>
-    </div>
+    </dialog>
   );
 }

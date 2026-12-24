@@ -23,6 +23,7 @@ import "./styles/room-workspace.css";
 import "./styles/smooth-motion.css";
 import "./styles/navigation.css";
 import "./styles/conversation.css";
+import "./styles/workspacePages.css";
 import { I18nProvider } from "./i18n";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { App } from "./App";

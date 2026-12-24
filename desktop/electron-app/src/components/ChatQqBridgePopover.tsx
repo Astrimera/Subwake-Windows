@@ -307,7 +307,7 @@ export function ChatQqBridgePopover({
             <span className="cy-qq-hdr-label">{badgeText}</span>
           </>
         ) : (
-          <IconChat size={15.5} />
+          <span className="cy-qq-short-label" aria-hidden="true">QQ</span>
         )}
       </button>
 

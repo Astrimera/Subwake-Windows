@@ -3,7 +3,7 @@ import type { ResolvedTheme } from "../types/protocol";
 export const LS_ACCENT_COLOR = "subwake-accent-color";
 export const LS_CHAT_STYLE = "subwake-chat-style";
 export type ChatStyle = "minimal" | "classic";
-export const DEFAULT_CHAT_STYLE: ChatStyle = "minimal";
+export const DEFAULT_CHAT_STYLE: ChatStyle = "classic";
 
 export function loadChatStyle(): ChatStyle {
   try {
@@ -372,26 +372,20 @@ export function computeAccentPalette(
       : "#b794f6"
     : rgbToHex(deriveReadableAccent(baseRgb, isLight, 4.5));
 
-  // Bubble hover: stay faithful in RGB space (gentle tint/shade, never HSL neon distortion)
-  const bubbleHoverHex = isDefault
-    ? isLight
-      ? "#9150f2"
-      : "#955cf0"
-    : bubbleLum > 0.55
-      ? rgbToHex(mixRgb(bubbleRgb, accentMainRgb, 0.14))
-      : bubbleLum < 0.08
-        ? rgbToHex(mixRgb(bubbleRgb, WHITE, 0.12))
-        : rgbToHex(mixRgb(bubbleRgb, isLight ? BLACK : WHITE, 0.09));
-
-  // Crisp readable foreground text on bubbles & primary buttons:
-  // Presets (max lum ~0.415) keep pure white; pastel/bright colors get deep harmonic ink.
-  const deepInkTint = chroma >= 0.03 ? deriveReadableAccent(baseRgb, true, 4.5) : null;
-  const fgUserBubble =
-    bubbleLum > 0.45
-      ? deepInkTint
-        ? rgbToHex(mixRgb({ r: 22, g: 24, b: 32 }, deepInkTint, 0.24))
-        : "#181a24"
-      : "#ffffff";
+  // Preserve the selected fill. Choose text and hover together so even
+  // mid-tone swatches stay legible as the pointer crosses a button.
+  // The automatic violet pair is part of the original classic chat style.
+  const whiteText = isDefault || contrastRatio(bubbleRgb, WHITE) >= 4.5;
+  const ink = chroma >= 0.03
+    ? mixRgb({ r: 22, g: 24, b: 32 }, deriveReadableAccent(baseRgb, true, 4.5), 0.24)
+    : { r: 24, g: 26, b: 36 };
+  const darkInk = contrastRatio(bubbleRgb, ink) >= 4.5 ? ink : mixRgb(ink, BLACK, 0.65);
+  const foreground = whiteText ? WHITE : contrastRatio(bubbleRgb, darkInk) >= 4.5 ? darkInk : BLACK;
+  const fgUserBubble = rgbToHex(foreground);
+  const hover = mixRgb(bubbleRgb, isLight ? BLACK : WHITE, 0.09);
+  const bubbleHoverHex = rgbToHex(contrastRatio(hover, foreground) >= 4.5
+    ? hover
+    : mixRgb(bubbleRgb, whiteText ? BLACK : WHITE, 0.09));
 
   // Subtle hairline edge ONLY when a custom bubble is very close to the canvas luminance
   // (e.g. pale pastel / white on Light mode, or near-black on Dark mode).
@@ -461,6 +455,7 @@ const MANAGED_ACCENT_VARS = [
   "--bg-user-bubble-border",
   "--shadow-user-bubble",
   "--fg-user-bubble",
+  "--fg-accent-icon",
   "--brand-mint",
   "--brand-mint-dim",
   "--brand-mint-border",
@@ -519,6 +514,8 @@ export function applyAccentToRoot(rawHex: string | null, resolvedTheme: Resolved
   root.style.setProperty("--bg-user-bubble-border", palette.bubbleBorder);
   root.style.setProperty("--shadow-user-bubble", palette.shadowUserBubble);
   root.style.setProperty("--fg-user-bubble", palette.fgUserBubble);
+  root.style.setProperty("--fg-accent-icon",
+    contrastRatio(hexToRgb(palette.bubbleHex), WHITE) >= 3.3 ? "#ffffff" : palette.fgUserBubble);
   root.style.setProperty("--accent-link", palette.accentLink);
   root.style.setProperty("--accent-send-disabled", palette.sendDisabledLight);
   root.style.setProperty("--accent-3d-top", palette.accent3dTop);

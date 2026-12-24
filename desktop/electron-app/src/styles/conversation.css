@@ -1,9 +1,19 @@
+.cy-chat-bubbles .cy-chat-stream .cy-msg-row[data-find-range] {
+  outline: none;
+  background: transparent;
+  box-shadow: none;
+}
+::highlight(subwake-find) {
+  background-color: #ffce55;
+  color: #261700;
+}
+
 /* Keep the reading column and the editor on the same axis. */
 .cy-chat-workspace.cy-chat-bubbles {
   --composer-paper: var(--bg-surface);
   --composer-ink: var(--fg-primary);
   --composer-line: color-mix(in srgb, var(--fg-primary) 16%, transparent);
-  --composer-shadow: 0 2px 6px #0000000a, 0 5px 20px #00000005;
+  --composer-shadow: 0 2px 5px #20223808, 0 8px 30px #2022380c;
 }
 [data-theme="light"] .cy-app-root .cy-chat-workspace.cy-chat-bubbles {
   --message-paper: #f2f2f2;
@@ -19,10 +29,10 @@
 }
 [data-theme="dark"] .cy-app-root .cy-chat-workspace.cy-chat-bubbles {
   --message-paper: #303030;
-  --composer-paper: #2f2f2f;
+  --composer-paper: #212328;
   --composer-ink: #f1f1f1;
   --composer-line: #ffffff21;
-  --composer-shadow: 0 3px 14px #0000001c;
+  --composer-shadow: 0 3px 9px #00000016, 0 12px 26px #0000001a;
   --fg-secondary: #bbbbbb;
 }
 /* Classic uses the original bubble surfaces, spacing and column in chat.css.
@@ -41,7 +51,7 @@
 }
 .cy-app-root .cy-chat-bubbles[data-chat-style="minimal"] .cy-chat-scroll { padding-inline: clamp(14px, 2.2vw, 26px); scrollbar-gutter: auto; }
 .cy-app-root .cy-chat-workspace.has-codex-header .cy-chat-scroll {
-  mask-image: linear-gradient(transparent 33px, #000 62px);
+  mask-image: linear-gradient(transparent 54px, #000 72px);
 }
 .cy-app-root .cy-chat-workspace.has-codex-header .cy-chat-banners + .cy-chat-scroll-wrap .cy-chat-scroll { mask-image: none; }
 .cy-app-root .cy-chat-workspace.is-starting-chat::after {
@@ -52,16 +62,39 @@
 .cy-app-root .cy-chat-workspace.is-starting-chat > .cy-chat-scroll-wrap { flex: 1 1 0; min-height: 48px; }
 .cy-app-root .cy-chat-workspace.is-starting-chat > .cy-composer-dock { padding-block: 0; }
 .cy-draft-heading {
+  display: grid;
+  justify-items: center;
+  gap: 16px;
   text-align: center;
-  font-size: clamp(23px, 2vw, 28px);
-  line-height: 1.4;
-  font-weight: 550;
+  font-size: clamp(24px, 2vw, 30px);
+  line-height: 1.36;
+  font-weight: 610;
   letter-spacing: -.025em;
+  overflow-wrap: anywhere;
   color: var(--fg-primary);
   margin: 0 0 26px;
 }
-@media (max-height: 680px) {
-  .cy-draft-heading { font-size: 22px; margin-bottom: 15px; }
+.cy-draft-mark {
+  display: grid;
+  place-items: center;
+  width: 56px;
+  height: 56px;
+  color: var(--fg-accent-icon, var(--fg-user-bubble));
+  background: linear-gradient(150deg, color-mix(in srgb, var(--accent-bubble), white 18%), var(--accent-bubble) 58%, var(--accent-bubble-hover));
+  box-shadow: inset 0 1px 2px #ffffff52, inset 0 -1px 1px #0001, 0 6px 16px color-mix(in srgb, var(--accent) 22%, transparent);
+  border-radius: 18px;
+}
+.cy-draft-mark svg { filter: drop-shadow(0 1px 2px #0001); }
+@media (max-height: 730px) {
+  .cy-draft-heading { font-size: 23px; margin-bottom: 18px; gap: 12px; }
+  .cy-draft-mark { width: 44px; height: 44px; border-radius: 15px; }
+  .cy-draft-mark svg { width: 29px; height: 29px; }
+}
+@media (max-height: 590px) {
+  .cy-draft-mark { display: none; }
+}
+@media (max-height: 480px) {
+  .cy-draft-heading { display: none; }
 }
 .cy-draft-actions { display: flex; padding: 6px 4px 0; gap: 5px; }
 .cy-draft-action {
@@ -95,42 +128,47 @@
   container: editor / inline-size;
   background: var(--composer-paper);
   border: 1px solid var(--composer-line);
-  border-radius: 19px;
+  border-radius: 23px;
   box-shadow: var(--composer-shadow);
   backdrop-filter: none;
   color: var(--composer-ink);
 }
 .cy-app-root .cy-chat-workspace .cy-composer-shell.is-dot.is-focused {
-  border-color: color-mix(in srgb, var(--composer-ink) 28%, transparent);
-  box-shadow: var(--composer-shadow);
+  border-color: color-mix(in srgb, var(--accent) 56%, var(--composer-line));
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 9%, transparent), var(--composer-shadow);
 }
 .cy-app-root .cy-chat-workspace .cy-composer-shell.is-dot.is-dragging {
   border-color: var(--accent);
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
 .cy-app-root .cy-composer-shell .cy-composer-input-row.is-dot-row {
-  min-height: 48px;
-  padding: 8px 13px 5px;
+  cursor: text;
+  min-height: 52px;
+  padding: 10px 15px 6px;
   border: 0;
 }
 .cy-app-root .cy-composer-shell .cy-composer-textarea.is-dot-textarea {
   color: var(--composer-ink);
-  font-size: 15px;
+  font-size: calc(var(--chat-font-size) + 0.5px);
   font-weight: 400;
   font-family: var(--font-sans);
 }
 .cy-app-root .cy-composer-shell .cy-composer-textarea.is-dot-textarea::placeholder { color: var(--nav-muted); opacity: 1; }
 
-/* The draft owns its project. A single quiet location control sits below the editor. */
-.cy-composer-shell.is-dot.has-draft-target { margin-bottom: 40px; }
+/* Keep the project visible while composing, including when attachments wrap. */
+.cy-app-root .cy-chat-workspace.is-starting-chat .cy-composer-dock-inner { max-width: min(752px, var(--chat-max-w)); }
+.cy-app-root .cy-chat-workspace.is-starting-chat .cy-composer-input-row.is-dot-row {
+  align-items: flex-start;
+  min-height: clamp(56px, 8.5vh, 92px);
+}
 .cy-app-root .cy-chat-workspace .cy-composer-shell.is-dot .cy-composer-banner {
-  position: absolute;
-  top: calc(100% + 6px);
-  left: 4px;
-  height: 30px;
-  min-height: 0;
-  width: max-content;
-  max-width: calc(100% - 8px);
+  position: relative;
+  display: flex;
+  align-self: flex-start;
+  width: fit-content;
+  max-width: calc(100% - 24px);
+  margin: 12px 12px 0;
+  min-height: 30px;
   border: 0;
   padding: 0;
   color: var(--nav-muted);
@@ -138,20 +176,25 @@
 }
 .cy-app-root .cy-composer-shell.is-dot .cy-composer-banner-wrap .cy-composer-banner-trigger {
   container: none;
-  height: 30px;
+  height: 32px;
   min-height: 0;
-  padding: 0 8px;
+  padding: 0 12px;
   width: 100%;
   min-width: 0;
   display: inline-flex;
   align-items: center;
   gap: 7px;
   border: none;
-  border-radius: 8px;
-  color: var(--nav-muted);
-  background: transparent;
+  border-radius: 16px;
+  color: var(--fg-secondary);
+  background: var(--nav-field);
 }
-.cy-app-root .cy-composer-shell.is-dot .cy-composer-banner-trigger:is(:hover,.is-open) { color: var(--fg-primary); background: var(--nav-hover); }
+.cy-app-root .cy-composer-shell.is-dot .cy-composer-banner-wrap[data-assigned] .cy-composer-banner-trigger {
+  color: var(--nav-ink); background: var(--nav-current);
+}
+.cy-app-root .cy-composer-shell.is-dot .cy-composer-banner-wrap .cy-composer-banner-trigger:is(:hover,.is-open) {
+  color: var(--fg-primary); background: var(--nav-selection);
+}
 .cy-app-root .cy-composer-banner-trigger :is(.cy-composer-banner-icon,.cy-composer-banner-label,.cy-composer-banner-chevron) {
   font-size: 13px;
   color: inherit;
@@ -160,30 +203,30 @@
 }
 .cy-app-root .cy-composer-banner-trigger .cy-composer-banner-label { flex: 0 1 auto; max-width: none; min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 
-/* The left group determines where and how a request runs. The right group
-   determines model/effort and sends it. Keep both operable in a split pane. */
-.cy-composer-toolbar.is-dot-controls { gap: 8px; padding: 1px 9px 9px; }
+/* Runtime, model and reasoning stay adjacent in both full and split views. */
+.cy-composer-toolbar.is-dot-controls { gap: 8px; padding: 1px 11px 11px; }
 .is-dot-controls .cy-composer-tools-left, .is-dot-controls .cy-composer-tools-right {
   flex: 0 1 auto;
   flex-wrap: nowrap;
   min-width: 0;
   gap: 1px;
 }
-.is-dot-controls .cy-composer-tools-left { flex-shrink: 1.25; }
+.is-dot-controls .cy-composer-tools-left { flex: 1 1 auto; }
+.is-dot-controls .cy-composer-tools-right { margin-inline-start: auto; flex: none; }
 .is-dot-controls .cy-popover-anchor { min-width: 0; flex: none; }
 .is-dot-controls .cy-popover-anchor:is([data-cy-popover="model"],[data-cy-popover="harness"]) { flex: 0 1 auto; }
 .is-dot-controls .cy-popover-anchor[data-cy-popover="model"] { min-width: 62px; }
 .is-dot-controls .cy-popover-anchor[data-cy-popover="harness"] { min-width: 35px; }
 .cy-app-root .is-dot-controls .cy-composer-trigger {
-  height: 31px;
+  height: 32px;
   gap: 5px;
   min-width: 0;
   padding: 0 7px;
-  font-size: 12.5px;
-  font-weight: 450;
+  font-size: 13px;
+  font-weight: 500;
   white-space: nowrap;
   border: 0;
-  border-radius: 8px;
+  border-radius: 10px;
 }
 .cy-app-root .is-dot-controls .cy-popover-anchor > .cy-composer-trigger { max-width: 100%; }
 .cy-app-root .is-dot-controls .cy-composer-trigger svg { flex: none; }
@@ -193,7 +236,22 @@
 .cy-app-root .is-dot-controls :is(.cy-composer-dot-plus,.cy-composer-dot-mic,.cy-composer-dot-tune):enabled:hover {
   background: var(--nav-hover); color: var(--composer-ink);
 }
-.cy-app-root .is-dot-controls .cy-composer-trigger.cy-model-trigger { font-weight: 500; }
+.cy-app-root .is-dot-controls .cy-composer-trigger.cy-model-trigger { font-weight: 550; color: var(--composer-ink); }
+.cy-app-root .is-dot-controls .cy-composer-trigger.cy-harness-trigger { gap: 6px; color: var(--nav-ink); }
+.cy-app-root .is-dot-controls .cy-composer-trigger:is(.cy-model-trigger,.cy-harness-trigger):is(:hover,.is-open) {
+  color: var(--nav-ink); background: var(--nav-current);
+}
+.cy-app-root .is-dot-controls .cy-composer-trigger.cy-persistent-toggle.is-active { color: var(--nav-ink); background: var(--nav-current); }
+.cy-app-root .is-dot-controls .cy-composer-trigger .cy-effort-caption { color: var(--nav-muted); font-weight: 400; }
+.cy-app-root .is-dot-controls .cy-composer-trigger-label { display: block; }
+.cy-app-root .is-dot-controls .cy-composer-trigger .cy-effort-caption, .cy-options-caption { display: none; }
+@container editor (min-width: 730px) {
+  .cy-app-root .is-dot-controls .cy-composer-trigger .cy-effort-caption { display: inline; }
+}
+@container editor (min-width: 780px) {
+  .cy-app-root .is-dot-controls button.cy-composer-dot-tune { width: auto; gap: 5px; padding: 0 7px; border-radius: 10px; font-size: 13px; }
+  .cy-options-caption { display: inline; }
+}
 .cy-app-root .is-dot-controls :is([data-cy-popover="model"],[data-cy-popover="effort"]) .cy-composer-trigger > svg:first-child { display: none; }
 .cy-app-root .is-dot-controls .cy-popover-anchor[data-cy-popover="harness"] { max-width: 164px; }
 .cy-app-root .is-dot-controls .cy-popover-anchor[data-cy-popover="model"] { max-width: 192px; }
@@ -201,9 +259,10 @@
 .cy-app-root .is-dot-controls .cy-popover-anchor[data-cy-popover="permissions"] { max-width: 146px; }
 .cy-app-root .is-dot-controls .cy-composer-trigger-caret { opacity: .8; }
 .cy-app-root .is-dot-controls :is(.cy-composer-dot-plus,.cy-composer-dot-mic,.cy-composer-dot-tune) {
-  flex: none; position: relative; width: 31px; height: 31px; color: var(--fg-secondary);
+  flex: none; position: relative; width: 32px; height: 32px; color: var(--fg-secondary);
 }
-.cy-app-root .is-dot-controls .cy-composer-dot-plus { color: var(--composer-ink); }
+.cy-app-root .is-dot-controls .cy-composer-dot-plus { color: var(--composer-ink); background: var(--nav-field); margin-right: 3px; }
+.cy-app-root .is-dot-controls .cy-composer-dot-plus:enabled:hover { color: var(--nav-ink); background: var(--nav-current); }
 .cy-app-root .is-dot-controls .cy-composer-dot-tune { opacity: 1; }
 .cy-app-root .is-dot-controls .cy-composer-dot-tune.is-active { background: var(--nav-selection); }
 .cy-app-root .is-dot-controls .cy-options-indicator { position: absolute; width: 5px; height: 5px; right: 3px; top: 3px; background: var(--accent); border-radius: 50%; }
@@ -216,8 +275,8 @@
 .cy-app-root .cy-chat-workspace .is-dot-controls .cy-composer-send.cy-composer-dot-send,
 .cy-app-root .is-dot-controls .cy-composer-dot-stop {
   margin-left: 4px;
-  width: 32px;
-  height: 32px;
+  width: 34px;
+  height: 34px;
   flex: none;
   border-radius: 50%;
 }
@@ -268,7 +327,7 @@
   .is-dot-controls [data-cy-popover="permissions"] .cy-composer-trigger svg:first-child { height: 15px; width: 15px; }
   .cy-app-root .is-dot-controls .cy-composer-trigger { padding-inline: 5px; }
 }
-@container editor (max-width: 550px) {
+@container editor (max-width: 494px) {
   .is-dot-controls .cy-harness-trigger > :not(:first-child) { display: none; }
   .cy-app-root .is-dot-controls .cy-popover-anchor[data-cy-popover="harness"] { min-width: 27px; }
   .cy-app-root .is-dot-controls .cy-popover-anchor[data-cy-popover="effort"] { max-width: 80px; }
@@ -284,11 +343,14 @@
   .cy-app-root .is-dot-controls .cy-context-meter { padding-inline: 2px; }
   .cy-app-root .is-dot-controls .cy-composer-trigger-caret { display: none; }
   .cy-app-root .is-dot-controls .cy-composer-tools-right { gap: 0; }
-  .cy-app-root .is-dot-controls .cy-composer-tools-left { flex-shrink: 0; }
+  .cy-app-root .is-dot-controls .cy-composer-tools-left { gap: 0; }
   .cy-app-root .is-dot-controls :is(.cy-composer-dot-plus,.cy-composer-dot-mic,.cy-composer-dot-tune) { width: 26px; }
 }
-@container editor (max-width: 364px) {
+@container editor (max-width: 359px) {
   .cy-composer-toolbar.is-dot-controls { flex-wrap: wrap; row-gap: 3px; }
+  .cy-app-root .is-dot-controls .cy-composer-tools-left { flex-basis: 100%; }
+  .is-dot-controls .cy-harness-trigger > .cy-composer-trigger-label,
+  .is-dot-controls [data-cy-popover="permissions"] .cy-composer-trigger > .cy-composer-trigger-label { display: block; }
   .is-dot-controls .cy-composer-tools-right { margin-left: auto; max-width: 100%; }
 }
 

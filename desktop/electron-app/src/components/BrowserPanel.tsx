@@ -107,6 +107,8 @@ export const BrowserPanel = React.memo(function BrowserPanel({
 }: BrowserPanelProps) {
   const { t } = useI18n();
   const viewportRef = useRef<HTMLDivElement | null>(null);
+  const tabStrip = useRef<HTMLDivElement>(null);
+  const groupStrip = useRef<HTMLElement>(null);
   const omniboxRef = useRef<HTMLInputElement | null>(null);
   const resMenuRef = useRef<HTMLDivElement | null>(null);
   const [urlDraft, setUrlDraft] = useState("");
@@ -144,6 +146,37 @@ export const BrowserPanel = React.memo(function BrowserPanel({
   const tabId = activeTab?.id;
   const tabUrl = activeTab?.url;
   const tabLoading = !!activeTab?.loading;
+
+  // Scroll only the strip, leaving the containing workspace and WebContentsView in place.
+  useLayoutEffect(() => {
+    if (!active) return;
+    const reveal = (strip: HTMLElement | null, selector: string) => {
+      const item = strip?.querySelector<HTMLElement>(selector);
+      if (!strip || !item) return;
+      const clip = strip.getBoundingClientRect();
+      const bounds = item.getBoundingClientRect();
+      if (bounds.left < clip.left) strip.scrollLeft += bounds.left - clip.left;
+      else if (bounds.right > clip.right) strip.scrollLeft += bounds.right - clip.right;
+    };
+    reveal(tabStrip.current, '[role="tab"][aria-selected="true"]');
+    reveal(groupStrip.current, '[aria-pressed="true"]');
+  }, [active, tabId, groupId, tabs.length, groups.size, stageSize.width]);
+
+  useEffect(() => {
+    if (!active) return;
+    const addressShortcut = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
+        !(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== "l") return;
+      const address = omniboxRef.current;
+      if (!address?.checkVisibility() || address.closest("[inert]") ||
+        document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      event.preventDefault();
+      address.focus({ preventScroll: true });
+      address.select();
+    };
+    window.addEventListener("keydown", addressShortcut);
+    return () => window.removeEventListener("keydown", addressShortcut);
+  }, [active]);
   const loadNotice = activeTab?.navigation_error || (activeTab?.can_retry_stopped ? "stopped" : null);
   const noticeKey = tabId + "/" + activeTab?.navigation_id + "/" + loadNotice;
   const inRoom = roomPlacement !== undefined;
@@ -400,7 +433,8 @@ export const BrowserPanel = React.memo(function BrowserPanel({
       ) : null}
 
       {mode === "page" && (
-        <nav className="cy-browser-groups" aria-label={t("browser.projectGroups")}>
+        <nav className="cy-browser-groups" aria-label={t("browser.projectGroups")}
+          ref={groupStrip} onKeyDown={stepBrowserStrip} onWheel={scrollBrowserStrip}>
           {[...groups].map(([id, items]) => (
             <button type="button" key={id ?? ""} aria-pressed={id === groupId}
               title={id ? projects.get(id)?.root || groupName(id) : groupName(id)}
@@ -419,7 +453,8 @@ export const BrowserPanel = React.memo(function BrowserPanel({
             <span className="cy-browser-group-title">{groupName(groupId)}</span>
           </span>
         )}
-        <div className="cy-browser-tabs-scroll" role="tablist">
+        <div className="cy-browser-tabs-scroll" role="tablist" ref={tabStrip}
+          onKeyDown={stepBrowserStrip} onWheel={scrollBrowserStrip}>
           {tabs.length === 0 ? (
             <button
               type="button"
@@ -440,7 +475,7 @@ export const BrowserPanel = React.memo(function BrowserPanel({
                 <div
                   key={tab.id}
                   role="tab"
-                  tabIndex={0}
+                  tabIndex={tab.id === tabId ? 0 : -1}
                   aria-selected={tab.id === tabId}
                   title={tab.url || title}
                   className={cn("cy-browser-tab", tab.id === tabId && "is-active")}
@@ -473,6 +508,7 @@ export const BrowserPanel = React.memo(function BrowserPanel({
                   <button
                     type="button"
                     className="cy-browser-tab-close"
+                    tabIndex={tab.id === tabId ? 0 : -1}
                     aria-label={t("browser.closeTab")}
                     title={t("browser.closeTab")}
                     onClick={(e) => {
@@ -577,6 +613,8 @@ export const BrowserPanel = React.memo(function BrowserPanel({
             ref={omniboxRef}
             type="text"
             className="cy-browser-omnibox-input"
+            aria-keyshortcuts="Control+L"
+            title={t("browser.urlPlaceholder") + " (Ctrl+L)"}
             spellCheck={false}
             value={urlDraft}
             placeholder={t("browser.urlPlaceholder")}
@@ -839,3 +877,23 @@ export const BrowserPanel = React.memo(function BrowserPanel({
     </section>
   );
 });
+
+function stepBrowserStrip(event: React.KeyboardEvent<HTMLElement>) {
+  if (event.defaultPrevented || event.altKey || event.metaKey || event.ctrlKey || event.shiftKey ||
+    !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+  const items = Array.from(event.currentTarget.querySelectorAll<HTMLElement>(':scope > :is([role="tab"],button[aria-pressed])'));
+  const index = items.findIndex(item => item.contains(event.target as Node));
+  if (index === -1) return;
+  event.preventDefault();
+  const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 :
+    (index + (event.key === "ArrowLeft" ? -1 : 1) + items.length) % items.length;
+  if (next === index) return;
+  items[next].focus({ preventScroll: true });
+  items[next].click();
+}
+
+function scrollBrowserStrip(event: React.WheelEvent<HTMLElement>) {
+  const strip = event.currentTarget;
+  if (event.ctrlKey || event.metaKey || event.shiftKey || event.deltaX || strip.scrollWidth <= strip.clientWidth) return;
+  strip.scrollLeft += event.deltaY * (event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 32 : 1);
+}

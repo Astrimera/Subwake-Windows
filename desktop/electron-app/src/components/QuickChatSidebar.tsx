@@ -1,5 +1,6 @@
 import { ChatActionMenu } from "./ChatActionMenu";
-import { quickChatIndex, quickChatSections } from "../lib/quickChatIndex";
+import { SidebarSearch } from "./SidebarSearch";
+import { quickChatIndex, quickChatSections, type ChatListView } from "../lib/quickChatIndex";
 import { ConnectedChats, HostRefresh, useStoredFlags } from "./ConnectedChats";
 import { isDesktopWorker, isHarnessApp, desktopProduct } from "../lib/desktopWorkers";
 import React, { useId, useMemo, useRef, useState } from "react";
@@ -18,13 +19,11 @@ import {
   IconMore,
   IconPin,
   IconPlus,
-  IconSearch,
   IconX,
   IconCompose,
   IconRefresh,
   IconMonitor,
   IconTerminal,
-  IconSlidersHorizontal,
 } from "./Icons";
 import { CustomSelect } from "./CustomSelect";
 import "../styles/quick-import.css";
@@ -35,6 +34,7 @@ export interface QuickChatSidebarProps {
   selectedSessionId: string | null;
   isNewDraft: boolean;
   searchQuery: string;
+  searchMatches?: ReadonlySet<string>;
   onSearchQueryChange: (q: string) => void;
   projectFilter: string;
   onProjectFilterChange: (projectId: string) => void;
@@ -42,6 +42,9 @@ export interface QuickChatSidebarProps {
   onToggleArchived: () => void;
   hasMore: boolean;
   loadingMore: boolean;
+  searching: boolean;
+  searchError: string;
+  onRetry: () => void;
   onLoadMore: () => void;
   onSelectSession: (id: string) => void;
   onNewQuickChat: (project?: LocalProject) => void;
@@ -59,6 +62,7 @@ export const QuickChatSidebar = React.memo(function QuickChatSidebar({
   selectedSessionId,
   isNewDraft,
   searchQuery,
+  searchMatches,
   onSearchQueryChange,
   projectFilter,
   onProjectFilterChange,
@@ -66,6 +70,9 @@ export const QuickChatSidebar = React.memo(function QuickChatSidebar({
   onToggleArchived,
   hasMore,
   loadingMore,
+  searching,
+  searchError,
+  onRetry,
   onLoadMore,
   onSelectSession,
   onNewQuickChat,
@@ -109,29 +116,28 @@ export const QuickChatSidebar = React.memo(function QuickChatSidebar({
   const connected = React.useContext(ConnectedChats);
   const [collapsed, toggleSection] = useStoredFlags("subwake.quick.collapsed.v2");
   const [filtersOpen, setFiltersOpen] = useState(false);
-  const [searchOpen, setSearchOpen] = useState(false);
+  const [view, setView] = useState<ChatListView>(() => {
+    try {
+      const saved = localStorage.getItem("subwake.quick.view");
+      if (saved === "projects" || saved === "pinned") return saved;
+    } catch { /* Storage is optional. */ }
+    return "recent";
+  });
+  const listRef = useRef<HTMLDivElement>(null);
+  const chooseView = (next: ChatListView) => {
+    setView(next);
+    try { localStorage.setItem("subwake.quick.view", next); } catch { /* In-memory selection works. */ }
+  };
   const [source, setSource] = useState("");
-  const inputRef = useRef<HTMLInputElement>(null);
-  const searchButton = useRef<HTMLButtonElement>(null);
   const textFilter = searchQuery.trim();
   const hostFilter = connected.hosts.find((h) => h.worker.id === source);
   const filtered = Boolean(textFilter || projectFilter || hostFilter || showArchived);
-  const closeSearch = () => {
-    onSearchQueryChange("");
-    setSearchOpen(false);
-    searchButton.current?.focus();
-  };
   const clearFilters = () => {
     onSearchQueryChange("");
     onProjectFilterChange("");
     if (showArchived) onToggleArchived();
     setSource("");
     setFiltersOpen(false);
-    setSearchOpen(false);
-  };
-  const showSearch = () => {
-    setSearchOpen(true);
-    requestAnimationFrame(() => inputRef.current?.focus());
   };
 
   const handleListKey = (event: React.KeyboardEvent<HTMLDivElement>) => {
@@ -179,36 +185,32 @@ export const QuickChatSidebar = React.memo(function QuickChatSidebar({
   const [pinProjects, toggleProjectPin] = useStoredFlags("subwake.quick.pinned-projects.v1");
   const [pinRemote, toggleRemotePin] = useStoredFlags("subwake.quick.pinned-external.v1");
   const [expanded, toggleFolder] = useStoredFlags("subwake.quick.expanded-projects.v1");
-  const [allProjects, setAllProjects] = useState(false);
   const [recentLimit, setRecentLimit] = useState(40);
-  React.useEffect(() => setRecentLimit(40), [searchQuery, projectFilter, source, showArchived]);
+  React.useLayoutEffect(() => {
+    setRecentLimit(40);
+    if (listRef.current) listRef.current.scrollTop = 0;
+    setMenu(null);
+  }, [searchQuery, projectFilter, source, showArchived, view]);
   const index = useMemo(
     () =>
       quickChatIndex(sessions, projects, connected.hosts, pinRemote, {
         query: searchQuery,
+        searchMatches,
         project: projectFilter,
         host: hostFilter?.worker.id,
         archived: showArchived,
       }),
-    [sessions, projects, connected.hosts, pinRemote, searchQuery, projectFilter, hostFilter, showArchived]
+    [sessions, projects, connected.hosts, pinRemote, searchQuery, searchMatches, projectFilter, hostFilter, showArchived]
   );
-  const {
-    pinned: pinnedSessions,
-    folders,
-    recent,
-    hidden,
-  } = useMemo(
-    () =>
-      quickChatSections(index, pinProjects, expanded, {
-        filtered,
-        projectsClosed: collapsed.projects,
-        allProjects,
-      }),
-    [index, pinProjects, expanded, filtered, collapsed.projects, allProjects]
+  const { chats, folders } = useMemo(
+    () => quickChatSections(index, pinProjects, view, filtered),
+    [index, pinProjects, view, filtered]
   );
+  const views: ChatListView[] = ["recent", "projects", "pinned"];
 
   const onNew = (project?: LocalProject) => {
     clearFilters();
+    if (!project) chooseView("recent");
     onNewQuickChat(project);
   };
   const commitRename = async (session: SessionSummary) => {
@@ -240,8 +242,9 @@ export const QuickChatSidebar = React.memo(function QuickChatSidebar({
     const activeMenu = menu?.row === editKey ? menu : null;
     const isOpening = remote && connected.busy === remote.key;
     const unavailable = !!(remote?.session.missing_transcript || remote?.session.ambiguous_transcript);
-    const project = (s.project_id && projectsById.get(s.project_id)?.label) || linked?.projectName;
+    const project = (s.project_id && index.groups.get(s.project_id)?.name) || linked?.projectName;
     const title = s.title || t("sidebar.untitled");
+    const subtitle = !folder && [project, worker?.name].filter(Boolean).join(" · ");
     const updated = s.updated > 1e12 ? Math.floor(s.updated / 1000) : s.updated;
     const detail = [
       title,
@@ -259,7 +262,6 @@ export const QuickChatSidebar = React.memo(function QuickChatSidebar({
       setRenameDraft(s.title || "");
     };
     const togglePin = () => {
-      if (!s.pinned && collapsed.pinned) toggleSection("pinned");
       if (remote) toggleRemotePin(remote.key);
       else {
         if (linked && pinRemote[linked.key]) toggleRemotePin(linked.key);
@@ -357,7 +359,11 @@ export const QuickChatSidebar = React.memo(function QuickChatSidebar({
               }}
             >
               {worker && <SourceIcon size={14} className="cy-quick-owner" />}
-              <span className="cy-quick-item-title">{title}</span>
+              <span className="cy-quick-item-text">
+                <span className="cy-quick-item-title">{title}</span>
+                {subtitle && <span className="cy-quick-item-detail">{subtitle}</span>}
+              </span>
+              {!!s.pinned && <IconPin size={12} className="cy-quick-item-pin" />}
               {s.running || isOpening ? (
                 <IconRefresh size={12} className="cy-spin" />
               ) : s.unread_count > 0 ? (
@@ -385,6 +391,7 @@ export const QuickChatSidebar = React.memo(function QuickChatSidebar({
             {activeMenu && (
               <ChatActionMenu
                 {...activeMenu}
+                popoverOwner="sidebar"
                 onClose={closeMenu}
                 actions={[
                   { id: "pin", icon: <IconPin size={14} />, label: pinTitle, run: togglePin },
@@ -462,81 +469,27 @@ export const QuickChatSidebar = React.memo(function QuickChatSidebar({
           <IconSidebarLeft size={17} />
         </button>
         <span className="cy-quick-sb-title">{t("v1.quickTitle")}</span>
+        <button type="button" className="cy-icon-btn" title={t("v1.quickImport")}
+          aria-label={t("v1.quickImport")} onClick={onOpenImportChats}>
+          <IconDownload size={17} />
+        </button>
         {draftButton}
-        <button
-          type="button"
-          className={cn("cy-icon-btn", (filtersOpen || filterLabel) && "is-active")}
-          title={t("v1.quickFilters")}
-          aria-expanded={filtersOpen}
-          aria-label={t("v1.quickFilters")}
-          onClick={() => setFiltersOpen((v) => !v)}
-        >
-          <IconSlidersHorizontal size={16} />
-        </button>
-        <button
-          type="button"
-          className="cy-icon-btn"
-          ref={searchButton}
-          title={t("v1.quickSearchPlaceholder")}
-          aria-expanded={searchOpen || !!textFilter}
-          aria-label={t("v1.quickSearchPlaceholder")}
-          onClick={() => (searchOpen || textFilter ? closeSearch() : showSearch())}
-        >
-          <IconSearch size={17} />
+        <button type="button" className="cy-icon-btn cy-sidebar-compose"
+          title={t("v1.quickNew") + " (Ctrl+N)"} aria-label={t("v1.quickNew")}
+          onClick={() => onNew(projectsById.get(projectFilter))}>
+          <IconCompose size={18} />
         </button>
       </div>
-      <div className="cy-quick-shortcuts">
-        <button
-          type="button"
-          className="cy-quick-shortcut"
-          title={t("v1.quickNew") + " (Ctrl+N)"}
-          aria-label={t("v1.quickNew")}
-          onClick={() => onNew(projectsById.get(projectFilter))}
-        >
-          <IconCompose size={16} />
-          {t("v1.quickNewLabel")}
-          <kbd>Ctrl+N</kbd>
-        </button>
-        <button type="button" className="cy-quick-shortcut" title={t("v1.quickImport")} onClick={onOpenImportChats}>
-          <IconDownload size={16} />
-          {t("v1.quickShortImport")}
-        </button>
-      </div>
-      {(searchOpen || textFilter) && (
-        <div className="cy-quick-sb-search">
-          <IconSearch size={14} />
-          <input
-            ref={inputRef}
-            type="text"
-            value={searchQuery}
-            onChange={(e) => onSearchQueryChange(e.target.value)}
-            placeholder={t("v1.quickSearchPlaceholder")}
-            aria-label={t("v1.quickSearchPlaceholder")}
-            onKeyDown={(e) => {
-              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
-              if (e.key === "Enter" || e.key === "ArrowDown") {
-                e.preventDefault();
-                const first = e.currentTarget
-                  .closest("aside")
-                  ?.querySelector<HTMLButtonElement>(".cy-quick-open:enabled");
-                if (e.key === "Enter") first?.click();
-                else first?.focus();
-              } else if (e.key === "Escape") {
-                e.preventDefault();
-                e.stopPropagation();
-                closeSearch();
-              }
-            }}
-          />
-          <button type="button" className="cy-icon-btn" onClick={closeSearch} aria-label={t("common.close")}>
-            <IconX size={13} />
-          </button>
-        </div>
-      )}
+      <SidebarSearch scope="quick" placeholder={t("v1.quickSearchPlaceholder")}
+        value={searchQuery} onChange={onSearchQueryChange} expanded={filtersOpen}
+        filtered={!!filterLabel} onToggle={() => setFiltersOpen(v => !v)}
+        onReset={clearFilters} busy={searching}
+      />
       {filtersOpen ? (
         <div className="cy-quick-sb-filters">
           <CustomSelect
             className="cy-quick-sb-select"
+            popoverOwner="sidebar"
             value={projectFilter}
             ariaLabel={t("v1.quickAllProjects")}
             options={[
@@ -563,113 +516,107 @@ export const QuickChatSidebar = React.memo(function QuickChatSidebar({
           <IconX size={13} />
         </button>
       )}
-      <div className="cy-quick-sb-list" onKeyDown={handleListKey}>
+      {!filtered ? (
+        <div className="cy-list-switch" role="group" aria-label={t("v1.quickTitle")}>
+          {views.map((id, i) => (
+            <button key={id} type="button" aria-pressed={id === view} data-view={id}
+              onClick={() => chooseView(id)}
+              onKeyDown={e => {
+                if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+                e.preventDefault();
+                const next = (i + (e.key === "ArrowRight" ? 1 : -1) + views.length) % views.length;
+                chooseView(views[next]);
+                e.currentTarget.parentElement?.querySelectorAll("button")[next]?.focus();
+              }}>
+              {t("navHost." + id)}
+            </button>
+          ))}
+        </div>
+      ) : (
+        <div className="cy-quick-result-heading" role="status">{searching ? t("common.loading")
+          : textFilter ? t("v1.quickResults") : t("navHost.chats")}</div>
+      )}
+      <div className="cy-quick-sb-list" ref={listRef} onKeyDown={handleListKey} aria-busy={searching}>
+        {searchError && (
+          <div className="cy-host-error" role="alert">
+            {searchError}
+            <button type="button" className="cy-sb-show-more" onClick={onRetry}>{t("navHost.refresh")}</button>
+          </div>
+        )}
         {connected.error && (
           <div role="alert" className="cy-host-error">
             {connected.error}
           </div>
         )}
-        {!filtered &&
-          pinnedSessions.length > 0 &&
-          section(
-            "pinned",
-            t("navHost.pinned"),
-            pinnedSessions.map((s) => renderRow(s)),
-            pinnedSessions.length
-          )}
-        {!filtered &&
-          folders.length > 0 &&
-          section(
-            "projects",
-            t("navHost.projects"),
-            <>
-              {folders.map(([key, group]) => {
-                const project = projectsById.get(key);
-                const isPinned = !!pinProjects[key];
-                const show = !!expanded[key];
-                const pinTitle = t(isPinned ? "navHost.unpinProject" : "navHost.pinProject");
-                return (
-                  <div key={key} className="cy-quick-folder">
-                    <div className="cy-host-head">
-                      <button
-                        type="button"
-                        className="cy-host-toggle"
-                        aria-expanded={show}
-                        onClick={() => toggleFolder(key)}
-                        title={project?.cwd || group.name}
-                      >
-                        <span className="cy-folder-symbol">
-                          <IconFolder size={16} />
-                          <IconChevronRight size={14} className={cn("cy-sb-chevron", show && "is-open")} />
-                        </span>
-                        <span>{group.name || t("navHost.loose")}</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="cy-icon-btn cy-host-action"
-                        aria-pressed={isPinned}
-                        title={pinTitle}
-                        aria-label={pinTitle}
-                        onClick={() => toggleProjectPin(key)}
-                      >
-                        <IconPin size={14} />
-                      </button>
-                      {project && (
-                        <button
-                          type="button"
-                          className="cy-icon-btn cy-host-action"
-                          onClick={() => onNew(project)}
-                          title={t("v1.quickStartHere")}
-                          aria-label={t("v1.quickStartHere") + " · " + group.name}
-                        >
-                          <IconCompose size={14} />
-                        </button>
-                      )}
-                    </div>
-                    {show && (
-                      <div className="cy-host-nested">
-                        {!group.sessions.length && !project && (
-                          <div className="cy-host-muted">{t("navHost.empty")}</div>
-                        )}
-                        {group.sessions.map((s) => renderRow(s, key))}
-                        {!group.sessions.length && project && (
-                          <button type="button" className="cy-quick-create" onClick={() => onNew(project)}>
-                            <IconPlus size={14} />
-                            {t("v1.quickProjectEmpty")}
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-              {hidden > 0 && (
+        {folders.map(([key, group]) => {
+          const project = projectsById.get(key);
+          const isPinned = !!pinProjects[key];
+          const show = !!expanded[key];
+          const pinTitle = t(isPinned ? "navHost.unpinProject" : "navHost.pinProject");
+          return (
+            <div key={key} className="cy-quick-folder">
+              <div className="cy-host-head">
                 <button
                   type="button"
-                  className="cy-quick-create"
-                  aria-expanded={allProjects}
-                  onClick={() => setAllProjects((value) => !value)}
+                  className="cy-host-toggle"
+                  aria-expanded={show}
+                  onClick={() => toggleFolder(key)}
+                  title={project?.cwd || group.name}
                 >
-                  <IconChevronRight size={13} className={cn("cy-sb-chevron", allProjects && "is-open")} />
-                  {allProjects ? t("v1.quickFewerProjects") : t("v1.quickMoreProjects", { n: hidden })}
+                  <span className="cy-folder-symbol">
+                    <IconFolder size={16} />
+                    <IconChevronRight size={14} className={cn("cy-sb-chevron", show && "is-open")} />
+                  </span>
+                  <span>{group.name || t("navHost.loose")}</span>
+                  <small>{group.sessions.length}</small>
                 </button>
+                <button
+                  type="button"
+                  className="cy-icon-btn cy-host-action"
+                  aria-pressed={isPinned}
+                  title={pinTitle}
+                  aria-label={pinTitle}
+                  onClick={() => toggleProjectPin(key)}
+                >
+                  <IconPin size={14} />
+                </button>
+                {project && (
+                  <button
+                    type="button"
+                    className="cy-icon-btn cy-host-action"
+                    onClick={() => onNew(project)}
+                    title={t("v1.quickStartHere")}
+                    aria-label={t("v1.quickStartHere") + " · " + group.name}
+                  >
+                    <IconCompose size={14} />
+                  </button>
+                )}
+              </div>
+              {show && (
+                <div className="cy-host-nested">
+                  {!group.sessions.length && !project && (
+                    <div className="cy-host-muted">{t("navHost.empty")}</div>
+                  )}
+                  {group.sessions.map((s) => renderRow(s, key))}
+                  {!group.sessions.length && project && (
+                    <button type="button" className="cy-quick-create" onClick={() => onNew(project)}>
+                      <IconPlus size={14} />
+                      {t("v1.quickProjectEmpty")}
+                    </button>
+                  )}
+                </div>
               )}
-            </>
-          )}
-        {filtered && (
-          <div className="cy-quick-result-heading">{textFilter ? t("v1.quickResults") : t("navHost.chats")}</div>
+            </div>
+          );
+        })}
+        {!!folders.length && !!chats.length && (
+          <div className="cy-quick-result-heading">{t(view === "projects" ? "navHost.loose" : "navHost.chats")}</div>
         )}
-        {filtered
-          ? recent.slice(0, recentLimit).map((s) => renderRow(s))
-          : (recent.length > 0 || !index.items.length || hasMore) &&
-            section(
-              "recent",
-              t("v1.quickNewRecent"),
-              recent.slice(0, recentLimit).map((s) => renderRow(s))
-            )}
-        {!index.items.length && (
+        {chats.slice(0, recentLimit).map((s) => renderRow(s))}
+        {!chats.length && !folders.length && !searching && !searchError && (
           <div className="cy-quick-sb-empty">
-            {t(showArchived ? "v1.quickNoArchive" : filtered ? "v1.quickNoMatch" : "v1.quickEmpty")}
+            {t(showArchived ? "v1.quickNoArchive" : filtered ? "v1.quickNoMatch"
+              : view === "pinned" ? "v1.quickNoPins" : "v1.quickEmpty")}
             {filtered && (
               <button type="button" onClick={clearFilters}>
                 {t("v1.quickClear")}
@@ -677,12 +624,12 @@ export const QuickChatSidebar = React.memo(function QuickChatSidebar({
             )}
           </div>
         )}
-        {(filtered || !collapsed.recent) && recentLimit < recent.length && (
+        {recentLimit < chats.length && (
           <button type="button" className="cy-sb-show-more" onClick={() => setRecentLimit((v) => v + 40)}>
             {t("v1.quickLoadMore")}
           </button>
         )}
-        {hasMore && (
+        {hasMore && recentLimit >= chats.length && (
           <button type="button" className="cy-sb-show-more" disabled={loadingMore} onClick={onLoadMore}>
             {loadingMore ? t("common.loading") : t("v1.quickLoadMore")}
           </button>

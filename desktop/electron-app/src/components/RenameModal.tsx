@@ -1,3 +1,4 @@
+import { useModalDialog } from "../lib/dialogFocus";
 import React, { useEffect, useId, useRef, useState } from "react";
 import type { SessionSummary } from "../types/protocol";
 import { measureChatTitle } from "../lib/composerDraft";
@@ -40,19 +41,8 @@ export function RenameModal({
     return () => window.cancelAnimationFrame(frame);
   }, [session?.id]);
 
-  useEffect(() => {
-    if (!session) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !e.isComposing && e.keyCode !== 229 && !saving) {
-        e.preventDefault();
-        onClose();
-      }
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [session, saving, onClose]);
-
   const { shown, closingProps } = useSmoothPresence(session);
+  const dialogRef = useModalDialog(Boolean(shown), inputRef);
   if (!shown) return null;
 
   const coordinator = shown.chat_kind === "top";
@@ -70,19 +60,22 @@ export function RenameModal({
   };
 
   return (
-    <div
+    <dialog
+      ref={dialogRef}
+      role="dialog"
       className="cy-modal-backdrop"
+      aria-modal="true"
+      aria-labelledby={titleId}
+      onCancel={(event) => {
+        event.preventDefault();
+        if (!saving && session) onClose();
+      }}
       {...closingProps}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget && !saving) onClose();
       }}
     >
-      <div
-        className="cy-modal cy-rename-modal"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby={titleId}
-      >
+      <div className="cy-modal cy-rename-modal">
         <form onSubmit={handleSubmit} className="cy-rename-form">
           <div className="cy-modal-header">
             <div className="cy-modal-title-group">
@@ -156,6 +149,6 @@ export function RenameModal({
           </div>
         </form>
       </div>
-    </div>
+    </dialog>
   );
 }

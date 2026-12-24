@@ -1,3 +1,4 @@
+import { chatMatchRange } from "../lib/chatSearch";
 import { useChatSearch } from "./useChatSearch";
 import { createTailFollower, switchChatStyle } from "../lib/chatMotion";
 import type { ChatStyle } from "../lib/appearanceSettings";
@@ -519,6 +520,14 @@ export function ChatWorkspace({
   const [headerMoreOpen, setHeaderMoreOpen] = useState(false);
   const moreMenu = useSmoothPresence(headerMoreOpen || null);
   const headerMoreRef = useRef<HTMLDivElement>(null);
+  const headerMoreButton = useRef<HTMLButtonElement>(null);
+  const menuFocus = useRef<"first" | "last" | null>(null);
+  useLayoutEffect(() => {
+    if (!headerMoreOpen || !menuFocus.current) return;
+    const items = headerMoreRef.current?.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:enabled');
+    if (items?.length) items[menuFocus.current === "last" ? items.length - 1 : 0].focus();
+    menuFocus.current = null;
+  }, [headerMoreOpen]);
   const [retryingIds, setRetryingIds] = useState<Record<string, boolean>>({});
   const [cancellingRun, setCancellingRun] = useState(false);
   const [localError, setLocalError] = useState("");
@@ -536,9 +545,23 @@ export function ChatWorkspace({
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.isComposing || e.defaultPrevented) return;
+      if (e.key === "Escape" || e.key === "Tab") {
+        if (e.key === "Escape") e.preventDefault();
+        headerMoreButton.current?.focus({ preventScroll: true });
         setHeaderMoreOpen(false);
+        return;
       }
+      if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(e.key)) return;
+      const items = Array.from(headerMoreRef.current?.querySelectorAll<HTMLButtonElement>(
+        '[role="menuitem"]:enabled'
+      ) || []);
+      if (!items.length) return;
+      e.preventDefault();
+      const current = items.indexOf(document.activeElement as HTMLButtonElement);
+      const next = e.key === "Home" ? 0 : e.key === "End" ? items.length - 1 :
+        e.key === "ArrowUp" ? (current <= 0 ? items.length - 1 : current - 1) : (current + 1) % items.length;
+      items[next].focus();
     };
     window.addEventListener("pointerdown", onPointerDown, true);
     window.addEventListener("keydown", onKeyDown);
@@ -548,9 +571,7 @@ export function ChatWorkspace({
     };
   }, [headerMoreOpen]);
 
-  useEffect(() => {
-    setHeaderMoreOpen(false);
-  }, [session?.id]);
+  useEffect(() => { setHeaderMoreOpen(false); }, [session?.id, shortcutsEnabled]);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const [showScrollBtn, setShowScrollBtn] = useState(false);
   const [hasNewBelow, setHasNewBelow] = useState(false);
@@ -569,6 +590,12 @@ export function ChatWorkspace({
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const streamRef = useRef<HTMLDivElement | null>(null);
   const stickToBottomRef = useRef(true);
+  const setFollowing = useCallback((follow: boolean) => {
+    stickToBottomRef.current = follow;
+    // Native scroll anchoring is useful while reading history. At the tail it
+    // can move the viewport on reflow before ResizeObserver runs.
+    if (scrollRef.current) scrollRef.current.style.overflowAnchor = follow ? "none" : "";
+  }, []);
   const loadingOlderRef = useRef(Boolean(loadingOlderMessages));
   loadingOlderRef.current = Boolean(loadingOlderMessages);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
@@ -903,19 +930,22 @@ export function ChatWorkspace({
 
   // In-chat search (Ctrl+F)
   const focusSearchInput = useCallback(() => {
-    window.requestAnimationFrame(() => {
-      searchInputRef.current?.focus();
-      searchInputRef.current?.select();
-    });
+    searchInputRef.current?.focus({ preventScroll: true });
+    searchInputRef.current?.select();
   }, []);
+  useLayoutEffect(() => {
+    if (searchOpen) focusSearchInput();
+  }, [searchOpen, focusSearchInput]);
 
   const openSearchBar = useCallback(() => {
     if (!searchOpen && document.activeElement instanceof HTMLElement) {
-      searchOpener.current = document.activeElement;
+      searchOpener.current = headerMoreRef.current?.contains(document.activeElement)
+        ? headerMoreButton.current : document.activeElement;
     }
     searchJump.current = messageJump?.nonce;
-    setSearchOpen(true);
-    focusSearchInput();
+    setHeaderMoreOpen(false);
+    if (searchOpen) focusSearchInput();
+    else setSearchOpen(true);
   }, [focusSearchInput, searchOpen, messageJump?.nonce]);
 
   const closeSearchBar = useCallback(() => {
@@ -966,7 +996,7 @@ export function ChatWorkspace({
   }, [interruptedSearch]);
   const trimmedSearch = searchQuery.trim().toLowerCase();
 
-  const { matches: matchedBlockIds, activeId: activeMatchBlockId, safeIndex: safeSearchIndex,
+  const { matches, activeId: activeMatchBlockId, safeIndex: safeSearchIndex, occurrence,
     displayedBlocks, excerpt, loading: searchLoading, error: searchError, retry: retrySearch,
     leaveExcerpt, locating, unavailable, paging } = useChatSearch(
     isDraftingNew ? null : selectedSessionId, searchOpen && !interruptedSearch ? trimmedSearch : "", searchIndex,
@@ -988,15 +1018,6 @@ export function ChatWorkspace({
     : undefined;
 
   const branch = !history.active && !history.busy && !session?.acp_worker_id ? onBranch : undefined;
-
-  const matchedBlockIdSet = useMemo(
-    () => new Set(matchedBlockIds),
-    [matchedBlockIds]
-  );
-
-  useEffect(() => {
-    setSearchIndex(0);
-  }, [trimmedSearch]);
 
   const [tailFollower] = useState(() => createTailFollower(
     () => {
@@ -1026,7 +1047,7 @@ export function ChatWorkspace({
     for (const node of nodes) {
       if (node.getAttribute("data-block-id") === blockId) {
         cancelAutoScrollGuard();
-        stickToBottomRef.current = false;
+        setFollowing(false);
         const distance = Math.abs(node.getBoundingClientRect().top - container.getBoundingClientRect().top);
         node.scrollIntoView({
           behavior: focus || distance > container.clientHeight * 2 ||
@@ -1047,29 +1068,35 @@ export function ChatWorkspace({
       }
     }
     return false;
-  }, [cancelAutoScrollGuard]);
+  }, [cancelAutoScrollGuard, setFollowing]);
 
-  useEffect(() => {
-    if (!activeMatchBlockId) return;
-    scrollToBlock(activeMatchBlockId);
-  }, [activeMatchBlockId, safeSearchIndex, scrollToBlock]);
+  useLayoutEffect(() => {
+    const viewport = scrollRef.current;
+    if (!shortcutsEnabled || !activeMatchBlockId || !viewport) return;
+    const block = viewport.querySelector<HTMLElement>(".is-search-active[data-block-id]");
+    const range = block && chatMatchRange(block, trimmedSearch, occurrence);
+    const rect = range?.getClientRects()[0];
+    if (!block || !range || !rect) {
+      scrollToBlock(activeMatchBlockId);
+      return;
+    }
+    cancelAutoScrollGuard();
+    setFollowing(false);
+    viewport.scrollTop += rect.top - viewport.getBoundingClientRect().top - (viewport.clientHeight - rect.height) / 2;
+    if (typeof Highlight === "undefined" || !CSS.highlights) return;
+    block.dataset.findRange = "true";
+    const highlight = new Highlight(range);
+    CSS.highlights.set("subwake-find", highlight);
+    return () => {
+      delete block.dataset.findRange;
+      if (CSS.highlights.get("subwake-find") === highlight) CSS.highlights.delete("subwake-find");
+    };
+  }, [activeMatchBlockId, occurrence, trimmedSearch, searchIndex, shortcutsEnabled,
+      cancelAutoScrollGuard, scrollToBlock, setFollowing]);
 
-  const handleSearchPrev = useCallback(() => {
-    if (matchedBlockIds.length === 0) return;
-    const nextIdx =
-      (safeSearchIndex - 1 + matchedBlockIds.length) % matchedBlockIds.length;
-    setSearchIndex(nextIdx);
-    const targetId = matchedBlockIds[nextIdx];
-    if (targetId) scrollToBlock(targetId);
-  }, [matchedBlockIds, safeSearchIndex, scrollToBlock]);
-
-  const handleSearchNext = useCallback(() => {
-    if (matchedBlockIds.length === 0) return;
-    const nextIdx = (safeSearchIndex + 1) % matchedBlockIds.length;
-    setSearchIndex(nextIdx);
-    const targetId = matchedBlockIds[nextIdx];
-    if (targetId) scrollToBlock(targetId);
-  }, [matchedBlockIds, safeSearchIndex, scrollToBlock]);
+  // A single result still needs Enter to return to it after manual scrolling.
+  const handleSearchPrev = () => setSearchIndex((index) => index - 1);
+  const handleSearchNext = () => setSearchIndex((index) => index + 1);
 
   const showingWelcome = isEmptyView && displayedBlocks.length === 0;
   // A mounted chat can be behind a modal, showing a history excerpt or
@@ -1119,11 +1146,11 @@ export function ChatWorkspace({
   }, [showingWelcome, selectedSessionId]);
 
   const scrollToBottom = useCallback((smooth = true) => {
-    stickToBottomRef.current = true;
+    setFollowing(true);
     setShowScrollBtn(false);
     setHasNewBelow(false);
     tailFollower.follow(!smooth);
-  }, [tailFollower]);
+  }, [tailFollower, setFollowing]);
 
   const handleScroll = useCallback(() => {
     const el = scrollRef.current;
@@ -1132,10 +1159,10 @@ export function ChatWorkspace({
     // A small deliberate upward scroll must also suspend following.
     const nearBottom = distance <= 8;
     if (!nearBottom) cancelAutoScrollGuard();
-    stickToBottomRef.current = nearBottom;
+    setFollowing(nearBottom);
     if (nearBottom) setHasNewBelow(false);
     setShowScrollBtn(!nearBottom && distance > 96);
-  }, [cancelAutoScrollGuard, tailFollower]);
+  }, [cancelAutoScrollGuard, tailFollower, setFollowing]);
 
   // Never animate through old history, including when a chat finishes loading.
   useLayoutEffect(() => {
@@ -1182,8 +1209,14 @@ export function ChatWorkspace({
     const viewport = scrollRef.current;
     if (!node || !viewport || showingWelcome) return;
     tailFollower.follow(true);
-    const observer = new ResizeObserver(() => {
-      if (stickToBottomRef.current && !loadingOlderRef.current) tailFollower.follow();
+    const observer = new ResizeObserver((entries) => {
+      if (!stickToBottomRef.current || loadingOlderRef.current) return;
+      // Snap on window, split view or composer resize. Only animate new text.
+      if (entries.some((entry) => entry.target === viewport) && viewport.clientHeight > 0) {
+        viewport.scrollTop = viewport.scrollHeight;
+      } else {
+        tailFollower.follow();
+      }
     });
     observer.observe(node);
     observer.observe(viewport);
@@ -1417,7 +1450,7 @@ export function ChatWorkspace({
     const prevHeight = el?.scrollHeight ?? 0;
     const prevTop = el?.scrollTop ?? 0;
     cancelAutoScrollGuard();
-    stickToBottomRef.current = false;
+    setFollowing(false);
     if (excerpt) await excerpt.earlier();
     else await onLoadOlderMessages?.();
     window.requestAnimationFrame(() => {
@@ -1428,7 +1461,7 @@ export function ChatWorkspace({
         node.scrollTop = prevTop + delta;
       }
     });
-  }, [cancelAutoScrollGuard, loadingOlderMessages, onLoadOlderMessages, excerpt]);
+  }, [cancelAutoScrollGuard, loadingOlderMessages, onLoadOlderMessages, excerpt, setFollowing]);
 
   const handleOpenLightbox = useCallback((img: LightboxImage) => {
     setLightboxZoomed(false);
@@ -1439,13 +1472,13 @@ export function ChatWorkspace({
   const headerTitle = useMemo(() => {
     if (isDraftingNew) {
       if (newTarget?.kind === "project") return newTarget.label;
-      return t(chatMode === "quick" ? "v1.quickNewLabel" : "chat.defaultTitle");
+      return t("v1.quickNewLabel");
     }
     if (session?.scope === "global") {
       return coordinatorName?.trim() || session.title || t("sidebar.globalSubwake");
     }
     return session?.title || t("chat.defaultTitle");
-  }, [chatMode, coordinatorName, isDraftingNew, newTarget, session?.scope, session?.title, t]);
+  }, [coordinatorName, isDraftingNew, newTarget, session?.scope, session?.title, t]);
 
   const headerTone = useMemo(() => {
     if (isDraftingNew || !session) return "idle";
@@ -1740,13 +1773,11 @@ export function ChatWorkspace({
       hierarchyNav?.role === "worker" &&
       hierarchyNav.onNavigateParent
   );
-  const showManagerProjectTag = Boolean(
-    !isDraftingNew &&
-      chatMode !== "quick" &&
-      hierarchyNav?.role === "manager" &&
-      hierarchyNav.projectLabel &&
-      hierarchyNav.projectLabel.trim().toLowerCase() !== headerTitle.trim().toLowerCase()
-  );
+  const headerProject = chatMode === "quick" && session?.project_id
+    ? projects?.find(project => project.id === session.project_id)?.label || basename(session.cwd || "")
+    : hierarchyNav?.role === "manager" ? hierarchyNav.projectLabel : null;
+  const showProject = !isDraftingNew && headerProject &&
+    headerProject.trim().toLowerCase() !== headerTitle.trim().toLowerCase();
   const statusPillInteractive = Boolean(
     waitingForReports && asideMode === "collapsed"
   );
@@ -1865,17 +1896,14 @@ export function ChatWorkspace({
               </span>
             </>
           ) : null}
-          <h1 className="cy-chat-title" title={headerTitle}>
-            {headerTitle}
-          </h1>
-          {showManagerProjectTag && hierarchyNav?.projectLabel ? (
-            <span
-              className="cy-chat-project-tag"
-              title={effectiveWorkspacePath || hierarchyNav.projectLabel}
-            >
-              {hierarchyNav.projectLabel}
-            </span>
-          ) : null}
+          <div className="cy-conversation-heading">
+            <h1 className="cy-chat-title" title={headerTitle}>{headerTitle}</h1>
+            {showProject && (
+              <span className="cy-conversation-project" title={effectiveWorkspacePath || headerProject}>
+                <IconFolder size={12} />{headerProject}
+              </span>
+            )}
+          </div>
           {!isDraftingNew &&
           chatMode !== "quick" &&
           hierarchyNav &&
@@ -1969,13 +1997,22 @@ export function ChatWorkspace({
             <>
               <div className="cy-chat-more-wrap" ref={headerMoreRef}>
                 <button
+                  ref={headerMoreButton}
                   type="button"
                   className={cn(
                     "cy-chat-hdr-btn",
                     headerMoreOpen && "is-active"
                   )}
-                  onClick={() => {
+                  onKeyDown={(event) => {
+                    if (headerMoreOpen || !["ArrowDown", "ArrowUp"].includes(event.key)) return;
+                    event.preventDefault();
+                    menuFocus.current = event.key === "ArrowUp" ? "last" : "first";
+                    if (history.available) void history.reload();
+                    setHeaderMoreOpen(true);
+                  }}
+                  onClick={(event) => {
                     if (!headerMoreOpen && history.available) void history.reload();
+                    menuFocus.current = !headerMoreOpen && event.detail === 0 ? "first" : null;
                     setHeaderMoreOpen((v) => !v);
                   }}
                   title={t("chat.moreActions")}
@@ -1983,10 +2020,12 @@ export function ChatWorkspace({
                   aria-haspopup="menu"
                   aria-expanded={headerMoreOpen}
                 >
-                  <IconMore size={16} />
+                  <IconMore size={18} />
                 </button>
                 {moreMenu.shown && (
-                  <div className="cy-chat-more-menu" role="menu" {...moreMenu.closingProps}>
+                  <div className="cy-chat-more-menu" role="menu" aria-label={t("chat.moreActions")}
+                    onClickCapture={() => headerMoreButton.current?.focus({ preventScroll: true })}
+                    {...moreMenu.closingProps}>
                     <button
                       type="button"
                       className="cy-chat-more-item"
@@ -2066,17 +2105,6 @@ export function ChatWorkspace({
                   </div>
                 )}
               </div>
-
-              <button
-                type="button"
-                className="cy-chat-hdr-btn"
-                disabled={exporting}
-                onClick={() => void handleExportMarkdown()}
-                title={t("chat.exportMarkdown")}
-                aria-label={t("chat.exportMarkdown")}
-              >
-                <IconShare size={15.5} />
-              </button>
             </>
           ) : null}
 
@@ -2179,7 +2207,10 @@ export function ChatWorkspace({
               type="text"
               className="cy-chat-search-input"
               value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
+              onChange={(e) => {
+                setSearchIndex(0);
+                setSearchQuery(e.target.value);
+              }}
               onKeyDown={(e) => {
                 if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                 if (e.key === "Escape") {
@@ -2200,16 +2231,16 @@ export function ChatWorkspace({
               aria-label={t("chat.searchInChat")}
             />
             {trimmedSearch ? (
-              <span
+              <span role="status" aria-atomic="true"
                 className={cn(
                   "cy-chat-search-count cy-tabular",
-                  matchedBlockIds.length === 0 && "is-empty"
+                  matches.total === 0 && "is-empty"
                 )}
               >
-                {matchedBlockIds.length > 0
+                {matches.total > 0
                   ? t("chat.searchCount", {
                       current: safeSearchIndex + 1,
-                      total: matchedBlockIds.length,
+                      total: matches.total,
                     })
                   : searchLoading ? t("history.searching") : searchError ? <button type="button" title={searchError} onClick={retrySearch}>{t("common.retry")}</button> : t("chat.searchNoMatches")}
               </span>
@@ -2218,7 +2249,7 @@ export function ChatWorkspace({
             <button
               type="button"
               className="cy-chat-search-btn"
-              disabled={matchedBlockIds.length === 0}
+              disabled={matches.total === 0}
               onClick={handleSearchPrev}
               title={t("chat.searchPrev")}
               aria-label={t("chat.searchPrev")}
@@ -2228,7 +2259,7 @@ export function ChatWorkspace({
             <button
               type="button"
               className="cy-chat-search-btn"
-              disabled={matchedBlockIds.length === 0}
+              disabled={matches.total === 0}
               onClick={handleSearchNext}
               title={t("chat.searchNext")}
               aria-label={t("chat.searchNext")}
@@ -2265,7 +2296,7 @@ export function ChatWorkspace({
           onWheel={(event) => {
             if (!event.deltaY || event.ctrlKey) return;
             cancelAutoScrollGuard();
-            if (event.deltaY < 0 && event.currentTarget.scrollTop > 0) stickToBottomRef.current = false;
+            if (event.deltaY < 0 && event.currentTarget.scrollTop > 0) setFollowing(false);
           }}
           onTouchStart={cancelAutoScrollGuard}
           onPointerDown={cancelAutoScrollGuard}
@@ -2327,7 +2358,7 @@ export function ChatWorkspace({
                   const key = block.kind === "process" ? block.id : block.message.id;
                   const stableKey = getBlockStableKey(block);
                   const enterAnim = blockEnterAnims.get(stableKey) ?? null;
-                  const isSearchMatch = matchedBlockIdSet.has(key);
+                  const isSearchMatch = matches.ids.has(key);
                   const isSearchActive = activeMatchBlockId === key;
                   const proposal = workConversation && block.kind === "message"
                     && block.message.tool_name === "propose_responsibility"
@@ -2494,6 +2525,7 @@ export function ChatWorkspace({
         <div className={cn("cy-composer-dock-inner", history.active && "is-selecting-history")}>
           {showingWelcome && !session?.archived && (
             <h2 className="cy-draft-heading">
+              <span className="cy-draft-mark"><SubwakeMarkSmall size={37} /></span>
               {chatMode === "quick" || isDraftingNew ? t("v1.quickHello")
                 : session?.scope === "global" && coordinatorName?.trim()
                 ? t("chat.emptyTitleNamed", { name: coordinatorName.trim() })
