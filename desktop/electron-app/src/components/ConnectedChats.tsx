@@ -1,3 +1,4 @@
+import { ChatPreviewRow } from "./ChatPreviewRow";
 import type { ConnectedRow } from "../lib/quickChatIndex";
 import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { useI18n } from "../i18n";
@@ -231,12 +232,23 @@ export function AgentFolders({ hosts, sessions, loose, query, render, draft, sel
               </div>}
               {reveal && <div className={key === "other" ? undefined : "cy-host-nested"}>
                 {p.local.map(render)}
-                {p.remote.map(r => <button type="button" className="cy-host-session" key={r.key} title={r.session.title}
-                  disabled={!!busy || r.session.missing_transcript || r.session.ambiguous_transcript}
-                  onClick={() => open(r)}>
-                  {r.session.busy && <span className="cy-status-dot" data-tone="active" />}
-                  <span>{busy === r.key ? t("common.loading") : r.session.title || t("sidebar.untitled")}</span>
-                </button>)}
+                {p.remote.map(r => {
+                  const title = r.session.title || t("sidebar.untitled");
+                  const unavailable = r.session.missing_transcript || r.session.ambiguous_transcript;
+                  const status = unavailable ? t("v1.quickRemoteMissing") : busy === r.key ? t("common.loading")
+                    : r.session.busy ? t("status.running") : undefined;
+                  return (
+                    <ChatPreviewRow key={r.key} preview={{
+                      title, chatId: r.local, project: r.projectName, source: r.worker.name,
+                      terminal: !isDesktopWorker(r.worker), updated: r.updated, status,
+                    }}>
+                      <button type="button" className="cy-host-session" disabled={!!busy || unavailable}
+                        aria-label={[title, status].filter(Boolean).join(" · ")} onClick={() => open(r)}>
+                        <span dir="auto">{title}</span>
+                      </button>
+                    </ChatPreviewRow>
+                  );
+                })}
               </div>}
             </div>;
           })}

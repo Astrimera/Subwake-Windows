@@ -199,6 +199,9 @@ describe("Workspace layout & performance regressions", () => {
     assert.doesNotMatch(composer, /data-cy-popover="agentMode"/);
     assert.match(composer, /!isTopCoordinator/);
     assert.match(sidebar, /section:cli/);
-    assert.match(sidebar, /cy-sb-cli-tag/);
+    assert.doesNotMatch(sidebar, /cy-sb-cli-tag/);
+    assert.match(sidebar, /const source = boundWorker\?\.name/);
+    assert.match(sidebar, /<ChatPreviewRow[\s\S]*?source, status/);
+    assert.match(readAppFile("src/components/ChatPreviewRow.tsx"), /<SourceIcon[\s\S]*?\{source \|\|/);
   });
 });

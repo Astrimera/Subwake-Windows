@@ -124,3 +124,26 @@ it("Find creates a precise range for inline markup and literal punctuation", () 
   assert.deepEqual(hit.end, [3, 2]);
   assert.equal(chatMatchRange(block, "x + y", 2), null);
 });
+
+it("chat cards use the newest visible text from the hovered conversation only", () => {
+  const { latestPreview } = load("chatPreview");
+  const row = (seq, item, chat_id = "local") => ({ seq, chat_id, item });
+  const items = [
+    row(4, { type: "assistant", text: "### Update\n**Done** [report](file:///example)" }),
+    row(9, { type: "assistant", text: "other" }, "different"),
+    row(2, { type: "user", text: "question", injected_prefix: "hidden" }),
+    row(5, { type: "tool", output: "internal" }),
+    row(6, { type: "notice", text: "internal" }),
+    row(7, { type: "assistant", text: " ", calls: [{ arguments: "hidden" }] }),
+  ];
+  assert.equal(latestPreview(items, "local"), "Update Done report");
+  assert.equal(latestPreview(items, "missing"), "");
+  assert.equal(latestPreview([row(8, { type: "user", text: "x".repeat(5000) })], "local").length, 240);
+});
+
+it("chat card timestamps accept both local seconds and connected milliseconds", () => {
+  const { previewTimestamp } = load("chatPreview");
+  assert.equal(previewTimestamp(1750000000), 1750000000000);
+  assert.equal(previewTimestamp(1750000000000), 1750000000000);
+  for (const invalid of [0, -1, NaN, Infinity, 1e20]) assert.equal(previewTimestamp(invalid), 0);
+});

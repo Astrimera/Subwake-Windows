@@ -302,20 +302,14 @@
 .cy-app-root .cy-settings-rail {
   width: clamp(222px, 20vw, 260px);
   min-height: 0;
-  height: auto;
-  margin-block: var(--nav-inset);
   padding: 0 10px 10px;
-  border: none;
-  background: var(--nav-surface);
-  box-shadow: var(--nav-shadow);
-  border-radius: 17px;
   gap: 6px;
   overflow: hidden;
 }
 .cy-app-root .cy-settings-rail-head {
   display: flex;
   align-items: center;
-  height: calc(var(--window-row) - var(--nav-inset));
+  height: var(--window-row);
   padding: 0 8px;
   flex: none;
   -webkit-app-region: drag;

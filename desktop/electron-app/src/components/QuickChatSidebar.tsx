@@ -1,3 +1,4 @@
+import { ChatPreviewRow } from "./ChatPreviewRow";
 import { ChatActionMenu } from "./ChatActionMenu";
 import { SidebarSearch } from "./SidebarSearch";
 import { quickChatIndex, quickChatSections, type ChatListView } from "../lib/quickChatIndex";
@@ -21,7 +22,6 @@ import {
   IconPlus,
   IconX,
   IconCompose,
-  IconRefresh,
   IconMonitor,
   IconTerminal,
 } from "./Icons";
@@ -244,14 +244,18 @@ export const QuickChatSidebar = React.memo(function QuickChatSidebar({
     const unavailable = !!(remote?.session.missing_transcript || remote?.session.ambiguous_transcript);
     const project = (s.project_id && index.groups.get(s.project_id)?.name) || linked?.projectName;
     const title = s.title || t("sidebar.untitled");
-    const subtitle = !folder && [project, worker?.name].filter(Boolean).join(" · ");
+    const source = worker?.name || (s.acp_worker_id ? t("cli.external") : undefined);
+    const status = unavailable ? t("v1.quickRemoteMissing") : isOpening ? t("common.loading")
+      : s.running ? t("status.running") : undefined;
     const updated = s.updated > 1e12 ? Math.floor(s.updated / 1000) : s.updated;
     const detail = [
       title,
       project,
-      worker?.name,
+      source,
       formatTimeDivider(updated, locale),
-      unavailable && t("v1.quickRemoteMissing"),
+      status,
+      s.unread_count > 0 && t("sidebar.unreadLabel", { count: s.unread_count }),
+      !!s.pinned && t("navHost.pinned"),
     ]
       .filter(Boolean)
       .join(" · ");
@@ -268,13 +272,17 @@ export const QuickChatSidebar = React.memo(function QuickChatSidebar({
         void onPinSession(s.id, !s.pinned);
       }
     };
-    const SourceIcon = worker && isDesktopWorker(worker) ? IconMonitor : IconTerminal;
     const pinTitle = s.pinned ? t("v1.quickUnpin") : t("v1.quickPin");
     const archiveTitle = s.archived ? t("v1.quickUnarchive") : t("v1.quickArchive");
     return (
-      <div
+      <ChatPreviewRow
         key={s.id}
+        preview={isRenaming || menu ? null : {
+          chatId: remote ? remote.local : s.id, title, updated: s.updated, project: project || undefined,
+          source, terminal: !!worker && !isDesktopWorker(worker), status, unread: s.unread_count, pinned: !!s.pinned,
+        }}
         data-chat-id={s.id}
+        data-unread={s.unread_count > 0 || undefined}
         className={cn(
           "cy-quick-item",
           isSelected && "is-selected",
@@ -347,7 +355,6 @@ export const QuickChatSidebar = React.memo(function QuickChatSidebar({
               type="button"
               className="cy-quick-open"
               aria-current={isSelected ? "page" : undefined}
-              title={detail}
               aria-label={detail}
               disabled={unavailable || !!(remote && connected.busy)}
               onClick={() => (remote ? connected.open(remote) : onSelectSession(s.id))}
@@ -358,36 +365,36 @@ export const QuickChatSidebar = React.memo(function QuickChatSidebar({
                 }
               }}
             >
-              {worker && <SourceIcon size={14} className="cy-quick-owner" />}
-              <span className="cy-quick-item-text">
-                <span className="cy-quick-item-title">{title}</span>
-                {subtitle && <span className="cy-quick-item-detail">{subtitle}</span>}
-              </span>
-              {!!s.pinned && <IconPin size={12} className="cy-quick-item-pin" />}
-              {s.running || isOpening ? (
-                <IconRefresh size={12} className="cy-spin" />
-              ) : s.unread_count > 0 ? (
-                <span className="cy-quick-item-unread">{s.unread_count > 99 ? "99+" : s.unread_count}</span>
-              ) : (
-                updated > 0 && <time className="cy-quick-time">{shortDate(updated)}</time>
+              <span className="cy-quick-item-title" dir="auto">{title}</span>
+            </button>
+            <div className="cy-quick-tools">
+              <button type="button" className="cy-icon-btn" aria-label={pinTitle} title={pinTitle}
+                aria-pressed={!!s.pinned} onClick={togglePin}>
+                <IconPin size={14} />
+              </button>
+              {!remote && (
+                <button type="button" className="cy-icon-btn cy-quick-archive" aria-label={archiveTitle}
+                  title={archiveTitle} onClick={() => void onArchiveSession(s.id, !s.archived)}>
+                  <IconArchive size={14} />
+                </button>
               )}
-            </button>
-            <button
-              type="button"
-              className="cy-icon-btn cy-quick-more"
-              title={t("sidebar.chatActions")}
-              aria-label={t("sidebar.chatActions") + " · " + title}
-              aria-haspopup="menu"
-              aria-expanded={Boolean(activeMenu)}
-              onClick={(event) => {
-                if (activeMenu) return closeMenu();
-                const trigger = event.currentTarget;
-                const { right, bottom } = trigger.getBoundingClientRect();
-                setMenu({ row: editKey, x: right, y: bottom + 3, trigger, alignRight: true });
-              }}
-            >
-              <IconMore size={16} />
-            </button>
+              <button
+                type="button"
+                className="cy-icon-btn cy-quick-more"
+                title={t("sidebar.chatActions")}
+                aria-label={t("sidebar.chatActions") + " · " + title}
+                aria-haspopup="menu"
+                aria-expanded={Boolean(activeMenu)}
+                onClick={(event) => {
+                  if (activeMenu) return closeMenu();
+                  const trigger = event.currentTarget;
+                  const { right, bottom } = trigger.getBoundingClientRect();
+                  setMenu({ row: editKey, x: right, y: bottom + 3, trigger, alignRight: true });
+                }}
+              >
+                <IconMore size={16} />
+              </button>
+            </div>
             {activeMenu && (
               <ChatActionMenu
                 {...activeMenu}
@@ -416,19 +423,9 @@ export const QuickChatSidebar = React.memo(function QuickChatSidebar({
             )}
           </>
         )}
-      </div>
+      </ChatPreviewRow>
     );
   };
-
-  const shortDate = useMemo(() => {
-    const time = new Intl.DateTimeFormat(locale, { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
-    const date = new Intl.DateTimeFormat(locale, { month: "numeric", day: "numeric" });
-    return (ts: number) => {
-      const value = new Date(ts * 1000);
-      if (!Number.isFinite(value.getTime())) return "";
-      return value.toDateString() === new Date().toDateString() ? time.format(value) : date.format(value);
-    };
-  }, [locale]);
 
   const section = (key: string, label: string, children: React.ReactNode, count?: number) => (
     <section className="cy-quick-group" data-section={key} aria-label={label}>

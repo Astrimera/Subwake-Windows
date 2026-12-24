@@ -1,3 +1,4 @@
+import { ChatPreviewRow } from "./ChatPreviewRow";
 import { SidebarSearch } from "./SidebarSearch";
 import { ChatActionMenu, type ChatMenuAction } from "./ChatActionMenu";
 import { AgentFolders, useMatchingHosts } from "./ConnectedChats";
@@ -19,9 +20,10 @@ import type {
 } from "../types/protocol";
 import { useI18n } from "../i18n";
 import { goalCounts, type Goal } from "./ProjectGoals";
-import { isDesktopWorker, desktopProduct } from "../lib/desktopWorkers";
+import { isDesktopWorker } from "../lib/desktopWorkers";
 import {
   ACTIVE_AGENT_STATUSES,
+  basename,
   cn,
   groupSessions,
   normalizePath,
@@ -51,7 +53,6 @@ import {
   IconPlus,
   IconSummary,
   IconTerminal,
-  IconMonitor,
   IconTrash,
   IconX,
 } from "./Icons";
@@ -864,6 +865,7 @@ export function Sidebar({
   const isUnconfigured =
     connections !== null && !hasChatGPT && !hasOpenAI && customApiCount === 0;
 
+  const projectNames = useMemo(() => new Map(projects.map(p => [p.id, p.label])), [projects]);
   const renderSessionRow = (session: SessionSummary, nested = false) => {
     const isActive = selectedSessionId === session.id && !newTarget;
     const isMenuOpen = menuState?.sessionId === session.id;
@@ -878,9 +880,22 @@ export function Sidebar({
         )
       : undefined;
 
+    const project = session.project_id ? projectNames.get(session.project_id) || basename(session.cwd) : undefined;
+    const status = liveTurn?.activity || (statusInfo.visible ? t(statusInfo.key) : undefined);
+    const source = boundWorker?.name || (session.acp_worker_id ? t("cli.external") : undefined);
+    const label = [title, project, source, status, session.unread_count > 0 && t("sidebar.unreadLabel", {
+      count: session.unread_count,
+    })].filter(Boolean).join(" · ");
+    const pinLabel = t(session.pinned ? "sidebar.menuUnpin" : "sidebar.menuPin");
+
     return (
-      <div
+      <ChatPreviewRow
         key={session.id}
+        preview={menuState || projectMenuState ? null : {
+          chatId: session.id, title, updated: session.updated, project, source, status, unread: session.unread_count,
+          terminal: !!boundWorker && !isDesktopWorker(boundWorker), pinned: !!session.pinned,
+        }}
+        data-unread={session.unread_count > 0 || undefined}
         className={cn(
           "cy-sb-row",
           nested && "is-nested",
@@ -893,58 +908,17 @@ export function Sidebar({
           type="button"
           className="cy-sb-row-btn"
           onClick={() => onSelectSession(session.id)}
-          title={liveTurn ? `${title} — ${liveTurn.activity}` : title}
+          aria-label={label}
           aria-current={isActive ? "page" : undefined}
         >
-          <div className="cy-sb-row-main">
-            <span className="cy-sb-row-title-line">
-              {session.acp_worker_id ? (
-                <span className={cn("cy-sb-cli-tag", isDesktopWorker(boundWorker) && "is-desktop")}
-                  title={boundWorker?.name || t("cli.external")}>
-                  {boundWorker && isDesktopWorker(boundWorker) ? <>
-                    <IconMonitor size={11} />
-                    <span>{desktopProduct(boundWorker.kind)}</span>
-                  </> : <>
-                    <IconTerminal size={10} />
-                    <span>{boundWorker?.kind || "cli"}</span>
-                  </>}
-                </span>
-              ) : null}
-              <span className="cy-sb-row-title">{title}</span>
-            </span>
-            {liveTurn ? (
-              <span className="cy-sb-row-status" data-tone="done">
-                <span className="cy-status-dot cy-sb-row-dot is-breathing" data-tone="done" aria-hidden="true" />
-                <span className="cy-sb-row-status-text">{liveTurn.activity}</span>
-              </span>
-            ) : statusInfo.visible ? (
-              <span className="cy-sb-row-status" data-tone={statusInfo.tone}>
-                <span
-                  className={cn(
-                    "cy-status-dot cy-sb-row-dot",
-                    statusInfo.running && "is-breathing"
-                  )}
-                  data-tone={statusInfo.tone}
-                  aria-hidden="true"
-                />
-                <span className="cy-sb-row-status-text">
-                  {t(statusInfo.key)}
-                </span>
-              </span>
-            ) : null}
-          </div>
-          {session.unread_count > 0 && (
-            <span
-              className="cy-sb-unread cy-tabular"
-              aria-label={t("sidebar.unreadLabel", {
-                count: session.unread_count,
-              })}
-            >
-              {session.unread_count > 99 ? "99+" : session.unread_count}
-            </span>
-          )}
+          <span className="cy-sb-row-title" dir="auto">{title}</span>
         </button>
-
+        {session.scope !== "global" && (
+          <button type="button" className="cy-sb-row-more cy-sb-pin" aria-pressed={!!session.pinned}
+            title={pinLabel} aria-label={pinLabel} onClick={() => onTogglePin(session)}>
+            <IconPin size={14} />
+          </button>
+        )}
         <button
           type="button"
           className="cy-sb-row-more"
@@ -956,7 +930,7 @@ export function Sidebar({
         >
           <IconMore size={14} />
         </button>
-      </div>
+      </ChatPreviewRow>
     );
   };
 
