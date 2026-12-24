@@ -553,8 +553,7 @@ impl Service {
             self.world_state.reset_chat(&chat.id).await;
             return Ok(());
         }
-        let estimated = (payload_bytes as f64 / bpt as f64).ceil() as usize + images * 1844;
-        let _reservation = self.store.reserve_usage(run, estimated, false).await?;
+        let _reservation = self.store.reserve_usage(run, false).await?;
         if !self.store.begin_model(run).await? {
             return Ok(());
         }
@@ -729,7 +728,7 @@ impl Service {
             injected_prefix: None,
         }];
         let empty_files = std::collections::HashMap::new();
-        let _reservation = self.store.reserve_helper_usage(run, &history).await?;
+        let _reservation = self.store.reserve_usage(run, true).await?;
         let reply = provider::generate_with_store(
             &self.client,
             Some(&self.store),

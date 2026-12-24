@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
 import { useI18n } from "../i18n";
 import { desktopBridge } from "../lib/ipc";
-import { cacheBreakdown, usageScopes, workerOptions, type UsageScope } from "../lib/runUsage";
+import { cacheBreakdown, guardHitRate, usageScopes, workerOptions, type UsageScope } from "../lib/runUsage";
 import { v1Api } from "../lib/v1Client";
-import type { RunUsage } from "../types/protocol";
+import type { RunUsage, TaskCacheGuard } from "../types/protocol";
 
 // Mount only while the context popover is visible. Coalesce delegate events
 // and never allow simultaneous reads or a reply from a closed conversation.
@@ -42,7 +42,7 @@ function useRunUsage(chatId: string) {
     }
     const off = desktopBridge.onV1Event((event) => {
       if (event.chat_id === chatId && event.kind === "input.applied") schedule();
-      if ((event.kind === "model.completed" || event.kind === "context.usage")
+      if ((event.kind === "model.completed" || event.kind === "context.usage" || event.kind === "approval.resolved")
         && (event.chat_id === chatId || event.task_id)) schedule();
     });
     const status = desktopBridge.onV1StreamStatus((s) => {
@@ -57,6 +57,59 @@ function useRunUsage(chatId: string) {
     };
   }, [chatId]);
   return usage;
+}
+
+export function CacheGuardDetails({ guard }: { guard: TaskCacheGuard }) {
+  const { locale } = useI18n();
+  const zh = locale === "zh-CN";
+  const format = (n: number) => n.toLocaleString(locale);
+  const sampling = guard.samples < guard.window_size;
+  const rate = guardHitRate(guard, locale);
+  const status = sampling
+    ? (zh ? "采样中" : "Sampling") + " " + guard.samples + "/" + guard.window_size
+    : guard.min_hit_percent === 0 ? (zh ? "短上下文" : "Short context")
+    : zh ? "最近 " + guard.samples + " 次命中率 " + rate : "Last " + guard.samples + " · " + rate;
+  return (
+    <details className="cy-usage-diagnostics">
+      <summary>{zh ? "任务用量保护" : "Task usage guard"} · {status}</summary>
+      <div className="cy-usage-line">
+        <span>{zh ? "平均输入长度" : "Mean input length"}</span>
+        <span>{guard.samples ? format(guard.avg_input) + " tokens" : "—"}</span>
+      </div>
+      <div className="cy-usage-line">
+        <span>{zh ? "近期缓存命中率" : "Recent cache hit rate"}</span>
+        <span>{rate}</span>
+      </div>
+      <div className="cy-usage-line">
+        <span>{zh ? "暂停条件" : "Pause when"}</span>
+        <span>{sampling ? (zh ? "等待足够样本" : "Waiting for samples") : guard.min_hit_percent
+          ? (zh ? "命中率低于 " : "Hit rate below ") + guard.min_hit_percent + "%"
+          : (zh ? "短上下文不暂停" : "Off for short context")}</span>
+      </div>
+      <p>{zh
+        ? "按本任务和子代理最近 " + guard.window_size + " 次有效请求的输入量加权。跳过每次运行的首轮、辅助请求和缺少缓存统计的请求。"
+        : "Weighted by input tokens over the last " + guard.window_size + " measured requests across this task and its workers. First turns, helpers and requests without cache data are excluded."}</p>
+      <div className="cy-usage-line">
+        <span>{zh ? "平均输入长度" : "Mean input length"}</span>
+        <span>{zh ? "最低命中率" : "Minimum hit rate"}</span>
+      </div>
+      {guard.bands[0] && (
+        <div className="cy-usage-line">
+          <span>&lt; {format(guard.bands[0][0])}</span>
+          <span>{zh ? "不暂停" : "No pause"}</span>
+        </div>
+      )}
+      {guard.bands.map(([length, percent], i) => {
+        const next = guard.bands[i + 1];
+        return (
+          <div className="cy-usage-line" key={length}>
+            <span>{next ? format(length) + "–" + format(next[0] - 1) : "≥ " + format(length)}</span>
+            <span>{percent}%</span>
+          </div>
+        );
+      })}
+    </details>
+  );
 }
 
 export function RunUsageDetails({ chatId }: { chatId: string }) {
@@ -170,15 +223,7 @@ export function RunUsageDetails({ chatId }: { chatId: string }) {
           <p>{zh ? "以上为客户端观察。缓存命中只按服务端回执统计。" : "Client observations. Cache hits use provider data only."}</p>
         </details>
       )}
-      {budget && (
-        <details className="cy-usage-diagnostics">
-          <summary>{zh ? "任务用量保护" : "Task usage guard"} · {format(budget.fresh)} / {format(budget.fresh_limit)}</summary>
-          <p>{zh ? `本段包含 ${budget.members} 个运行。未缓存输入与输出合计，未知缓存按未命中计入。`
-            : `${budget.members} runs in this segment. Uncached input and output include unknown cache usage.`}</p>
-          <div className="cy-usage-line"><span>{zh ? "含缓存总量" : "Including cached"}</span><span>{format(budget.total)} / {format(budget.total_limit)}</span></div>
-          <div className="cy-usage-line"><span>{zh ? "用量缺失" : "Missing usage"}</span><span>{format(budget.missing)} / {format(budget.missing_limit)}</span></div>
-        </details>
-      )}
+      {budget?.cache_guard && <CacheGuardDetails guard={budget.cache_guard} />}
       {rate !== null && <p>{zh
         ? `缓存统计覆盖 ${format(counts.input - unknown)} / ${format(counts.input)} 个输入 token。`
         : `Cache data covers ${format(counts.input - unknown)} of ${format(counts.input)} input tokens.`}</p>}

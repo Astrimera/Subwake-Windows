@@ -911,6 +911,10 @@ export const zhCN = {
   },
   approval: {
     usageTitle: "用量保护已暂停任务",
+    cacheTitle: "缓存命中率偏低，任务已暂停",
+    cacheReason: "本任务最近 {{samples}} 次有效请求平均输入 {{length}} token，缓存命中率 {{rate}}，低于该长度的 {{threshold}}% 阈值。",
+    cacheWaiting: "同一任务中的其他运行正在等待用量确认。",
+    cacheHint: "继续会恢复本任务中因用量保护暂停的请求，并重新采样。工具权限仍需单独检查。停止仅结束本次运行。",
     usageFresh: "本段按未缓存计入的输入和输出合计已达 {{limit}} token。",
     usageUnknown: "另有 {{count}} 个输入 token 未返回缓存统计，保护阈值按未命中计算。",
     usageTotal: "本段总用量已达 {{limit}} token，含缓存输入。",

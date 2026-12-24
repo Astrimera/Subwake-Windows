@@ -229,9 +229,20 @@ pub(super) async fn record(
 ) -> Result<bool> {
     // Compaction can return before the first acting step.
     let mut counters = Counters::load(db, &run.id).await?.unwrap_or_default();
-    super::usage_budget::charge(db, run, usage, false).await?;
+    let root = super::usage_budget::charge(db, run, usage, None).await?;
     counters.advance(run.steps + 1, usage);
     counters.visual = usage_guard::account(counters.visual.take(), usage, calls);
+    // Visual operations can be stopped before the next tool. Use exactly
+    // the same task window as the pre-request guard. Never hold a final answer.
+    let rate = if let Some(window) = &mut counters.visual
+        && !calls.is_empty()
+    {
+        let rate = super::usage_budget::cache_window(db, &root).await?;
+        window.paused = rate.low();
+        Some(rate)
+    } else {
+        None
+    };
     let mut completed = json!({"message_seq":message, "step":run.steps+1,
         "model_id":run.model_id, "effort":run.effort, "usage":usage});
     if message.is_none() {
@@ -242,7 +253,7 @@ pub(super) async fn record(
     }
     let event = run_event(db, run, "model.completed", completed).await?;
     counters.save(db, &run.id, event, message).await?;
-    usage_guard::pause_if_needed(db, run, counters.visual.as_ref()).await
+    usage_guard::pause_if_needed(db, run, counters.visual.as_ref(), rate.as_ref()).await
 }
 
 impl Store {
@@ -264,7 +275,7 @@ impl Store {
     async fn record_helper(&self, run: &Run, source: &str, usage: &Value) -> Result<()> {
         let mut tx = self.write().await?;
         let existing = Counters::load(&mut tx, &run.id).await?;
-        super::usage_budget::charge(&mut tx, run, usage, source != "receipt").await?;
+        super::usage_budget::charge(&mut tx, run, usage, Some(source)).await?;
         let new = existing.is_none();
         let mut counters = existing.unwrap_or_default();
         let mut charge = Totals::sample(usage);

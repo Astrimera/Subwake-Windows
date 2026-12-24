@@ -917,6 +917,10 @@ export const enUS: DeepString<I18nSchema> = {
   },
   approval: {
     usageTitle: "Task paused by usage limit",
+    cacheTitle: "Task paused for low cache reuse",
+    cacheReason: "The last {{samples}} measured requests averaged {{length}} input tokens. The cache hit rate was {{rate}}, below the {{threshold}}% threshold for this length.",
+    cacheWaiting: "Another run in this task is waiting for a usage decision.",
+    cacheHint: "Resume restarts sampling and releases usage holds for this task. Tool permissions are checked separately. Stop ends only this run.",
     usageFresh: "Input counted as uncached plus output reached {{limit}} tokens in this segment.",
     usageUnknown: "The provider omitted cache data for another {{count}} input tokens. The limit treats them as uncached.",
     usageTotal: "Total usage reached {{limit}} tokens in this segment, including cached input.",

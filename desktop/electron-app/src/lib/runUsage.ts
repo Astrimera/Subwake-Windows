@@ -1,4 +1,4 @@
-import type { RunTokenCounts, RunUsage } from "../types/protocol";
+import type { RunTokenCounts, RunUsage, TaskCacheGuard } from "../types/protocol";
 
 export type UsageScope = "total" | "direct" | "workers" | "last";
 
@@ -26,4 +26,11 @@ export function cacheBreakdown(counts: RunTokenCounts) {
     rate: measured ? cached / measured : null,
     partial: counts.partial || counts.missing_input > 0 || counts.missing_output > 0,
   };
+}
+
+// A rate just below the threshold must not round up to the threshold on a pause card.
+export function guardHitRate(guard: TaskCacheGuard, locale: string) {
+  if (!guard.measured_input) return "—";
+  const hundredths = Math.floor(guard.cached * 10_000 / guard.measured_input);
+  return (hundredths / 10_000).toLocaleString(locale, { style: "percent", maximumFractionDigits: 2 });
 }

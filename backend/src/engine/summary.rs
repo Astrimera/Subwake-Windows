@@ -140,7 +140,7 @@ impl Service {
             injected_prefix: None,
         }];
         let _reservation = match owner {
-            Some(run) => Some(self.store.reserve_helper_usage(run, &history).await?),
+            Some(run) => Some(self.store.reserve_usage(run, true).await?),
             None => None,
         };
         let reply = tokio::time::timeout(

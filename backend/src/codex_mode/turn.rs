@@ -579,7 +579,7 @@ impl Service {
         let (_, available) = compaction_limits(&prep.selected.model.spec, prep.cfg.model_auto_compact_token_limit);
         let estimate = request_tokens(&request);
         check_fit(estimate, available)?;
-        let _reservation = self.store.reserve_usage(run, estimate, false).await?;
+        let _reservation = self.store.reserve_usage(run, false).await?;
         let step = run.steps + 1;
         if !self.store.begin_model(run).await? {
             return Ok(());
@@ -1482,7 +1482,7 @@ impl Service {
         let started = tokio::time::Instant::now();
         let bytes = serde_json::to_vec(&request)?.len();
         let estimated = request_tokens(&request);
-        let _reservation = self.store.reserve_usage(run, estimated, false).await?;
+        let _reservation = self.store.reserve_usage(run, false).await?;
         self.store.emit_ephemeral(run, "context.compacting", json!({
             "attempt":attempt,"mode":mode,"bytes":bytes,"estimated_tokens":estimated
         }));

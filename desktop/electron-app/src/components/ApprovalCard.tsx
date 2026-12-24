@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from "react";
 import { useI18n } from "../i18n";
 import { cn } from "../lib/format";
+import { guardHitRate } from "../lib/runUsage";
 import { approvalShell } from "../lib/approvalReply";
 import { ReviewReason } from "./CommandSupervision";
 import type { PendingRequest, RequestQuestion, V1ApprovalDetail } from "../types/protocol";
@@ -285,7 +286,9 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
   const isUsagePause = v1Detail?.kind === "usage_pause";
   const usage = isUsagePause ? v1Detail.usage : undefined;
   const taskBudget = isUsagePause && v1Detail.task_budget ? v1Detail.budget : undefined;
-  const title = isUsagePause ? t("approval.usageTitle")
+  const guard = isUsagePause ? v1Detail.cache_guard : undefined;
+  const title = guard && v1Detail?.trigger === "cache_hit_rate" ? t("approval.cacheTitle")
+    : isUsagePause ? t("approval.usageTitle")
     : v1QuestionTitle || (isQuestionMode ? t("approval.titleQuestion") : t("approval.titleConfirm"));
   const headerMethodBadge = isUsagePause ? "" : isV1
     ? v1QuestionAbout || v1Detail?.tool || v1Detail?.action || ""
@@ -326,7 +329,19 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
               {t("approval.extraReview", { round: v1Detail.review_override.round })}
             </p>
           )}
-          {taskBudget && v1Detail ? (
+          {guard ? (
+            <>
+              <p className="cy-approval-reason">
+                {v1Detail?.trigger === "paused" ? t("approval.cacheWaiting") : t("approval.cacheReason", {
+                  samples: guard.samples,
+                  length: guard.avg_input.toLocaleString(locale),
+                  rate: guardHitRate(guard, locale),
+                  threshold: guard.min_hit_percent,
+                })}
+              </p>
+              <p className="cy-approval-reason">{t("approval.cacheHint")}</p>
+            </>
+          ) : taskBudget && v1Detail ? (
             <>
               <p className="cy-approval-reason">{locale.startsWith("zh") ? v1Detail.summary :
                 `Task usage paused across ${taskBudget.members} runs. ${taskBudget.fresh.toLocaleString(locale)} uncached input and output tokens including unknown cache usage. ${taskBudget.context_tokens.toLocaleString(locale)} tokens for context requests. Largest consumer #${v1Detail.top_run}. ${v1Detail.in_flight ?? 0} in flight.`}</p>

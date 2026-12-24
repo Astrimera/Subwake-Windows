@@ -30,6 +30,18 @@ CREATE TABLE IF NOT EXISTS usage_members (
 );
 CREATE INDEX IF NOT EXISTS usage_members_root ON usage_members(root_id);
 
+-- A bounded, task-local window of measured input. Historical totals mix cold
+-- starts, helpers and unknown cache data, so never reconstruct samples from them.
+CREATE TABLE IF NOT EXISTS usage_cache_samples (
+    seq INTEGER PRIMARY KEY,
+    root_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    run_id TEXT NOT NULL REFERENCES usage_members(run_id) ON DELETE CASCADE,
+    input INTEGER NOT NULL CHECK (input > 0),
+    cached INTEGER NOT NULL CHECK (cached BETWEEN 0 AND input)
+);
+CREATE INDEX IF NOT EXISTS usage_cache_by_root ON usage_cache_samples(root_id,seq);
+CREATE INDEX IF NOT EXISTS usage_cache_by_run ON usage_cache_samples(run_id);
+
 -- A small fallback for inactive chats. Only written when the event log is
 -- trimmed. Carries the display measurement, never provider data or messages.
 CREATE TABLE IF NOT EXISTS archived_context_windows (

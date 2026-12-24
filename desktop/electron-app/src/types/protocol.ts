@@ -1879,6 +1879,7 @@ export interface V1TaskDetail {
 
 export interface V1ApprovalDetail {
   task_budget?: boolean;
+  cache_guard?: TaskCacheGuard;
   budget?: TaskBudgetSegment;
   in_flight?: number;
   next_fresh?: number;
@@ -1887,7 +1888,7 @@ export interface V1ApprovalDetail {
   reserved_total?: number;
   top_run?: number;
   usage?: { steps: number; input: number; cached: number; unknown_cache?: number; output: number; missing: number };
-  trigger?: "missing" | "fresh" | "total";
+  trigger?: "cache_hit_rate" | "paused" | "missing" | "fresh" | "total";
   limit?: number;
   shell_argument?: "cmd" | "command";
   remember_prefix?: string[];
@@ -2152,7 +2153,18 @@ export interface RunTokenCounts {
   partial: boolean;
 }
 
+export interface TaskCacheGuard {
+  samples: number;
+  window_size: number;
+  measured_input: number;
+  cached: number;
+  avg_input: number;
+  min_hit_percent: number;
+  bands: [number, number][];
+}
+
 export interface TaskBudgetSegment {
+  cache_guard?: TaskCacheGuard;
   members: number;
   fresh: number;
   total: number;
@@ -2162,7 +2174,7 @@ export interface TaskBudgetSegment {
 }
 
 export interface RunUsage {
-  task_budget?: (TaskBudgetSegment & { fresh_limit: number; total_limit: number; missing_limit: number }) | null;
+  task_budget?: TaskBudgetSegment | null;
   direct: RunTokenCounts;
   total: RunTokenCounts;
   workers: RunTokenCounts;

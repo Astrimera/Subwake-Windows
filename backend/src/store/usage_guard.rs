@@ -2,7 +2,7 @@
 //! It must never authorize the underlying command, even in full-access mode.
 use super::{
     approvals::record_request, effects::PendingCall, events::run_event,
-    recovery::request_cancel_in, runs::change_state,
+    recovery::request_cancel_in, runs::change_state, usage_budget::CacheWindow,
 };
 use crate::engine::context::calibration::UsageMetrics;
 use crate::error::{Fault, Result};
@@ -11,9 +11,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::SqliteConnection;
 
-pub(super) const FRESH_LIMIT: u64 = 1_000_000;
-pub(super) const TOTAL_LIMIT: u64 = 10_000_000;
-pub(super) const MISSING_LIMIT: u64 = 100;
 pub(super) const KIND: &str = "usage_pause";
 
 #[derive(Default, Deserialize, Serialize)]
@@ -25,14 +22,10 @@ pub(super) struct Window {
     unknown_cache: u64,
     output: u64,
     missing: u64,
-    paused: bool,
+    pub(super) paused: bool,
 }
 
 impl Window {
-    fn fresh(&self) -> u64 {
-        self.input.saturating_sub(self.cached)
-    }
-
     fn add(&mut self, usage: &Value) {
         let metrics = UsageMetrics::extract(usage);
         let input = metrics.input_tokens.unwrap_or(0);
@@ -57,49 +50,13 @@ impl Window {
         }
     }
 
-    fn excessive(&self) -> bool {
-        self.fresh().saturating_add(self.output) >= FRESH_LIMIT
-            || self.input.saturating_add(self.output) >= TOTAL_LIMIT
-            || self.missing >= MISSING_LIMIT
-    }
-
-    fn detail(&self) -> Value {
-        let (trigger, limit, reason) = if self.missing >= MISSING_LIMIT {
-            (
-                "missing",
-                MISSING_LIMIT,
-                format!("已有 {MISSING_LIMIT} 轮未返回输入用量"),
-            )
-        } else if self.fresh().saturating_add(self.output) >= FRESH_LIMIT {
-            (
-                "fresh",
-                FRESH_LIMIT,
-                format!("未缓存输入和输出合计已达 {} 万 token", FRESH_LIMIT / 10_000),
-            )
-        } else {
-            (
-                "total",
-                TOTAL_LIMIT,
-                format!("含缓存的总用量已达 {} 万 token", TOTAL_LIMIT / 10_000),
-            )
-        };
-        let unknown = if self.unknown_cache > 0 {
-            format!(
-                "其中 {} 个输入 token 未返回缓存统计，保护阈值按未命中计算。",
-                self.unknown_cache
-            )
-        } else {
-            String::new()
-        };
+    fn detail(&self, rate: &CacheWindow) -> Value {
         let text = format!(
-            "电脑或浏览器操作已暂停。{reason}。本段共 {} 轮，按未缓存计入的输入 {}，缓存输入 {}，输出 {}。{unknown}继续将重新计数，工具权限仍单独检查。拒绝将停止本次任务。",
-            self.steps,
-            self.fresh(),
-            self.cached,
-            self.output,
+            "电脑或浏览器操作已暂停。{}继续会重新采样，工具权限仍单独检查。停止只结束本次运行。",
+            rate.reason()
         );
         json!({"kind":KIND, "title":"用量保护", "tool":"用量保护",
-            "summary":text, "text":text, "trigger":trigger, "limit":limit, "usage":self})
+            "summary":text, "text":text, "trigger":"cache_hit_rate", "cache_guard":rate, "usage":self})
     }
 }
 
@@ -122,9 +79,6 @@ pub(super) fn account(previous: Option<Window>, usage: &Value, calls: &[Call]) -
         window = Window::default();
     }
     window.add(usage);
-    // A final answer needs no extra approval. Hold the first real pending
-    // call; no synthetic tool result is inserted into the prompt.
-    window.paused = !calls.is_empty() && window.excessive();
     Some(window)
 }
 
@@ -132,8 +86,9 @@ pub(super) async fn pause_if_needed(
     db: &mut SqliteConnection,
     run: &Run,
     window: Option<&Window>,
+    rate: Option<&CacheWindow>,
 ) -> Result<bool> {
-    let Some(window) = window.filter(|w| w.paused) else {
+    let (Some(window), Some(rate)) = (window.filter(|w| w.paused), rate) else {
         return Ok(false);
     };
     let call: PendingCall = sqlx::query_as(
@@ -143,7 +98,7 @@ pub(super) async fn pause_if_needed(
     .bind(&run.id)
     .fetch_one(&mut *db)
     .await?;
-    record_request(db, run, &call, window.detail()).await?;
+    record_request(db, run, &call, window.detail(rate)).await?;
     Ok(true)
 }
 
@@ -176,6 +131,18 @@ pub(super) async fn resolve(
     if super::usage_budget::resume(db, run, approval).await? {
         return Ok(());
     }
+    restore_call(db, run, call_id).await?;
+    change_state(db, run, "queued", None).await?;
+    Ok(())
+}
+
+// A shared resume only releases the usage hold. The real call must still
+// pass normal tool authorization even when another worker resumed the task.
+pub(super) async fn restore_call(
+    db: &mut SqliteConnection,
+    run: &Run,
+    call_id: &str,
+) -> Result<()> {
     let changed = sqlx::query(
         "UPDATE calls SET state='pending',approved=0 WHERE id=? AND run_id=? AND state='approval'",
     )
@@ -187,7 +154,6 @@ pub(super) async fn resolve(
     if changed != 1 {
         return Err(Fault::conflict("usage pause no longer pending"));
     }
-    change_state(db, run, "queued", None).await?;
     Ok(())
 }
 
@@ -227,59 +193,83 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn limits_include_cached_traffic_and_missing_usage() {
-        let mut window = Window::default();
-        window.add(&json!({"input_tokens":TOTAL_LIMIT-1,"input_tokens_details":{"cached_tokens":TOTAL_LIMIT-1}}));
-        assert_eq!(window.fresh(), 0);
-        assert!(!window.excessive());
-        window.add(&json!({"input_tokens":1,"cached_tokens":1}));
-        assert_eq!(window.detail()["trigger"], "total");
-        assert!(window.excessive());
-        let mut missing = Window::default();
-        for _ in 0..MISSING_LIMIT {
-            assert!(!missing.excessive());
-            missing.add(&Value::Null);
-        }
-        assert!(missing.excessive());
-        assert_eq!(missing.detail()["trigger"], "missing");
-        let mut invalid = Window::default();
-        invalid.add(&json!({"input_tokens": 15, "cached_tokens": 16}));
-        assert_eq!(invalid.fresh(), 15);
-        assert_eq!(invalid.unknown_cache, 15);
+    async fn step(store: &Store, run: &Run, tool: &str, usage: Value) -> Result<()> {
+        reply(store, run, &[tool], usage).await?;
+        assert!(store.approvals(true).await?.is_empty());
+        let call = store.next_call(run).await?.unwrap();
+        store.finish_call(run, &call, &json!({"ok":true})).await?;
+        Ok(())
     }
 
     #[tokio::test]
-    async fn compaction_counts_toward_visual_protection_without_manufacturing_approvals()
-    -> Result<()> {
+    async fn cold_short_and_unmeasured_requests_do_not_trip_visual_protection() -> Result<()> {
         let (_dir, store) = fresh().await?;
         store.submit("top", prompt("usage", "inspect")).await?;
         let run = claim(&store).await?;
         store.apply_inputs(&run).await?;
-        reply(
+        step(
             &store,
             &run,
-            &[crate::browser::TOOL],
-            json!({"input_tokens":900_000}),
+            crate::browser::TOOL,
+            json!({"input_tokens":1_200_000,"cached_tokens":0}),
         )
         .await?;
-        let first = store.next_call(&run).await?.unwrap();
-        store.finish_call(&run, &first, &json!({"ok":true})).await?;
+        for _ in 0..8 {
+            for raw in [
+                Value::Null,
+                json!({"input_tokens":500_000}),
+                json!({"input_tokens":500_000,"cached_tokens":500_001}),
+            ] {
+                step(&store, &run, crate::browser::TOOL, raw).await?;
+            }
+        }
         store
-            .account_helper(&run, "ledger", &json!({"input_tokens":100_000}))
-            .await;
-        assert!(store.approvals(true).await?.is_empty());
-        reply(&store, &run, &["list_files"], json!({"input_tokens":40})).await?;
-        let cards = store.approvals(true).await?;
-        assert_eq!(cards.len(), 1);
-        assert_eq!(cards[0]["detail"]["usage"]["input"], 1_000_040);
-        store
-            .account_helper(&run, "ledger", &json!({"input_tokens":70}))
+            .account_helper(
+                &run,
+                "ledger",
+                &json!({"input_tokens":950_000,"cached_tokens":0}),
+            )
             .await;
         let current = store.latest_run_usage("top").await?;
-        assert_eq!(current["visual"]["paused"], true);
-        assert_eq!(current["visual"]["input"], 1_000_040);
-        assert_eq!(current["total"]["input"], 1_000_110);
+        assert_eq!(current["task_budget"]["cache_guard"]["samples"], 0);
+        assert_eq!(current["visual"]["unknown_cache"], 8_000_000);
+        assert_eq!(current["total"]["context_tokens"], 950_000);
+        for _ in 0..8 {
+            step(
+                &store,
+                &run,
+                crate::browser::TOOL,
+                json!({"input_tokens":12_000,"cached_tokens":0,"output_tokens":150_000}),
+            )
+            .await?;
+        }
+        let current = store.latest_run_usage("top").await?;
+        assert_eq!(current["task_budget"]["cache_guard"]["min_hit_percent"], 0);
+        drop(
+            store
+                .reserve_usage(&store.run(&run.id).await?, false)
+                .await?,
+        );
+        Ok(())
+    }
+
+    async fn warm_visual(store: &Store, run: &Run) -> Result<()> {
+        step(
+            store,
+            run,
+            crate::computer::TOOL,
+            json!({"input_tokens":1_200_000,"input_tokens_details":{"cached_tokens":700_000}}),
+        )
+        .await?;
+        for _ in 0..7 {
+            step(
+                store,
+                run,
+                "list_files",
+                json!({"input_tokens":100_000,"cached_tokens":50_000}),
+            )
+            .await?;
+        }
         Ok(())
     }
 
@@ -289,18 +279,7 @@ mod tests {
         store.submit("top", prompt("usage", "inspect")).await?;
         let run = claim(&store).await?;
         store.apply_inputs(&run).await?;
-        reply(
-            &store,
-            &run,
-            &[crate::computer::TOOL],
-            json!({
-                "input_tokens":1_200_000,"input_tokens_details":{"cached_tokens":700_000}
-            }),
-        )
-        .await?;
-        assert!(store.approvals(true).await?.is_empty());
-        let first = store.next_call(&run).await?.unwrap();
-        store.finish_call(&run, &first, &json!({"ok":true})).await?;
+        warm_visual(&store, &run).await?;
         // A dormant visual worker can lose its last SSE event when a busy
         // sibling fills the log before restart. The guard must not lose usage.
         sqlx::query(
@@ -310,7 +289,7 @@ mod tests {
         .execute(&store.pool)
         .await?;
         assert!(store.prune_old_events(1000).await? > 0);
-        assert_eq!(store.latest_context_usage("top").await?["used"], 1_200_000);
+        assert_eq!(store.latest_context_usage("top").await?["used"], 100_000);
         assert_eq!(
             sqlx::query_scalar::<_, i64>(
                 "SELECT count(*) FROM events WHERE kind='model.completed'"
@@ -328,9 +307,19 @@ mod tests {
         assert_eq!(cards.len(), 1);
         let card = &cards[0];
         assert_eq!(card["detail"]["kind"], KIND);
-        assert_eq!(card["detail"]["usage"]["steps"], 2);
-        assert_eq!(card["detail"]["usage"]["cached"], 800_010);
-        assert_eq!(card["detail"]["trigger"], "fresh");
+        assert_eq!(card["detail"]["usage"]["steps"], 9);
+        assert_eq!(card["detail"]["usage"]["cached"], 1_150_010);
+        assert_eq!(card["detail"]["trigger"], "cache_hit_rate");
+        assert_eq!(card["detail"]["cache_guard"]["cached"], 450_010);
+        assert_eq!(card["detail"]["cache_guard"]["avg_input"], 162_500);
+        assert_eq!(card["detail"]["cache_guard"]["min_hit_percent"], 80);
+        store
+            .account_helper(&run, "ledger", &json!({"input_tokens":70}))
+            .await;
+        assert_eq!(
+            store.latest_run_usage("top").await?["visual"]["paused"],
+            true
+        );
         let id = card["id"].as_str().unwrap();
         assert_eq!(
             store.decide_with_options(id, true, true).await?.state,
@@ -340,7 +329,7 @@ mod tests {
         assert!(store.decide(id, false).await.is_err());
         let resumed = claim(&store).await?;
         assert_eq!(resumed.id, run.id);
-        assert_eq!(resumed.steps, 2);
+        assert_eq!(resumed.steps, 9);
         let held = store.next_call(&resumed).await?.unwrap();
         assert_eq!(card["call_id"], held.id);
         assert_eq!(held.call.name, "run_command");
@@ -370,54 +359,91 @@ mod tests {
         store
             .finish_call(&resumed, &second, &json!({"ok":true}))
             .await?;
-        reply(&store, &run, &["list_files"], json!({"input_tokens":1})).await?;
-        assert!(store.approvals(true).await?.is_empty());
-        let next = store.next_call(&resumed).await?.unwrap();
-        store
-            .finish_call(&resumed, &next, &json!({"ok":true}))
-            .await?;
-        reply(
+        assert_eq!(
+            store.segment_usage(&resumed.id).await?["cache_guard"]["samples"],
+            0
+        );
+        step(
             &store,
-            &run,
-            &["list_files"],
-            json!({"input_tokens":FRESH_LIMIT-1}),
+            &resumed,
+            "list_files",
+            json!({"input_tokens":1_000_000,"cached_tokens":0}),
         )
         .await?;
-        assert_eq!(
-            store.approvals(true).await?[0]["detail"]["usage"]["input"],
-            FRESH_LIMIT
-        );
         let usage = store.latest_run_usage("top").await?;
-        assert_eq!(usage["direct"]["requests"], 4);
-        assert_eq!(usage["direct"]["input"], 2_800_000);
-        assert_eq!(usage["direct"]["measured_input"], 1_800_000);
-        assert_eq!(usage["direct"]["cached"], 800_010);
+        assert_eq!(usage["direct"]["requests"], 11);
+        assert_eq!(usage["direct"]["input"], 3_500_070);
+        assert_eq!(usage["direct"]["measured_input"], 3_500_000);
+        assert_eq!(usage["direct"]["cached"], 1_150_010);
         assert_eq!(usage["direct"]["output"], 10);
-        assert_eq!(usage["visual"]["unknown_cache"], FRESH_LIMIT);
-        assert_eq!(usage["visual"]["steps"], 2);
+        assert_eq!(usage["visual"]["steps"], 1);
+        assert_eq!(usage["task_budget"]["cache_guard"]["samples"], 1);
+        Ok(())
+    }
+
+    async fn paused_worker(store: &Store) -> Result<(Run, Run)> {
+        store.submit("top", prompt("parent", "inspect")).await?;
+        let parent = claim(store).await?;
+        store.apply_inputs(&parent).await?;
+        drop(store.reserve_usage(&parent, false).await?);
+        let mut spec = task_spec("browser", "");
+        spec.target_chat_id = None;
+        spec.task_kind = Some(crate::orchestration::TaskKind::BrowserResearch);
+        let task = store.delegate("top", Some(&parent), spec).await?;
+        let worker = claim(store).await?;
+        assert_eq!(worker.task_id.as_deref(), Some(task.id.as_str()));
+        store.apply_inputs(&worker).await?;
+        warm_visual(store, &worker).await?;
+        reply(
+            store,
+            &worker,
+            &[crate::browser::TOOL, "list_files"],
+            json!({"input_tokens":200_000,"cached_tokens":0}),
+        )
+        .await?;
+        assert_eq!(store.run(&worker.id).await?.state, "waiting_approval");
+        Ok((parent, worker))
+    }
+
+    #[tokio::test]
+    async fn resuming_a_model_request_releases_the_worker_without_granting_its_tool() -> Result<()>
+    {
+        let (_dir, store) = fresh().await?;
+        let (parent, worker) = paused_worker(&store).await?;
+        assert_eq!(
+            store
+                .reserve_usage(&parent, false)
+                .await
+                .err()
+                .unwrap()
+                .code,
+            "usage_paused"
+        );
+        let cards = store.approvals(true).await?;
+        assert_eq!(cards.len(), 2);
+        let hold = cards
+            .iter()
+            .find(|c| c["detail"]["task_budget"] == true)
+            .unwrap();
+        assert_eq!(hold["detail"]["trigger"], "paused");
+        let id = hold["id"].as_str().unwrap();
+        assert_eq!(store.decide(id, true).await?.state, "queued");
+        assert_eq!(store.run(&worker.id).await?.state, "queued");
+        assert!(store.approvals(true).await?.is_empty());
+        let call = store.next_call(&worker).await?.unwrap();
+        assert_eq!(call.call.name, crate::browser::TOOL);
+        assert!(!call.approved);
+        assert_eq!(
+            store.segment_usage(&worker.id).await?["cache_guard"]["samples"],
+            0
+        );
         Ok(())
     }
 
     #[tokio::test]
     async fn stop_cancels_the_worker_and_all_pending_calls() -> Result<()> {
         let (_dir, store) = fresh().await?;
-        store.submit("top", prompt("parent", "inspect")).await?;
-        let parent = claim(&store).await?;
-        store.apply_inputs(&parent).await?;
-        let mut spec = task_spec("browser", "");
-        spec.target_chat_id = None;
-        spec.task_kind = Some(crate::orchestration::TaskKind::BrowserResearch);
-        let task = store.delegate("top", Some(&parent), spec).await?;
-        let worker = claim(&store).await?;
-        assert_eq!(worker.task_id.as_deref(), Some(task.id.as_str()));
-        store.apply_inputs(&worker).await?;
-        reply(
-            &store,
-            &worker,
-            &[crate::browser::TOOL, "list_files"],
-            json!({"input_tokens":FRESH_LIMIT}),
-        )
-        .await?;
+        let (parent, worker) = paused_worker(&store).await?;
         let cards = store.approvals(true).await?;
         let id = cards[0]["id"].as_str().unwrap();
         assert_eq!(store.decide(id, false).await?.state, "cancelled");
@@ -434,13 +460,14 @@ mod tests {
         store.submit("top", prompt("normal", "inspect")).await?;
         let run = claim(&store).await?;
         store.apply_inputs(&run).await?;
-        for (tool, count) in [("list_files", TOTAL_LIMIT), (crate::browser::TOOL, 1)] {
-            reply(&store, &run, &[tool], json!({"input_tokens":count})).await?;
-            assert!(store.approvals(true).await?.is_empty());
-            let call = store.next_call(&run).await?.unwrap();
-            store.finish_call(&run, &call, &json!({"ok":true})).await?;
-        }
-        reply(&store, &run, &[], json!({"input_tokens":FRESH_LIMIT})).await?;
+        warm_visual(&store, &run).await?;
+        reply(
+            &store,
+            &run,
+            &[],
+            json!({"input_tokens":120_000,"cached_tokens":0}),
+        )
+        .await?;
         assert!(store.approvals(true).await?.is_empty());
         assert!(store.run(&run.id).await?.answer_ready);
         Ok(())
