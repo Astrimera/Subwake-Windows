@@ -107,3 +107,8 @@ __pycache__/
 
 # Subwake local runtime data
 /desktop/runtime-connections/
+
+# Local projects and coursework
+/dancing-line/
+/Macbeth_Act1_Act2_Summary.docx
+/Macbeth_Act1_Act2_Summary_Concise.docx
