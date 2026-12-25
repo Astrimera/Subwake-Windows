@@ -5,6 +5,30 @@ type DeepString<T> = {
 };
 
 export const enUS: DeepString<I18nSchema> = {
+  ui: {
+    "PleaseFollowUpOn": "Please follow up on ",
+    "OnThisComputerRemindMeTo": "On this computer, remind me to ",
+    "PleaseAskTheProjectManagerToFollowUpOn": "Please ask the project manager to follow up on ",
+    "AssignInChat": "Assign in chat",
+    "AskTheProjectManagerToFollowThisWork": "Ask the project manager to follow this work",
+    "ThisFileCannotBePreviewedHereOpenItFromTheOriginalChat": "This file cannot be previewed here. Open it from the original chat.",
+    "Recommended": "Recommended",
+    "OrTypeACustomAnswer": "Or type a custom answer…",
+    "Local": "Local",
+    "Paused": "Paused",
+    "ThisCheckoutUsesItsAssignedTaskBranch": "This checkout uses its assigned task branch",
+    "ReplyToFollowUp": "Reply to follow-up",
+    "FollowUpsAndReminders": "Follow-ups and reminders",
+    "LocalReminders": "Local reminders",
+    "CouldNotVerifyTheTaskWorkspaceFileActionsAreUnavailable": "Could not verify the task workspace. File actions are unavailable.",
+    "TheTaskCheckoutWasRemoved": "The task checkout was removed.",
+    "CheckingTheTaskWorkspace": "Checking the task workspace…",
+    "IsolatedCheckout": "Isolated checkout",
+    "ProjectGoals": "Project goals",
+    "Goals": "Goals",
+    "CommandsHooks": "Commands & hooks",
+    "AutoInGlobal": "Auto in Global"
+  },
   navHost: { chats: "Chats",recent: "Recent",projects: "Projects",pinned: "Pinned",loose: "No project",refresh: "Refresh",retry: "Reconnect",unavailable: "Couldn’t connect. Refresh to retry.",empty: "No chats",pinProject: "Pin project",unpinProject: "Unpin project",connected: "Connected apps",viewAll: "View all chats" },
   cli: {
     harness: "Select harness",

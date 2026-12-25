@@ -45,6 +45,7 @@ const {
   startEventStream,
   stopEventStream,
 } = require("./coordinatorClient.cjs");
+const { desktopLocale, desktopStrings, trayCount, formatTrayTooltip, localizeMenuRoles } = require("./desktopLocale.cjs");
 const { DesktopUpdater } = require("./desktopUpdater.cjs");
 const { installationInfo } = require("./updateReleases.cjs");
 const { prepareUpdateInstaller } = require("./updateInstall.cjs");
@@ -309,6 +310,8 @@ function getBuiltinBrowser() {
 const activeNotifications = new Set();
 
 let currentTrayMenuKey = "";
+let currentLocale;
+let syncWindowsTasks;
 let uiLogWriteQueue = Promise.resolve();
 
 const chatgptLogin = {
@@ -685,10 +688,8 @@ function showDesktopNotification(payload) {
   }
 
   try {
-    const zh = payload.locale === "zh-CN" || (!payload.locale && app.getLocale().startsWith("zh"));
-    const privateBody = payload.urgent
-      ? (zh ? "有新事项需要处理，点击查看。" : "An item needs your attention. Click to view.")
-      : (zh ? "有新消息，点击查看。" : "New message. Click to view.");
+    const labels = desktopStrings(payload.locale || currentLocale || app.getLocale());
+    const privateBody = payload.urgent ? labels.urgent : labels.message;
     const notif = new Notification({
       title: desktopPreferences.notificationPreviews ? title : "Subwake",
       body: desktopPreferences.notificationPreviews ? body : privateBody,
@@ -1857,48 +1858,32 @@ function showMainWindow() {
   mainWindow.focus();
 }
 
-function trayCount(value) {
-  return Number.isSafeInteger(value) && value > 0 ? Math.min(value, 9999) : 0;
-}
-
-function formatTrayTooltip(info, zh) {
-  const running = trayCount(info?.running);
-  const approvals = trayCount(info?.approvals);
-  const unread = trayCount(info?.unread);
-  const scheduled = trayCount(info?.scheduled);
-  const parts = [];
-  if (running) parts.push(zh ? `${running} 项运行中` : `${running} running`);
-  if (approvals) parts.push(zh ? `${approvals} 项待审批` : `${approvals} pending approval${approvals === 1 ? "" : "s"}`);
-  if (unread) parts.push(zh ? `${unread} 条未读` : `${unread} unread`);
-  if (scheduled) parts.push(zh ? `${scheduled} 项已安排` : `${scheduled} scheduled`);
-  return ["Subwake", ...parts].join(" · ");
-}
-
-function updateTrayMenu(zh, scheduled) {
-  const key = `${zh}:${scheduled}`;
+function updateTrayMenu(locale, scheduled) {
+  const key = `${locale}:${scheduled}`;
   if (currentTrayMenuKey === key) return;
   const open = (command) => {
     showMainWindow();
     emitMenuCommand(command);
   };
-  const schedules = zh ? "定时任务" : "Schedules";
+  const labels = desktopStrings(locale);
+  const { schedules } = labels;
   const menu = Menu.buildFromTemplate([
-    { label: zh ? "显示 Subwake" : "Show Subwake", click: showMainWindow },
+    { label: labels.show, click: showMainWindow },
     {
       label: scheduled ? `${schedules} (${scheduled})` : schedules,
       click: () => open("open-automations"),
     },
-    { label: zh ? "监控台" : "Global Agents Monitor", click: () => open("open-monitor") },
-    { label: zh ? "设置" : "Settings", click: () => open("open-settings") },
+    { label: labels.monitor, click: () => open("open-monitor") },
+    { label: labels.settings, click: () => open("open-settings") },
     { type: "separator" },
     {
-      label: zh ? "隐藏窗口，保留后台运行" : "Hide window and keep running",
+      label: labels.hide,
       click: () => {
         if (mainWindow && !mainWindow.isDestroyed()) mainWindow.hide();
       },
     },
     {
-      label: zh ? "退出并停止后台任务" : "Quit and stop background tasks",
+      label: labels.quitAndStop,
       click: () => {
         if (agentRestartReserved) return;
         quitFromTray = true;
@@ -1912,11 +1897,12 @@ function updateTrayMenu(zh, scheduled) {
 }
 
 function updateTrayStatus(info) {
-  if (!tray || tray.isDestroyed()) return { ok: false };
   try {
-    const zh = info?.locale ? info.locale === "zh-CN" : app.getLocale().startsWith("zh");
-    tray.setToolTip(formatTrayTooltip(info, zh));
-    updateTrayMenu(zh, trayCount(info?.scheduled));
+    const locale = desktopLocale(info?.locale || app.getLocale());
+    if (locale !== currentLocale) installApplicationMenu(locale);
+    if (!tray || tray.isDestroyed()) return { ok: false };
+    tray.setToolTip(formatTrayTooltip(info, locale));
+    updateTrayMenu(locale, trayCount(info?.scheduled));
     return { ok: true };
   } catch {
     return { ok: false };
@@ -1943,7 +1929,7 @@ function installSystemTray() {
     }
     tray.setToolTip("Subwake");
     currentTrayMenuKey = "";
-    updateTrayMenu(app.getLocale().startsWith("zh"), 0);
+    updateTrayMenu(currentLocale || desktopLocale(app.getLocale()), 0);
     tray.on("click", () => showMainWindow());
     tray.on("double-click", () => showMainWindow());
     nativeTheme.on("updated", () => {
@@ -1962,32 +1948,33 @@ function installSystemTray() {
   }
 }
 
-function installApplicationMenu() {
+function installApplicationMenu(locale = desktopLocale(app.getLocale())) {
+  const labels = desktopStrings(locale);
   const isMac = process.platform === "darwin";
 
   /** @type {import("electron").MenuItemConstructorOptions[]} */
   const template = [
     {
-      label: "File",
+      label: labels.file,
       submenu: [
         {
-          label: "New Chat",
+          label: labels.newChat,
           click: () => emitMenuCommand("new-chat"),
         },
         {
-          label: "New Project…",
+          label: labels.newProject,
           click: () => emitMenuCommand("new-project"),
         },
         {
-          label: "Historical Conversations",
+          label: labels.history,
           click: () => emitMenuCommand("open-history"),
         },
         {
-          label: "Models & Connections",
+          label: labels.models,
           click: () => emitMenuCommand("open-models"),
         },
         {
-          label: "Settings",
+          label: labels.settings,
           click: () => emitMenuCommand("open-settings"),
         },
         { type: "separator" },
@@ -1995,7 +1982,7 @@ function installApplicationMenu() {
       ],
     },
     {
-      label: "Edit",
+      label: labels.edit,
       submenu: [
         { role: "undo", registerAccelerator: isMac },
         { role: "redo", registerAccelerator: isMac },
@@ -2007,47 +1994,47 @@ function installApplicationMenu() {
       ],
     },
     {
-      label: "View",
+      label: labels.view,
       submenu: [
         {
-          label: "Toggle Sidebar",
+          label: labels.sidebar,
           click: () => emitMenuCommand("toggle-sidebar"),
         },
         {
-          label: "Toggle Workspace",
+          label: labels.workspace,
           click: () => emitMenuCommand("toggle-workspace"),
         },
         {
-          label: "Command Palette",
+          label: labels.palette,
           click: () => emitMenuCommand("command-palette"),
         },
         { type: "separator" },
         {
-          label: "Quick Chat",
+          label: labels.quick,
           click: () => emitMenuCommand("open-quick"),
         },
         {
-          label: "Skills",
+          label: labels.skills,
           click: () => emitMenuCommand("open-skills"),
         },
         {
-          label: "Plugins & Apps",
+          label: labels.plugins,
           click: () => emitMenuCommand("open-plugins"),
         },
         {
-          label: "MCP & Hooks",
+          label: labels.mcp,
           click: () => emitMenuCommand("open-mcp"),
         },
         {
-          label: "Agent Roles",
+          label: labels.roles,
           click: () => emitMenuCommand("open-agents"),
         },
         {
-          label: "Automations",
+          label: labels.automations,
           click: () => emitMenuCommand("open-automations"),
         },
         {
-          label: "Settings",
+          label: labels.settings,
           click: () => emitMenuCommand("open-settings"),
         },
         { type: "separator" },
@@ -2063,18 +2050,20 @@ function installApplicationMenu() {
       ],
     },
     {
-      label: "Help",
+      label: labels.help,
       submenu: [
         {
           id: "subwake-agents-tasks",
-          label: "Subwake Agents & Tasks",
+          label: labels.tasks,
           click: () => emitMenuCommand("open-monitor"),
         },
       ],
     },
   ];
 
-  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+  Menu.setApplicationMenu(Menu.buildFromTemplate(localizeMenuRoles(template, labels)));
+  currentLocale = locale;
+  syncWindowsTasks?.(locale);
 }
 
 function registerIpcHandlers() {
@@ -3214,6 +3203,7 @@ function createMainWindow() {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     /** @type {import("electron").MenuItemConstructorOptions[]} */
     const menuItems = [];
+    const labels = desktopStrings(currentLocale);
 
     if (params.isEditable) {
       menuItems.push(
@@ -3248,13 +3238,13 @@ function createMainWindow() {
         }
         menuItems.push(
           {
-            label: "Copy Link Address",
+            label: labels.copyLink,
             click: () => {
               clipboard.writeText(safeLinkHref);
             },
           },
           {
-            label: "Open Link in Browser",
+            label: labels.openLink,
             click: () => {
               void shell.openExternal(safeLinkHref).catch(() => {});
             },
@@ -3264,7 +3254,7 @@ function createMainWindow() {
     }
 
     if (menuItems.length > 0) {
-      Menu.buildFromTemplate(menuItems).popup({ window: mainWindow });
+      Menu.buildFromTemplate(localizeMenuRoles(menuItems, labels)).popup({ window: mainWindow });
     }
   });
 
@@ -3342,7 +3332,7 @@ if (!gotSingleInstanceLock) {
   app.quit();
 } else {
   if (process.platform === "win32") {
-    registerWindowsIdentity({
+    syncWindowsTasks = registerWindowsIdentity({
       app, shell, execPath: process.execPath, sourceDir: app.getAppPath(),
       iconPath: resolveAppIcon(), warn: (message) => appendUiLogLine(`[WARN] ${message}`),
     });
@@ -3391,7 +3381,7 @@ if (!gotSingleInstanceLock) {
         quitFromTray = false;
         automationsManager?.start();
         showMainWindow();
-        if (!update) dialog.showErrorBox("Subwake", `无法确认 Subwake 后端已退出。\n${error.message}`);
+        if (!update) dialog.showErrorBox("Subwake", `${desktopStrings(currentLocale).shutdown}\n${error.message}`);
       });
       return;
     }

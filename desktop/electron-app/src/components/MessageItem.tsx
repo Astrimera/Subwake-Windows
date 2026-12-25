@@ -1,3 +1,4 @@
+import { translate as translateUi } from "../i18n";
 import type { LightboxImage } from "../types/protocol";
 import { copyChatText } from "../lib/copyChatText";
 import React, { useCallback, useEffect, useRef, useState } from "react";
@@ -293,7 +294,7 @@ export const MessageItem = React.memo(function MessageItem({
               ) : null}
               {message.commitment_ref && (
                 <span className="cy-reminder-reference">
-                  <IconClock size={12} />{locale === "zh-CN" ? "回复跟进卡片" : "Reply to follow-up"}
+                  <IconClock size={12} />{translateUi(locale, "ui.ReplyToFollowUp")}
                 </span>
               )}
               {displayText ? <div className="cy-msg-user-bubble">{displayText}</div> : null}

@@ -1,7 +1,7 @@
+import { languageOptions } from "../i18n";
 import { useRoomDisclosure } from "../lib/useRoomDisclosure";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import type {
-  LocalePreference,
   ModelConnections,
   ResolvedTheme,
   StatusTone,
@@ -288,11 +288,7 @@ export function TitleBar({
 
   const commandPaletteFullLabel = t("titlebar.commandPalette");
 
-  const localeOptions: Array<{ value: LocalePreference; label: string }> = [
-    { value: "system", label: t("app.langSystem") },
-    { value: "zh-CN", label: t("app.langZh") },
-    { value: "en-US", label: t("app.langEn") },
-  ];
+  const localeOptions = languageOptions(t("app.langSystem"));
 
   const themeOptions: Array<{
     value: ThemePreference;
@@ -475,7 +471,7 @@ export function TitleBar({
                         toolsButtonRef.current?.focus({ preventScroll: true });
                       }}
                     >
-                      <span className="cy-tb-popover-label">{opt.label}</span>
+                      <span className="cy-tb-popover-label" lang={opt.value === "system" ? undefined : opt.value}>{opt.label}</span>
                       {selected && <IconCheck size={13} className="cy-tb-popover-check" />}
                     </button>
                   );

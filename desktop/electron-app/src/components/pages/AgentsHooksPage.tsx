@@ -1,3 +1,4 @@
+import { translate as translateUi } from "../../i18n";
 import { PageSearch } from "./PageSearch";
 import { useDeleteConfirmation } from "./useDeleteConfirmation";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -700,7 +701,7 @@ export function AgentsHooksPage({
           className={cn("cy-page-tab", activeTab === "rules" && "is-active")}
           onClick={() => setActiveTab("rules")}>
           <IconShield size={14} />
-          <span>{locale === "zh-CN" ? "命令与钩子" : "Commands & hooks"}</span>
+          <span>{translateUi(locale, "ui.CommandsHooks")}</span>
         </button>
       </div>
 

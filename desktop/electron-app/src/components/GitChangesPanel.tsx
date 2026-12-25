@@ -1,3 +1,4 @@
+import { translate as translateUi } from "../i18n";
 import React, {
   useCallback,
   useDeferredValue,
@@ -903,7 +904,7 @@ export function GitChangesPanel({
               aria-expanded={branchMenuOpen}
               aria-label={isolated ? status.branch : `${t("inspector.gitSwitchBranch")} · ${status.branch}`}
               title={
-                isolated ? (locale === "zh-CN" ? "独立工作区保留任务分支" : "This checkout uses its assigned task branch") :
+                isolated ? (translateUi(locale, "ui.ThisCheckoutUsesItsAssignedTaskBranch")) :
                 status.upstream
                   ? `${t("inspector.gitSwitchBranch")} · ${status.branch} → ${status.upstream}`
                   : `${t("inspector.gitSwitchBranch")} · ${status.branch}`

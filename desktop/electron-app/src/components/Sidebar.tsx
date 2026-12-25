@@ -1,3 +1,4 @@
+import { translate as translateUi } from "../i18n";
 import { ChatPreviewRow } from "./ChatPreviewRow";
 import { SidebarSearch } from "./SidebarSearch";
 import { ChatActionMenu, type ChatMenuAction } from "./ChatActionMenu";
@@ -389,13 +390,13 @@ function ProjectContextMenu({
     ...(project && onGoalChat ? [{
       id: "project-goal-chat",
       icon: <IconChat size={14} />,
-      label: locale === "zh-CN" ? "让负责人跟进" : "Assign in chat",
+      label: translateUi(locale, "ui.AssignInChat"),
       run: () => onGoalChat(project.id),
     }] : []),
     ...(project && onOpenGoals ? [{
       id: "project-goals",
       icon: <IconActivity size={14} />,
-      label: locale === "zh-CN" ? "项目跟进" : "Project goals",
+      label: translateUi(locale, "ui.ProjectGoals"),
       run: () => onOpenGoals(project.id),
     }] : []),
     ...(group.cwd
@@ -500,7 +501,7 @@ export function Sidebar({
 }: SidebarProps) {
   const { t, locale } = useI18n();
   const counts = goalCounts(goals);
-  const goalLabel = locale === "zh-CN" ? "项目跟进" : "Project goals";
+  const goalLabel = translateUi(locale, "ui.ProjectGoals");
   const [filterOpen, setFilterOpen] = useState(false);
   const [filterQuery, setFilterQuery] = useState("");
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
@@ -1211,7 +1212,7 @@ export function Sidebar({
               {onOpenGoals && projects.length > 0 && (
                 <button type="button" className="cy-goal-launch" data-attention={counts.pending > 0}
                   aria-label={goalLabel} title={goalLabel} onClick={() => onOpenGoals("")}>
-                  {locale === "zh-CN" ? "跟进" : "Goals"} {counts.pending ? (locale === "zh-CN" ? counts.pending + " 待处理" : counts.pending + " pending") : counts.open || ""}
+                  {translateUi(locale, "ui.Goals")} {counts.pending ? (locale === "zh-CN" ? counts.pending + " 待处理" : counts.pending + " pending") : counts.open || ""}
                 </button>
               )}
               </div>

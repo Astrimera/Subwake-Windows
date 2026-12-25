@@ -1,3 +1,4 @@
+import { translate as translateUi } from "../../i18n";
 import { PageSearch } from "./PageSearch";
 import { useDeleteConfirmation } from "./useDeleteConfirmation";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -787,7 +788,7 @@ export function PluginsPage({
                         <span className="cy-tag" data-tone="accent">
                           <IconCheck size={10} />
                           <span>
-                            {locale === "zh-CN" ? "总控默认启用" : "Auto in Global"}
+                            {translateUi(locale, "ui.AutoInGlobal")}
                           </span>
                         </span>
                       ) : null}

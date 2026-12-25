@@ -54,8 +54,12 @@
   padding: 0 3px;
   height: 26px;
   border-radius: 7px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   transition: background-color var(--dur-fast), color var(--dur-fast);
 }
+.cy-list-switch:lang(ja) { grid-template-columns: 1fr 1.5fr 1fr; }
 .cy-list-switch button:hover { color: var(--fg-primary); }
 .cy-list-switch button[aria-pressed=true] {
   background: var(--bg-surface);

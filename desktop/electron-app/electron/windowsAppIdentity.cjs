@@ -3,6 +3,8 @@
 const fs = require("node:fs");
 const path = require("node:path");
 
+const { desktopStrings } = require("./desktopLocale.cjs");
+
 const APP_ID = "Subwake.Desktop";
 const APP_NAME = "Subwake";
 
@@ -63,18 +65,23 @@ function registerWindowsIdentity({ app, shell, execPath, sourceDir, iconPath, wa
       .catch(() => warn("Windows taskbar identity unavailable"));
     repair = false;
   });
-  app.once("ready", () => {
+  let previousTitle;
+  function updateTasks(locale) {
     if (path.basename(execPath).toLowerCase() !== "subwakeapp.exe") return;
     try {
+      const title = desktopStrings(locale).newChat;
+      if (title === previousTitle) return;
       const launcher = resolveLauncher(execPath);
       if (!launcher) return;
-      const title = app.getLocale().startsWith("zh") ? "新建会话" : "New chat";
       if (!app.setUserTasks([{
         program: launcher, arguments: "--new-chat", title, description: title,
         iconPath: launcher, iconIndex: 0,
       }])) warn("Windows Jump List unavailable");
+      else previousTitle = title;
     } catch { warn("Windows Jump List unavailable"); }
-  });
+  }
+  app.once("ready", () => updateTasks(app.getLocale()));
+  return updateTasks;
 }
 
 function updateTaskbarProgress(win, state) {

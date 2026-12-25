@@ -1,3 +1,4 @@
+import { translate as translateUi } from "../i18n";
 import React, {
   startTransition,
   useCallback,
@@ -881,10 +882,10 @@ export function RightInspector({
           <div className="cy-inspector-checkout" role="status">
             <span title={workerWorkspace.error}>
               {workerWorkspace.error
-                ? (locale === "zh-CN" ? "无法验证任务目录，已暂停文件操作。" : "Could not verify the task workspace. File actions are unavailable.")
+                ? (translateUi(locale, "ui.CouldNotVerifyTheTaskWorkspaceFileActionsAreUnavailable"))
                 : workerWorkspace.workspace?.kind === "worktree" && workerWorkspace.workspace.state === "cleaned"
-                  ? (locale === "zh-CN" ? "独立工作区已清理。" : "The task checkout was removed.")
-                  : (locale === "zh-CN" ? "正在确认任务目录…" : "Checking the task workspace…")}
+                  ? (translateUi(locale, "ui.TheTaskCheckoutWasRemoved"))
+                  : (translateUi(locale, "ui.CheckingTheTaskWorkspace"))}
             </span>
             {(workerWorkspace.error || workerWorkspace.workspace) &&
               <button type="button" className="cy-btn cy-btn-sm" onClick={workerWorkspace.refresh}>{t("app.retry")}</button>}
@@ -899,7 +900,7 @@ export function RightInspector({
           >
             {activeSection === null ? (
               <div className="cy-inspector-workspace-meta">
-                {isolated && <span className="cy-checkout-label">{locale === "zh-CN" ? "独立工作区" : "Isolated checkout"}</span>}
+                {isolated && <span className="cy-checkout-label">{translateUi(locale, "ui.IsolatedCheckout")}</span>}
                 <div className="cy-inspector-path-row">
                   <button type="button" className="cy-inspector-path-pill" tabIndex={isCollapsed ? -1 : 0}
                     title={t("chat.cardCopyPath") + " · " + displayPath} aria-label={t("chat.cardCopyPath")}

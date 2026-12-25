@@ -1,3 +1,4 @@
+import { translate as translateUi } from "../i18n";
 import React, { useEffect, useMemo, useState } from "react";
 import { useI18n } from "../i18n";
 import { cn } from "../lib/format";
@@ -476,7 +477,7 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
                         <span className="cy-approval-chip-label">{opt}</span>
                         {isRecommended ? (
                           <span className="cy-approval-chip-rec">
-                            {locale === "zh-CN" ? "推荐" : "Recommended"}
+                            {translateUi(locale, "ui.Recommended")}
                           </span>
                         ) : null}
                       </button>
@@ -492,9 +493,7 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
                 disabled={isDisabled}
                 placeholder={
                   v1QuestionOptions.length > 0
-                    ? locale === "zh-CN"
-                      ? "或输入自定义回复…"
-                      : "Or type a custom answer…"
+                    ? translateUi(locale, "ui.OrTypeACustomAnswer")
                     : t("approval.answerPlaceholder")
                 }
                 onChange={(e) => setV1Answer(e.target.value)}

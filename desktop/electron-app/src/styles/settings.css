@@ -1882,19 +1882,27 @@
 }
 
 /* Language Switcher Pills */
+.cy-app-root .cy-settings-page .cy-setting-row:has(.cy-lang-pills) {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+}
 .cy-lang-pills {
-  display: inline-flex;
-  flex-wrap: wrap;
-  gap: 8px;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 6px;
+}
+@media (max-width: 790px) {
+  .cy-lang-pills { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 
 .cy-lang-pill {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  height: 34px;
-  padding: 0 14px;
-  border-radius: var(--radius-pill);
+  justify-content: center;
+  min-height: 34px;
+  padding: 5px 8px;
+  border-radius: 9px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-main);
   color: var(--fg-secondary);

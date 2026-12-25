@@ -1,3 +1,4 @@
+import { translate as translateUi } from "../i18n";
 import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useI18n } from "../i18n";
@@ -148,7 +149,7 @@ function ChatPreviewCard({ anchor, details }: Pick<IntentProps, "anchor" | "deta
       {state && <div className="cy-chat-preview-state">{state}</div>}
       <div className="cy-chat-preview-meta">
         <div><IconFolder size={15} /><span>{project || t("navHost.loose")}</span></div>
-        <div><SourceIcon size={15} /><span>{source || (locale === "zh-CN" ? "本机" : "Local")}</span></div>
+        <div><SourceIcon size={15} /><span>{source || (translateUi(locale, "ui.Local"))}</span></div>
       </div>
     </div>,
     document.body

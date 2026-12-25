@@ -1,7 +1,7 @@
 /* Exact TypeScript contract matching codex-rs/subwake-runtime HTTP API & Electron IPC. */
 
-export type LocalePreference = "system" | "zh-CN" | "en-US";
-export type ResolvedLocale = "zh-CN" | "en-US";
+export type LocalePreference = "system" | ResolvedLocale;
+export type ResolvedLocale = "zh-CN" | "zh-TW" | "en-US" | "ja-JP" | "fr-FR" | "de-DE" | "es-ES";
 export type ThemePreference = "system" | "dark" | "light" | "prism";
 export type ResolvedTheme = "dark" | "light" | "prism" | "prism-light";
 
@@ -557,7 +557,7 @@ export interface TrayStatusInfo {
   unread?: number;
   approvals?: number;
   scheduled?: number;
-  locale?: "zh-CN" | "en-US";
+  locale?: ResolvedLocale;
 }
 
 export interface BuiltinBrowserTabSummary {

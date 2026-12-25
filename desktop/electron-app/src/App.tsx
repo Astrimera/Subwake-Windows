@@ -1,3 +1,4 @@
+import { translate as translateUi } from "./i18n";
 import { loopDialogTab } from "./lib/dialogFocus";
 import { createChatRefreshQueue, createReadReceiptQueue, createRefreshGuard, streamCursorAfterSnapshot } from "./lib/chatRefresh";
 import { appendTaskHistory, refreshTaskHistory, type TaskHistory } from "./lib/v1TaskPages";
@@ -1890,7 +1891,7 @@ export function App() {
   const bootstrapBackend = useCallback(async () => {
     if (!bridgeAvailable) {
       setBackendBooting(false);
-      setBackendError(t("app.noBridge"));
+      setBackendError(tRef.current("app.noBridge"));
       return;
     }
     setBackendBooting(true);
@@ -1903,7 +1904,7 @@ export function App() {
         await refreshV1Snapshot({ startStream: true });
       } else {
         setBackendReady(false);
-        setBackendError(result.error || t("app.backendOffline"));
+        setBackendError(result.error || tRef.current("app.backendOffline"));
       }
     } catch (error) {
       setBackendReady(false);
@@ -1911,7 +1912,7 @@ export function App() {
     } finally {
       setBackendBooting(false);
     }
-  }, [bridgeAvailable, refreshV1Snapshot, t]);
+  }, [bridgeAvailable, refreshV1Snapshot]);
 
   useEffect(() => {
     void bootstrapBackend();
@@ -3529,13 +3530,13 @@ export function App() {
       setWorkPanel(null);
       setQuotedReminder(null);
       handleSelectSession(topChatId);
-      setSubwakePrefill({ text: locale === "zh-CN" ? "请帮我持续跟进" : "Please follow up on ", nonce: Date.now() });
+      setSubwakePrefill({ text: translateUi(locale, "ui.PleaseFollowUpOn"), nonce: Date.now() });
     },
     onCreate: () => {
       setWorkPanel(null);
       setQuotedReminder(null);
       handleSelectSession(topChatId);
-      setSubwakePrefill({ text: locale === "zh-CN" ? "在这台电脑上提醒我，" : "On this computer, remind me to ", nonce: Date.now() });
+      setSubwakePrefill({ text: translateUi(locale, "ui.OnThisComputerRemindMeTo"), nonce: Date.now() });
     },
     onSource: seq => openSource(topChatId, seq),
     onReply: quote => {
@@ -3565,9 +3566,7 @@ export function App() {
 
   // Keep the handoff in the chosen chat, even if its metadata is still loading.
   const [goalDraft, setGoalDraft] = useState<{ chatId?: string; projectId?: string } | null>(null);
-  const goalPrompt = locale === "zh-CN"
-    ? "请让项目负责人持续跟进"
-    : "Please ask the project manager to follow up on ";
+  const goalPrompt = translateUi(locale, "ui.PleaseAskTheProjectManagerToFollowUpOn");
   const beginGoalChat = (projectId: string) => {
     const p = projects.find(p => p.id === projectId);
     setGoalPanel(null);
@@ -3607,10 +3606,10 @@ export function App() {
     activeChat.kind !== "agent" && !activeChat.archived && !activeChat.is_responsibility &&
     !activeChat.settings.acp_worker_id ? (
       <button type="button" className="cy-btn cy-btn-sm cy-goal-chat-action"
-        aria-label={locale === "zh-CN" ? "让负责人跟进" : "Assign in chat"}
-        title={locale === "zh-CN" ? "在当前对话中交给项目负责人跟进" : "Ask the project manager to follow this work"}
+        aria-label={translateUi(locale, "ui.AssignInChat")}
+        title={translateUi(locale, "ui.AskTheProjectManagerToFollowThisWork")}
         onClick={() => (isQuickView ? setQuickPrefill : setSubwakePrefill)({text:goalPrompt,nonce:Date.now()})}>
-        <IconUsers size={16} /><span>{locale === "zh-CN" ? "让负责人跟进" : "Assign in chat"}</span>
+        <IconUsers size={16} /><span>{translateUi(locale, "ui.AssignInChat")}</span>
       </button>
     ) : null;
 
@@ -3969,8 +3968,7 @@ export function App() {
           return;
         }
         if (previewOnly) {
-          pushToast(locale === "zh-CN" ? "此附件无法在应用内预览。请从原始对话查看。" :
-            "This file cannot be previewed here. Open it from the original chat.", "error");
+          pushToast(translateUi(locale, "ui.ThisFileCannotBePreviewedHereOpenItFromTheOriginalChat"), "error");
           return;
         }
         await v1Api.openFile(meta.id, false, workspaceRoot || null);

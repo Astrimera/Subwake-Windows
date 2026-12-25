@@ -1,3 +1,4 @@
+import { translate as translateUi } from "../i18n";
 import { useEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n";
 import {
@@ -38,8 +39,8 @@ function clock(locale: string, value: number) {
 
 export function ReminderShortcut({ count, open, includeWork }: { count: number; open: () => void; includeWork?: boolean }) {
   const { locale } = useI18n();
-  const label = includeWork ? (locale === "zh-CN" ? "跟进与本机提醒" : "Follow-ups and reminders")
-    : locale === "zh-CN" ? "本机提醒" : "Local reminders";
+  const label = includeWork ? (translateUi(locale, "ui.FollowUpsAndReminders"))
+    : translateUi(locale, "ui.LocalReminders");
   return (
     <button type="button" className="cy-icon-btn cy-reminder-shortcut" title={label}
       aria-label={count ? `${label} (${count})` : label} onClick={open}>

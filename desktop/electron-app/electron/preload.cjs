@@ -2,6 +2,9 @@
 
 const { contextBridge, ipcRenderer, webUtils } = require("electron");
 
+// A sandboxed preload can’t import local modules.
+const supportedLocales = new Set(["zh-CN", "zh-TW", "en-US", "ja-JP", "es-ES", "fr-FR", "de-DE"]);
+
 const subwakeBridge = Object.freeze({
   request(routePath, body, options) {
     const cleanOptions =
@@ -202,7 +205,7 @@ const subwakeBridge = Object.freeze({
     const cleanInfo =
       info && typeof info === "object"
         ? {
-            locale: info.locale === "zh-CN" || info.locale === "en-US" ? info.locale : undefined,
+            locale: supportedLocales.has(info.locale) ? info.locale : undefined,
             scheduled: Number.isSafeInteger(info.scheduled) ? info.scheduled : 0,
             running:
               typeof info.running === "number" && Number.isFinite(info.running)
@@ -271,11 +274,12 @@ const subwakeBridge = Object.freeze({
     if (!payload || typeof payload !== "object") {
       return Promise.resolve({ ok: false });
     }
+    const locale = typeof document === "undefined" ? undefined : document.documentElement.lang;
     const cleanPayload = {
       title: typeof payload.title === "string" ? payload.title : "",
       body: typeof payload.body === "string" ? payload.body : "",
       deliverySeq: Number.isSafeInteger(payload.deliverySeq) ? payload.deliverySeq : undefined,
-      locale: typeof document !== "undefined" && document.documentElement.lang === "zh-CN" ? "zh-CN" : "en-US",
+      locale: supportedLocales.has(locale) ? locale : undefined,
       tag: typeof payload.tag === "string" ? payload.tag : undefined,
       sessionId:
         typeof payload.sessionId === "string" ? payload.sessionId : undefined,

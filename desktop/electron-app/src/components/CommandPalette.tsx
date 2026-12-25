@@ -1,3 +1,5 @@
+import { languageOptions } from "../i18n";
+import { translate as translateUi } from "../i18n";
 import { useModalDialog } from "../lib/dialogFocus";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { settingsShortcuts, type SettingsTarget } from "../lib/settingsSearch";
@@ -116,7 +118,7 @@ export function CommandPalette({
   onToggleInspector,
   onChangeTheme,
 }: CommandPaletteProps) {
-  const { locale, setPreference: setLocalePref, t } = useI18n();
+  const { preference, locale, setPreference: setLocalePref, t } = useI18n();
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
   const listId = React.useId();
@@ -389,24 +391,15 @@ export function CommandPalette({
         icon: <IconSparkles size={15} />,
         run: () => onChangeTheme("system"),
       },
-      {
-        id: "app:lang-zh",
+      ...languageOptions(t("app.langSystem")).map(({ value, label }): PaletteItem => ({
+        id: "app:lang-" + value,
         group: "appearance",
-        label: t("command.switchZh"),
-        keywords: "language chinese zh-cn 简体中文 中文 语言",
+        label: t("app.language") + " · " + label,
+        keywords: "language locale 语言 語言 言語 idioma langue sprache " + value + " " + label,
         icon: <IconLanguages size={15} />,
-        activeCheck: locale === "zh-CN",
-        run: () => setLocalePref("zh-CN"),
-      },
-      {
-        id: "app:lang-en",
-        group: "appearance",
-        label: t("command.switchEn"),
-        keywords: "language english en-us 英文 英语 语言",
-        icon: <IconLanguages size={15} />,
-        activeCheck: locale === "en-US",
-        run: () => setLocalePref("en-US"),
-      },
+        activeCheck: preference === value,
+        run: () => setLocalePref(value),
+      })),
     ];
 
     return [...actions, ...sessionItems, ...appearance];
@@ -430,6 +423,7 @@ export function CommandPalette({
     onSelectSession,
     onChangeTheme,
     setLocalePref,
+    preference,
   ]);
 
   const { grouped, flatItems } = useMemo(() => {
@@ -511,7 +505,7 @@ export function CommandPalette({
         if (!matches(item.plan.title, name, trigger, "定时 计划 事项 schedules plans")) continue;
         results.push({
           id: "plan:" + item.id, label: item.plan.title, group: "plans",
-          subtitle: [name, trigger, item.paused ? (locale === "zh-CN" ? "已暂停" : "Paused") : null].filter(Boolean).join(" · "),
+          subtitle: [name, trigger, item.paused ? (translateUi(locale, "ui.Paused")) : null].filter(Boolean).join(" · "),
           keywords: "", icon: <IconCalendar size={15}/>, run: () => onOpenPlan(item.id),
         });
         if (results.length >= 16) break;

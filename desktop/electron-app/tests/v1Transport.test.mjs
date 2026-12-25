@@ -872,7 +872,7 @@ describe("main.cjs and preload.cjs v1 IPC contract", () => {
     }
 
     assert.match(mainSource, /stopEventStream\(\)/);
-    assert.match(mainSource, /"退出并停止后台任务" : "Quit and stop background tasks",[\s\S]{0,110}quitFromTray = true;[\s\S]{0,70}app\.quit\(\)/);
+    assert.match(mainSource, /label: labels\.quitAndStop,[\s\S]{0,110}quitFromTray = true;[\s\S]{0,70}app\.quit\(\)/);
     assert.match(mainSource, /quitFromTray \? \{ cancelAgents: true \} : \{ preserveResponsibilities: true \}/);
     assert.match(mainSource, /shutdownBackend\(options\)/);
   });

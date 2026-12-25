@@ -55,7 +55,7 @@ test("development and installed windows always relaunch through the outer launch
     app.setUserTasks = (items) => tasks.push(...items);
     app.getPath = () => { lookups++; return ""; };
     const windows = [];
-    registerWindowsIdentity({
+    const updateTasks = registerWindowsIdentity({
       app, sourceDir: path.join(root, "desktop", "electron-app"), iconPath,
       execPath: installed ? path.join(root, "app", "SubwakeApp.exe") : path.join(root, "electron.exe"),
       warn: assert.fail,
@@ -74,6 +74,10 @@ test("development and installed windows always relaunch through the outer launch
     if (installed) {
       assert.equal(tasks[0].program, launcher);
       assert.equal(tasks[0].arguments, "--new-chat");
+      updateTasks("en-US");
+      updateTasks("de-DE");
+      assert.deepEqual(tasks.map(task => task.title), ["New Chat", "Neuer Chat"]);
+      assert.equal(tasks[1].arguments, "--new-chat");
     }
   }
 });

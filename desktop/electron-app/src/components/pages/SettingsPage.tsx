@@ -1,3 +1,4 @@
+import { languageOptions } from "../../i18n";
 import { SettingsNavigation } from "./SettingsNavigation";
 import type { SettingsSectionId, SettingsTarget } from "../../lib/settingsSearch";
 import { measureChatTitle } from "../../lib/composerDraft";
@@ -9,7 +10,6 @@ import type {
   ChatDensity,
   CodexRawConfigFile,
   LocalProject,
-  LocalePreference,
   ManagedAccount,
   ManagedAccountProvider,
   ModelConnections,
@@ -111,7 +111,6 @@ import {
   IconGripVertical,
   IconImage,
   IconKey,
-  IconLanguages,
   IconLayers,
   IconLogOut,
   IconMoon,
@@ -5253,11 +5252,7 @@ export function SettingsPage({
       },
     ];
 
-    const langOptions: Array<{ value: LocalePreference; label: string }> = [
-      { value: "zh-CN", label: t("app.langZh") },
-      { value: "en-US", label: t("app.langEn") },
-      { value: "system", label: t("app.langSystem") },
-    ];
+    const langOptions = languageOptions(t("app.langSystem"));
 
     const scaleOptions: Array<{ value: UiScale; label: string }> = [
       { value: "compact", label: t("settings.scaleCompact") },
@@ -5829,8 +5824,7 @@ export function SettingsPage({
                       className={cn("cy-lang-pill", active && "is-active")}
                       onClick={() => setPreference(opt.value)}
                     >
-                      <IconLanguages size={13} />
-                      <span>{opt.label}</span>
+                      <span lang={opt.value === "system" ? undefined : opt.value}>{opt.label}</span>
                     </button>
                   );
                 })}

@@ -1,4 +1,28 @@
 export const zhCN = {
+  ui: {
+    "PleaseFollowUpOn": "请帮我持续跟进",
+    "OnThisComputerRemindMeTo": "在这台电脑上提醒我，",
+    "PleaseAskTheProjectManagerToFollowUpOn": "请让项目负责人持续跟进",
+    "AssignInChat": "让负责人跟进",
+    "AskTheProjectManagerToFollowThisWork": "在当前对话中交给项目负责人跟进",
+    "ThisFileCannotBePreviewedHereOpenItFromTheOriginalChat": "此附件无法在应用内预览。请从原始对话查看。",
+    "Recommended": "推荐",
+    "OrTypeACustomAnswer": "或输入自定义回复…",
+    "Local": "本机",
+    "Paused": "已暂停",
+    "ThisCheckoutUsesItsAssignedTaskBranch": "独立工作区保留任务分支",
+    "ReplyToFollowUp": "回复跟进卡片",
+    "FollowUpsAndReminders": "跟进与本机提醒",
+    "LocalReminders": "本机提醒",
+    "CouldNotVerifyTheTaskWorkspaceFileActionsAreUnavailable": "无法验证任务目录，已暂停文件操作。",
+    "TheTaskCheckoutWasRemoved": "独立工作区已清理。",
+    "CheckingTheTaskWorkspace": "正在确认任务目录…",
+    "IsolatedCheckout": "独立工作区",
+    "ProjectGoals": "项目跟进",
+    "Goals": "跟进",
+    "CommandsHooks": "命令与钩子",
+    "AutoInGlobal": "总控默认启用"
+  },
   navHost: { chats: "对话",recent: "最近",projects: "项目",pinned: "置顶",loose: "未归属项目",refresh: "刷新列表",retry: "重新连接",unavailable: "未能连接，点击刷新重试",empty: "暂无对话",pinProject: "置顶项目",unpinProject: "取消置顶项目",connected: "已连接的应用",viewAll: "查看所有对话" },
   cli: {
     harness: "选择 Harness",
