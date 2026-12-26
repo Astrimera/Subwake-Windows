@@ -251,6 +251,7 @@ async fn prepare(
         let pins = Directory::pin(dir.path(), &work, false)?;
         let prefix = r#"$ProgressPreference='SilentlyContinue'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+[Console]::InputEncoding = [Console]::OutputEncoding
 $OutputEncoding = [Console]::OutputEncoding
 $reviewRoot = [Environment]::CurrentDirectory
 $env:SUBWAKE_WORKSPACE_ROOT = $reviewRoot

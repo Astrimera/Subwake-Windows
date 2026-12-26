@@ -494,7 +494,7 @@ fn spawn_interactive_shell(root: &Path, script: &str) -> Result<(tokio::process:
             .join("powershell.exe");
         let mut command = crate::process::command(powershell);
         let wrapped = format!(
-            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding;\n{script}"
+            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); [Console]::InputEncoding = [Console]::OutputEncoding; $OutputEncoding = [Console]::OutputEncoding;\n{script}"
         );
         command.args(["-NoLogo", "-NoProfile", "-Command", &wrapped]);
         command

@@ -1099,9 +1099,9 @@ fn build_shell_command(
             command.arg("-NoProfile");
         }
         command.arg("-Command");
-        // UTF-8 console encoding preamble matching Codex PowerShell execution
+        // write_stdin sends UTF-8 even when Windows PowerShell defaults to the system code page.
         let utf8_cmd = format!(
-            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [System.Text.UTF8Encoding]::new($false); {cmd}"
+            "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); [Console]::InputEncoding = [Console]::OutputEncoding; $OutputEncoding = [Console]::OutputEncoding; {cmd}"
         );
         command.arg(utf8_cmd);
     } else if is_cmd {

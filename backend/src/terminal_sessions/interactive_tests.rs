@@ -10,9 +10,19 @@ const READ_LINE: &str = "[Console]::WriteLine('ready'); $reply = [Console]::Read
 #[cfg(windows)]
 #[tokio::test]
 async fn both_restricted_terminals_yield_then_finish_after_input() -> anyhow::Result<()> {
+    check_interactive_utf8(CodexSandboxMode::ReadOnly).await
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn both_host_terminals_preserve_utf8_input() -> anyhow::Result<()> {
+    check_interactive_utf8(CodexSandboxMode::DangerFullAccess).await
+}
+
+#[cfg(windows)]
+async fn check_interactive_utf8(mode: CodexSandboxMode) -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = dunce::canonicalize(tmp.path())?;
-    let mode = CodexSandboxMode::ReadOnly;
     let mgr = TerminalManager::new();
     let started = mgr
         .exec_command(
@@ -32,7 +42,7 @@ async fn both_restricted_terminals_yield_then_finish_after_input() -> anyhow::Re
         .write_stdin(
             "chat",
             sid,
-            "hello\r\n",
+            "hello 交互🌲\r\n",
             false,
             10_000,
             4096,
@@ -42,7 +52,7 @@ async fn both_restricted_terminals_yield_then_finish_after_input() -> anyhow::Re
         .await?;
     assert_eq!(finished["ok"], true, "{finished}");
     assert!(
-        finished["output"].as_str().unwrap().contains("GOT-hello"),
+        finished["output"].as_str().unwrap().contains("GOT-hello 交互🌲"),
         "{finished}"
     );
 
@@ -50,7 +60,7 @@ async fn both_restricted_terminals_yield_then_finish_after_input() -> anyhow::Re
     let policy = TruncationPolicy::default();
     let (started, _, _) = pool
         .exec_command(
-            &json!({"cmd":READ_LINE,"yield_time_ms":250}),
+            &json!({"cmd":READ_LINE,"yield_time_ms":250,"login":false}),
             &root,
             &detect_default_shell(),
             &mode,
@@ -66,14 +76,14 @@ async fn both_restricted_terminals_yield_then_finish_after_input() -> anyhow::Re
         .parse()?;
     let finished = pool
         .write_stdin(
-            &json!({"session_id":sid,"chars":"hello\r\n","yield_time_ms":10_000}),
+            &json!({"session_id":sid,"chars":"hello 交互🌲\r\n","yield_time_ms":10_000}),
             policy,
             &mode,
             Some(&root),
         )
         .await?;
     assert!(
-        finished.contains("Process exited with code 0") && finished.contains("GOT-hello"),
+        finished.contains("Process exited with code 0") && finished.contains("GOT-hello 交互🌲"),
         "{finished}"
     );
     Ok(())
