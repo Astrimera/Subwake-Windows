@@ -894,7 +894,7 @@ export function McpPage({
             <div className="cy-v1-form-grid">
               <div className="cy-field">
                 <label className="cy-field-label" htmlFor="cy-mcp-add-name">
-                  {t("automations.nameLabel")}
+                  {t("v1.servicesName")}
                 </label>
                 <input
                   id="cy-mcp-add-name"
@@ -908,7 +908,7 @@ export function McpPage({
               </div>
 
               <div className="cy-field">
-                <span className="cy-field-label">Transport</span>
+                <span className="cy-field-label">{t("mcp.transportLabel")}</span>
                 <div className="cy-scope-segment">
                   <button
                     type="button"
@@ -937,7 +937,7 @@ export function McpPage({
                 <>
                   <div className="cy-field">
                     <label className="cy-field-label" htmlFor="cy-mcp-add-cmd">
-                      command
+                      {t("mcp.commandLabel")}
                     </label>
                     <input
                       id="cy-mcp-add-cmd"
@@ -951,7 +951,7 @@ export function McpPage({
                   </div>
                   <div className="cy-field">
                     <label className="cy-field-label" htmlFor="cy-mcp-add-args">
-                      args
+                      {t("mcp.argumentsLabel")}
                     </label>
                     <input
                       id="cy-mcp-add-args"
@@ -964,7 +964,7 @@ export function McpPage({
                   </div>
                   <div className="cy-field">
                     <label className="cy-field-label" htmlFor="cy-mcp-add-cwd">
-                      cwd
+                      {t("mcp.workingDirectory")}
                     </label>
                     <input
                       id="cy-mcp-add-cwd"
@@ -977,7 +977,7 @@ export function McpPage({
                   </div>
                   <div className="cy-field">
                     <label className="cy-field-label" htmlFor="cy-mcp-add-env">
-                      env (VAR=ENV_IN_BACKEND)
+                      {t("mcp.environmentMapping")}
                     </label>
                     <textarea
                       id="cy-mcp-add-env"
@@ -995,7 +995,7 @@ export function McpPage({
                 <>
                   <div className="cy-field cy-v1-field-full">
                     <label className="cy-field-label" htmlFor="cy-mcp-add-url">
-                      url
+                      {t("mcp.endpointUrl")}
                     </label>
                     <input
                       id="cy-mcp-add-url"
@@ -1009,7 +1009,7 @@ export function McpPage({
                   </div>
                   <div className="cy-field">
                     <label className="cy-field-label" htmlFor="cy-mcp-add-bearer">
-                      bearer_env
+                      {t("mcp.bearerEnv")}
                     </label>
                     <input
                       id="cy-mcp-add-bearer"
@@ -1024,7 +1024,7 @@ export function McpPage({
                   </div>
                   <div className="cy-field">
                     <label className="cy-field-label" htmlFor="cy-mcp-add-headers">
-                      headers_env (Header=ENV_NAME)
+                      {t("mcp.headerMapping")}
                     </label>
                     <textarea
                       id="cy-mcp-add-headers"
@@ -1052,7 +1052,7 @@ export function McpPage({
                     <>
                       <div className="cy-field">
                         <label className="cy-field-label" htmlFor="cy-mcp-add-cid">
-                          oauth.client_id
+                          {t("mcp.clientId")}
                         </label>
                         <input
                           id="cy-mcp-add-cid"
@@ -1065,7 +1065,7 @@ export function McpPage({
                       </div>
                       <div className="cy-field">
                         <label className="cy-field-label" htmlFor="cy-mcp-add-scopes">
-                          oauth.scopes
+                          {t("mcp.oauthScopes")}
                         </label>
                         <input
                           id="cy-mcp-add-scopes"
