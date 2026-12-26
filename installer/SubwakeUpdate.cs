@@ -300,10 +300,40 @@ internal static class SubwakeUpdate
         }
     }
 
-    private static void Move(string source, string destination)
+    // A reader of even one freshly extracted file can make Directory.Move
+    // report ERROR_ACCESS_DENIED. Retry only the failed rename, including
+    // while rolling back, so the component stacks always reflect disk state.
+    internal static void Move(string source, string destination, bool? directory = null)
     {
-        if (Directory.Exists(source)) Directory.Move(source, destination);
-        else File.Move(source, destination);
+        bool isDirectory = directory ?? Directory.Exists(source);
+        var elapsed = Stopwatch.StartNew();
+        int delay = 50;
+        while (true)
+        {
+            try
+            {
+                if (isDirectory) Directory.Move(source, destination);
+                else File.Move(source, destination);
+                return;
+            }
+            catch (Exception error)
+            {
+                if (!(error is IOException || error is UnauthorizedAccessException)) throw;
+                int code = error.HResult & 0xffff;
+                if (code != 5 && code != 32 && code != 33) throw; // access, sharing, lock
+                long remaining = 5000 - elapsed.ElapsedMilliseconds;
+                if (remaining <= 0) throw;
+                Thread.Sleep((int)Math.Min(remaining, delay));
+                delay = Math.Min(delay * 2, 400);
+
+                // Do not follow a redirected path or overwrite a new occupant
+                // if the filesystem changed while the installer was waiting.
+                SubwakeStorage.CheckPath(source);
+                SubwakeStorage.CheckPath(destination);
+                if (Directory.Exists(source) != isDirectory ||
+                    Directory.Exists(destination) || File.Exists(destination)) throw;
+            }
+        }
     }
 
     private static void UpdateRegistryVersion(string root, long installedBytes)

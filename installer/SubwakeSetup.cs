@@ -661,10 +661,10 @@ internal static class InstallEngine
                         {
                             string copy = Path.Combine(previous, name);
                             Directory.CreateDirectory(Path.GetDirectoryName(copy));
-                            File.Move(target, copy);
+                            SubwakeUpdate.Move(target, copy, directory: false);
                             saved.Add(name);
                         }
-                        File.Move(Path.Combine(incoming, name), target);
+                        SubwakeUpdate.Move(Path.Combine(incoming, name), target, directory: false);
                         installed.Add(name);
                     }
                 }
@@ -680,7 +680,8 @@ internal static class InstallEngine
                     }
                     for (int i=saved.Count-1; i>=0; i--) {
                         string path = Path.Combine(installDir, saved[i]);
-                        using (SubwakePinnedPath.Open(Path.GetDirectoryName(path), false)) File.Move(Path.Combine(previous, saved[i]), path);
+                        using (SubwakePinnedPath.Open(Path.GetDirectoryName(path), false))
+                            SubwakeUpdate.Move(Path.Combine(previous, saved[i]), path, directory: false);
                     }
                 }
                 catch (Exception ex) { retain = true; throw new IOException("Installation rollback backup: " + previous, ex); }
