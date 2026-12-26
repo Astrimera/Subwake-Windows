@@ -4,7 +4,7 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const crypto = require("node:crypto");
 const { findUpdate, verifyInstaller, downloadInstaller, SETUP_NAME } = require("./updateReleases.cjs");
-const { readReceipt, saveReceipt } = require("./updateReceipt.cjs");
+const { readReceipt, saveReceipt, retireInstalledUpdate } = require("./updateReceipt.cjs");
 const { isAuthentic } = require("./updateSignature.cjs");
 
 const CHECK_INTERVAL = 4 * 60 * 60 * 1000;
@@ -55,6 +55,8 @@ class DesktopUpdater {
     } catch {
       // Missing or invalid preferences use the stable channel.
     }
+    // Do not block the first window on a large installer or a busy file.
+    this.cacheCleanup = retireInstalledUpdate(this.receiptPath, this.installerPath, this.installation).catch(() => {});
     this.publish(this.emptyState());
     void this.check();
   }
@@ -149,6 +151,8 @@ class DesktopUpdater {
   async checkAndDownload(signal) {
     if (!this.ready) {
       this.publish({ ...this.emptyState(), phase: "checking" });
+      await this.cacheCleanup;
+      signal.throwIfAborted();
       await this.restoreCached(signal);
     }
     signal.throwIfAborted();

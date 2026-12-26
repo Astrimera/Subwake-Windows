@@ -612,6 +612,73 @@ test("a cached, authenticated installer can be installed after restarting offlin
   assert.equal(launched, true);
 });
 
+const offlineFeed = async () => { throw new Error("offline"); };
+
+test("a completed upgrade retires only its own verified installer, even offline", async (t) => {
+  const userData = await isolated(t);
+  const cache = path.join(userData, "updates");
+  await fs.mkdir(cache);
+  await fs.writeFile(path.join(cache, "verified-release.json"), JSON.stringify(signedFeed("0.4.0")));
+  await fs.writeFile(path.join(cache, SETUP_NAME), payload);
+  await fs.writeFile(path.join(cache, "install.log"), "history");
+  const updater = new DesktopUpdater({ userData, installation: official, fetch: offlineFeed, onChange: () => {} });
+  t.after(() => updater.stop());
+  await updater.start();
+  await updater.check();
+  assert.deepEqual(await fs.readdir(cache), ["install.log"]);
+});
+
+test("cleanup leaves unsigned, replaced, unrelated and uninstalled files alone", async (t) => {
+  const actual = signedFeed("0.4.0");
+  for (const [entry, bytes] of [
+    [null, payload], [{ ...actual, signature: "" }, payload],
+    [actual, Buffer.alloc(payload.length, 7)], [signedFeed("0.3.9"), payload],
+    [signedFeed("0.4.1"), payload],
+  ]) {
+    const userData = await isolated(t);
+    const cache = path.join(userData, "updates");
+    await fs.mkdir(cache);
+    if (entry) await fs.writeFile(path.join(cache, "verified-release.json"), JSON.stringify(entry));
+    await fs.writeFile(path.join(cache, SETUP_NAME), bytes);
+    const updater = new DesktopUpdater({ userData, installation: official, fetch: offlineFeed, onChange: () => {} });
+    t.after(() => updater.stop());
+    await updater.start();
+    await updater.check();
+    assert.deepEqual(await fs.readFile(path.join(cache, SETUP_NAME)), bytes);
+    if (entry?.version === "0.4.1") assert.equal(updater.status().phase, "ready");
+  }
+});
+
+test("cleanup does not follow a redirected updates folder", async (t) => {
+  const userData = await isolated(t);
+  const other = await isolated(t);
+  await fs.writeFile(path.join(other, "verified-release.json"), JSON.stringify(signedFeed("0.4.0")));
+  await fs.writeFile(path.join(other, SETUP_NAME), payload);
+  await fs.symlink(other, path.join(userData, "updates"), process.platform === "win32" ? "junction" : "dir");
+  const updater = new DesktopUpdater({ userData, installation: official, fetch: offlineFeed, onChange: () => {} });
+  t.after(() => updater.stop());
+  await updater.start();
+  await updater.check();
+  assert.deepEqual(await fs.readFile(path.join(other, SETUP_NAME)), payload);
+});
+
+test("a same-version cache is retired before the next release is written", async (t) => {
+  const userData = await isolated(t);
+  const cache = path.join(userData, "updates");
+  await fs.mkdir(cache);
+  const stale = Buffer.alloc(payload.length, 4);
+  const old = signedFeed("0.4.0", false, createHash("sha256").update(stale).digest("hex"));
+  await fs.writeFile(path.join(cache, "verified-release.json"), JSON.stringify(old));
+  await fs.writeFile(path.join(cache, SETUP_NAME), stale);
+  const updater = new DesktopUpdater({ userData, installation: official, fetch: dualFeed(), onChange: () => {} });
+  t.after(() => updater.stop());
+  await updater.start();
+  await updater.check();
+  assert.equal(updater.status().version, "0.5.0");
+  assert.deepEqual(await fs.readFile(path.join(cache, SETUP_NAME)), payload);
+  assert.equal(JSON.parse(await fs.readFile(path.join(cache, "verified-release.json"), "utf8")).version, "0.5.0");
+});
+
 test("a changed receipt or installer cannot launch offline", async (t) => {
   const userData = await isolated(t);
   const online = new DesktopUpdater({ userData, installation, fetch: fixtureFetch(), onChange: () => {} });
