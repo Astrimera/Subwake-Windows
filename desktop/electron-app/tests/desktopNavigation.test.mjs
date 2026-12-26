@@ -71,6 +71,24 @@ it("kept-alive views share one IPC listener and unsubscribe independently", () =
   assert.equal(sources.size, 0);
 });
 
+it("shares the stream status listener and detaches it when the last panel leaves", () => {
+  const sources = new Set();
+  const { desktopBridge: bridge } = load("ipc", {
+    window: { subwake: { onV1StreamStatus(fn) { sources.add(fn); return () => sources.delete(fn); } } },
+  });
+  const got = [];
+  const stop = Array.from({ length: 24 }, () => bridge.onV1StreamStatus(e => got.push(e.state)));
+  assert.equal(sources.size, 1);
+  for (const emit of sources) emit({ state: "reconnecting" });
+  assert.equal(got.length, 24);
+  stop[0]();
+  stop[0]();
+  for (const emit of sources) emit({ state: "connected" });
+  assert.equal(got.filter(s => s === "connected").length, 23);
+  for (const detach of stop) detach();
+  assert.equal(sources.size, 0);
+});
+
 it("in-chat search wraps through each occurrence without expanding the index per character", () => {
   const { indexChatMatches } = load("chatSearch");
   const message = (id, text) => ({ kind: "message", message: { id, text } });
