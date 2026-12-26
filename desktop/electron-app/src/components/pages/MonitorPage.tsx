@@ -51,6 +51,7 @@ import "../../styles/settings.css";
 
 export interface MonitorPageProps {
   visible?: boolean;
+  connected?: boolean;
   sessions?: SessionSummary[];
   connections?: ModelConnections | null;
   onSelectSession?: (sessionId: string) => void;
@@ -134,6 +135,7 @@ function formatError(err: unknown): string {
 
 export function MonitorPage({
   visible = true,
+  connected = true,
   sessions,
   onSelectSession,
   onNotify,
@@ -630,8 +632,8 @@ export function MonitorPage({
     }
   }, [onNotify, t]);
 
-  const healthTone: StatusTone = fetchError ? "error" : "done";
-  const healthText = fetchError ? t("app.backendOffline") : t("v1.backendReady");
+  const healthTone: StatusTone = fetchError ? "error" : connected ? "done" : "warn";
+  const healthText = fetchError ? t("app.backendOffline") : connected ? t("v1.backendReady") : t("nav.nativeStarting");
   const tabIndex = tab === "agents" ? 0 : tab === "tasks" ? 1 : 2;
   const isZh = locale === "zh-CN";
 

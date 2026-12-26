@@ -5,7 +5,7 @@ const os = require("node:os");
 const path = require("node:path");
 const http = require("node:http");
 const { spawn } = require("node:child_process");
-const { requestAgentQuit, waitForBackendExit } = require("./backendQuit.cjs");
+const { isProcessRunning, requestAgentQuit, waitForBackendExit } = require("./backendQuit.cjs");
 
 const desktopRoot = path.resolve(__dirname, "..", "..");
 const repoRoot = path.resolve(desktopRoot, "..");
@@ -1440,6 +1440,18 @@ function scheduleSseReconnect(session, errorMessage) {
     ...(errorMessage ? { error: errorMessage } : {}),
   });
 
+  // The installed launcher may have started the backend before Electron.
+  // It isn't our child, so we won't receive its exit event. Only restart
+  // after losing a previously connected PID, never on a transport error alone.
+  if (!session.dataDir && session.connectedPid && v1StartedReady && !v1Child &&
+      !inFlightEnsure && !restartReserved && !v1RestartTimer) {
+    try {
+      if (!isProcessRunning(session.connectedPid)) scheduleV1AutoRestart();
+    } catch {
+      // An inaccessible PID isn't proof that the backend has exited.
+    }
+  }
+
   const waitMs = session.backoffMs;
   session.backoffMs = Math.min(V1_SSE_BACKOFF_MAX_MS, session.backoffMs * 2);
 
@@ -1552,6 +1564,7 @@ async function connectSseSession(session) {
       }
 
       watchIdle();
+      session.connectedPid = endpoint.pid;
       session.backoffMs = V1_SSE_BACKOFF_INITIAL_MS;
       emitSseStatus(session, { state: "connected", cursor: session.cursor });
 
@@ -1636,6 +1649,7 @@ function startEventStream(options = {}) {
     req: null,
     reconnectTimer: null,
     backoffMs: V1_SSE_BACKOFF_INITIAL_MS,
+    connectedPid: null,
     lastPid: cachedV1Endpoint ? cachedV1Endpoint.pid : null,
     lastPort: cachedV1Endpoint ? cachedV1Endpoint.port : null,
     onEvent: options.onEvent,
@@ -1687,7 +1701,7 @@ function clearV1RestartTimer() {
 }
 
 function scheduleV1AutoRestart() {
-  if (v1ShuttingDown || v1RestartTimer) {
+  if (v1ShuttingDown || restartReserved || v1RestartTimer) {
     return;
   }
   const waitMs = Math.min(
@@ -1698,7 +1712,7 @@ function scheduleV1AutoRestart() {
 
   v1RestartTimer = setTimeout(async () => {
     v1RestartTimer = null;
-    if (v1ShuttingDown) return;
+    if (v1ShuttingDown || restartReserved) return;
     const res = await ensureBackend().catch(() => ({ ok: false }));
     if (res && res.ok) {
       v1RestartAttempts = 0;

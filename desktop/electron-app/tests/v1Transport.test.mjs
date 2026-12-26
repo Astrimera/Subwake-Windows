@@ -480,6 +480,70 @@ describe("v1 SSE parser", () => {
   });
 });
 
+it("only rechecks a launcher backend after its connected process actually exits", async (t) => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "subwake-v1-launcher-"));
+  const seen = new EventEmitter();
+  let alive = true;
+  let healthChecks = 0;
+  const srv = await startLoopbackServer((req, res) => {
+    if (req.url === "/api/v1/health") {
+      healthChecks++;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end('{"status":"ready","api_version":1}');
+    } else {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write(": heartbeat\n\n");
+      seen.emit("request", res);
+    }
+  });
+  const signal = AbortSignal.timeout(5000);
+  const next = event => once(seen, event, { signal });
+  const script = path.join(appRoot, "electron", "coordinatorClient.cjs");
+  const mod = { exports: {} };
+  try {
+    fs.writeFileSync(path.join(tmp, "connection-v1.json"), JSON.stringify({
+      api_version: 1, base_url: "http://127.0.0.1:" + srv.port + "/api/v1",
+      token: "local-test-launcher-session", pid: 1234,
+    }));
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    vm.runInNewContext(fs.readFileSync(script, "utf8"), {
+      module: mod, __dirname: path.dirname(script), URL, Buffer, setTimeout, clearTimeout,
+      process: { env: { SUBWAKE_DATA_DIR: tmp } },
+      require: name => {
+        if (name === "./backendQuit.cjs") return { isProcessRunning: () => alive };
+        if (name === "node:child_process") return { spawn: () => assert.fail("unexpected spawn") };
+        return require(name);
+      },
+    });
+    const app = mod.exports;
+    assert.equal((await app.ensureBackend()).ok, true);
+    const first = next("request");
+    app.startEventStream({ onStatus: status => seen.emit(status.state) });
+    const [res] = await first;
+    const transient = next("reconnecting");
+    res.end();
+    await transient;
+    const second = next("request");
+    t.mock.timers.tick(1100);
+    const [again] = await second;
+    assert.equal(healthChecks, 1);
+    alive = false;
+    const lost = next("reconnecting");
+    again.end();
+    await lost;
+    const resync = next("resync");
+    t.mock.timers.tick(1100);
+    await resync;
+    assert.equal(healthChecks, 2);
+  } finally {
+    mod.exports.stopEventStream?.();
+    t.mock.timers.reset();
+    srv.server.closeAllConnections();
+    await srv.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 it("reconnects v1 events when headers or stream data stall and resumes from the cursor", async (t) => {
   const observed = new EventEmitter();
   const srv = await startLoopbackServer((req, res) => {

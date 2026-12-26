@@ -64,4 +64,4 @@ async function waitForBackendExit(pid) {
   }
 }
 
-module.exports = { requestAgentQuit, waitForBackendExit };
+module.exports = { isProcessRunning, requestAgentQuit, waitForBackendExit };

@@ -1856,7 +1856,11 @@ export function App() {
     void bootstrapBackend();
   }, [bootstrapBackend]);
 
-  const streamRecovery = useStreamRecovery(backendReady && !backendBooting, sseStatus.state, refreshV1Snapshot);
+  const retryStream = useCallback(async () => {
+    if (sseStatus.state === "reconnecting") await bootstrapBackend();
+    else await refreshV1Snapshot({ startStream: true });
+  }, [bootstrapBackend, refreshV1Snapshot, sseStatus.state]);
+  const streamRecovery = useStreamRecovery(backendReady && !backendBooting, sseStatus.state, retryStream);
 
   // Fetch Quick Chat list via GET /chats?mode=quick
   const fetchQuickChats = useCallback(
@@ -5135,9 +5139,9 @@ export function App() {
             activePage={activePage}
             onSelectPage={selectRailPage}
             nativeStatus={{
-              state: backendReady
+              state: backendStatus === "running"
                 ? "ready"
-                : backendBooting
+                : backendStatus === "starting" || backendStatus === "recovering"
                   ? "starting"
                   : backendError
                     ? "error"
@@ -5145,7 +5149,7 @@ export function App() {
               pid: null,
               error: backendError || null,
             }}
-            onReconnectNative={() => void refreshV1Snapshot({ startStream: true })}
+            onReconnectNative={() => void bootstrapBackend()}
             activeAgentsCount={activeAgentsCount}
             pendingApprovalsCount={totalPendingApprovals}
             runningAutomationsCount={runningAutomationsCount + runningResponsibilitiesCount}
@@ -5757,6 +5761,7 @@ export function App() {
                 <ErrorBoundary label="MonitorPage">
                   <MonitorPage
                     visible={activePage === "monitor"}
+                    connected={backendStatus === "running"}
                     sessions={allSessions}
                     connections={connections}
                     v1Runs={v1Runs}
@@ -5809,9 +5814,9 @@ export function App() {
                     projects={projects}
                     onAddProject={() => handleCreateProject("settings")}
                     onRemoveProject={setRemovingProject}
-                    backendReady={backendReady}
-                    backendError={backendError}
-                    onReconnectBackend={() => void refreshV1Snapshot({ startStream: true })}
+                    backendReady={backendReady && !streamRecovery.showRetry}
+                    backendError={streamRecovery.showRetry ? t("nav.nativeStarting") : backendError}
+                    onReconnectBackend={() => void bootstrapBackend()}
                     v1Capabilities={v1Capabilities}
                     v1Models={v1Models}
                     capabilitiesByModel={v1CapabilitiesByModel}
