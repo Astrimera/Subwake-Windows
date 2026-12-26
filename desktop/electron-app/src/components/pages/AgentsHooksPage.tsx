@@ -412,7 +412,7 @@ export function AgentsHooksPage({
   const {
     localLoading, localError, localRoles, loadLocalRoles, savingLocal, setSelectedLocalKey,
     selectedLocalRole, confirmDeleteLocalPath, handleDeleteLocalRole, handleSaveLocalRole,
-    draftContent, setDraftContent, localIsDirty, drafts, conflict, discardLocalEdit, mutate, diskContent,
+    draftContent, setDraftContent, localIsDirty, drafts, conflict, discardLocalEdit, saveLocalRole, diskContent,
   } = useLocalRoleFiles(activeTab === "localToml", projectCwd, onNotify);
   const [creatingLocal, setCreatingLocal] = useState(false);
   const [createRoot, setCreateRoot] = useState<string | null>(null);
@@ -437,12 +437,12 @@ export function AgentsHooksPage({
   async function handleCreateLocalSubmit(e: React.FormEvent) {
     e.preventDefault();
     if (invalidRoot || !validFile) return;
-    if (await mutate(() => desktopBridge.saveAgentRole({
+    if (await saveLocalRole({
       scope: newScope,
       fileName: createFile,
       content: newContent,
       projectCwd: newScope === "project" ? createRoot : null,
-    }))) resetCreation();
+    })) resetCreation();
   }
 
   const roleScopeLabel = useCallback(

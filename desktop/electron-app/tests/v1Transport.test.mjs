@@ -293,6 +293,7 @@ describe("v1 route allowlist validation", () => {
       ["DELETE", "/extensions/mcp_servers/mcp_1"],
       ["GET", "/roles"],
       ["POST", "/roles/import"],
+      ["POST", "/roles/validate"],
       ["DELETE", "/roles/role_1"],
       ["POST", "/imports/legacy"],
       ["POST", "/imports/chats"],

@@ -5,6 +5,33 @@ use crate::types::{Decision, Permissions, nonempty};
 use serde_json::Value;
 use std::path::Path;
 
+const MAX_ROLE_BYTES: usize = 256 * 1024;
+
+/// Use the importer's parser before the desktop editor writes a draft. Never
+/// echo the source (including embedded environment values) in diagnostics.
+pub(crate) fn validate_draft(content: &str) -> Value {
+    use serde_json::json;
+    if content.len() > MAX_ROLE_BYTES {
+        return json!({"issue":"size"});
+    }
+    let raw = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let fields: toml::Value = match toml::from_str(raw) {
+        Ok(fields) => fields,
+        Err(error) => {
+            let pos = error.span().map_or(0, |span| span.start.min(raw.len()));
+            let line = 1 + raw.as_bytes()[..pos].iter().filter(|&&b| b == b'\n').count();
+            return json!({"issue":"syntax","line":line});
+        }
+    };
+    let Ok(fields) = serde_json::to_value(fields) else {
+        return json!({"issue":"fields"});
+    };
+    if parse_fields(Path::new("draft.toml"), String::new(), fields, String::new()).is_err() {
+        return json!({"issue":"fields"});
+    }
+    json!({"ok":true})
+}
+
 pub(super) fn load(file: &Path, format: Option<&str>) -> Result<(Role, String)> {
     if !file.is_absolute() {
         return Err(Fault::invalid("use an absolute agent role file"));
@@ -13,7 +40,7 @@ pub(super) fn load(file: &Path, format: Option<&str>) -> Result<(Role, String)> 
     let root = file
         .parent()
         .ok_or_else(|| Fault::invalid("agent role parent is missing"))?;
-    let bytes = workspace::read_scoped(root, &file, 256 * 1024)?;
+    let bytes = workspace::read_scoped(root, &file, MAX_ROLE_BYTES)?;
     let raw = std::str::from_utf8(bytes.strip_prefix(&[239, 187, 191]).unwrap_or(&bytes))
         .map_err(|_| Fault::invalid("agent role must be UTF-8"))?;
     let format = format.unwrap_or_else(|| {
@@ -39,6 +66,12 @@ pub(super) fn load(file: &Path, format: Option<&str>) -> Result<(Role, String)> 
             ));
         }
     };
+    let id = crate::extensions::stable_id(root, "role", &file.to_string_lossy());
+    let role = parse_fields(&file, id, fields, body)?;
+    Ok((role, crate::imports::config_digest(&file, format, &bytes)))
+}
+
+fn parse_fields(file: &Path, id: String, fields: Value, body: String) -> Result<Role> {
     let subwake = match (fields.get("subwake"), fields.get("codey")) {
         (Some(_), Some(_)) => {
             return Err(Fault::invalid(
@@ -145,7 +178,7 @@ pub(super) fn load(file: &Path, format: Option<&str>) -> Result<(Role, String)> 
         }
     }
     let role = Role {
-        id: crate::extensions::stable_id(root, "role", &file.to_string_lossy()),
+        id,
         name: name.into(),
         description: description.into(),
         instructions: instructions.into(),
@@ -160,7 +193,17 @@ pub(super) fn load(file: &Path, format: Option<&str>) -> Result<(Role, String)> 
         completion_checks,
         report,
     };
-    Ok((role, crate::imports::config_digest(&file, format, &bytes)))
+    Ok(role)
+}
+
+#[cfg(test)]
+#[test]
+fn validate_role_draft_before_writing() {
+    assert_eq!(validate_draft("\u{feff}name = '本地助手'\n[ subwake ]\ncontext = 'summary'")["ok"], true);
+    let invalid = validate_draft("name = 'helper'\ndescription = \"unclosed private text");
+    assert_eq!(invalid, serde_json::json!({"issue":"syntax","line":2}));
+    assert_eq!(validate_draft("[subwake]\n[codey]")["issue"], "fields");
+    assert_eq!(validate_draft(&"中".repeat(MAX_ROLE_BYTES / 3 + 1))["issue"], "size");
 }
 
 fn frontmatter(raw: &str) -> Result<(Value, String)> {

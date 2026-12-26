@@ -544,6 +544,10 @@ export const v1Api = {
       `/extensions/mcp_servers/${enc(serverId)}/oauth`
     ),
   listRoles: () => v1Call<{ roles: V1Role[] }>("GET", "/roles"),
+  validateRole: (content: string) =>
+    v1Call<{ ok?: boolean; issue?: "syntax" | "fields" | "size"; line?: number }>(
+      "POST", "/roles/validate", { content }
+    ),
   importRole: (body: {
     file: string;
     format?: "subwake_toml" | "codey_toml" | "claude";

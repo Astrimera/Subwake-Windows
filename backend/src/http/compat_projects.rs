@@ -18,6 +18,7 @@ pub fn routes() -> Router<Arc<Service>> {
         .route("/projects/{id}/context", get(context))
         .route("/projects/{id}/file-matches", get(file_matches))
         .route("/roles", get(roles))
+        .route("/roles/validate", post(validate_role))
         .route("/roles/import", post(import_role))
         .route("/roles/{id}", delete(remove_role))
         .route("/imports/legacy", post(import_legacy))
@@ -84,6 +85,21 @@ async fn roles(State(s): State<Arc<Service>>) -> Result<Json<Value>> {
 struct RoleQuery {
     #[serde(default)]
     with_revision: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RoleDraft {
+    content: String,
+}
+
+async fn validate_role(Body(body): Body<RoleDraft>) -> Result<Json<Value>> {
+    let result = tokio::task::spawn_blocking(move || {
+        crate::extensions::roles::validate_draft(&body.content)
+    })
+    .await
+    .map_err(Fault::internal)?;
+    Ok(Json(result))
 }
 
 async fn import_role(

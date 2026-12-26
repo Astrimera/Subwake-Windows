@@ -1714,6 +1714,9 @@ export const zhCN = {
     copySchema: "复制 Schema",
   },
   agentsPage: {
+    invalidTomlLine: "第 {{line}} 行附近的 TOML 语法有误。请检查引号、括号和字段名。",
+    invalidRoleFields: "请检查角色配置中的字段类型、权限和长度限制。",
+    roleFileTooBig: "角色文件不能超过 256 KiB。",
     getStarted: "导入角色后，可以在这里查看它能使用的模型、工具和权限。",
     title: "代理角色、Hooks 与迁移中心",
     subtitle: "配置子代理角色与生命周期钩子",

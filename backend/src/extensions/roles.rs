@@ -1,6 +1,7 @@
 mod formats;
 mod policy;
 
+pub(crate) use formats::validate_draft;
 pub(crate) use policy::RoleScope;
 
 use crate::error::{Fault, Result};

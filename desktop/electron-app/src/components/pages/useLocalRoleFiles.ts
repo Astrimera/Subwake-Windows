@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type MouseEvent } fr
 import { useDeleteConfirmation } from "./useDeleteConfirmation";
 import { useI18n } from "../../i18n";
 import { basename, normalizePath } from "../../lib/format";
+import { v1Api } from "../../lib/v1Client";
 import { desktopBridge, hasDesktopBridge } from "../../lib/ipc";
 import type { SubwakeAgentRoleEntry as Role } from "../../types/protocol";
 
@@ -114,14 +115,31 @@ export function useLocalRoleFiles(active: boolean, root: string | null, onNotify
     }
   }
 
+  function saveLocalRole(input: Parameters<typeof desktopBridge.saveAgentRole>[0], removeDraft = false) {
+    return mutate(async () => {
+      if (new TextEncoder().encode(input.content).length > 256 * 1024) {
+        throw new Error(t("agentsPage.roleFileTooBig"));
+      }
+      const check = await v1Api.validateRole(input.content);
+      if (!check.ok) {
+        if (check.issue === "syntax") {
+          throw new Error(t("agentsPage.invalidTomlLine", { line: check.line ?? 1 }));
+        }
+        throw new Error(t(check.issue === "size" ? "agentsPage.roleFileTooBig" : "agentsPage.invalidRoleFields"));
+      }
+      // The desktop writer still checks the original file revision after validation.
+      return desktopBridge.saveAgentRole(input);
+    }, removeDraft);
+  }
+
   async function handleSaveLocalRole() {
     if (!draft || conflict || !disk || disk.readOnly) return;
-    await mutate(() => desktopBridge.saveAgentRole({
+    await saveLocalRole({
       scope: disk.scope === "project" ? "project" : "user",
       fileName: basename(disk.path), content: draft.content,
       projectCwd: disk.scope === "project" ? root : null,
       expectedRevision: draft.original.revision,
-    }), true);
+    }, true);
   }
 
   async function handleDeleteLocalRole(event: MouseEvent<HTMLButtonElement>) {
@@ -137,6 +155,6 @@ export function useLocalRoleFiles(active: boolean, root: string | null, onNotify
     localLoading, localError, localRoles, loadLocalRoles, savingLocal, setSelectedLocalKey,
     selectedLocalRole, confirmDeleteLocalPath, handleDeleteLocalRole, handleSaveLocalRole,
     draftContent: draft?.content ?? selectedLocalRole?.content ?? "", setDraftContent,
-    localIsDirty: !!draft, drafts, conflict, discardLocalEdit, mutate, diskContent: disk?.content,
+    localIsDirty: !!draft, drafts, conflict, discardLocalEdit, saveLocalRole, diskContent: disk?.content,
   };
 }

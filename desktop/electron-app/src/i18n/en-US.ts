@@ -1720,6 +1720,9 @@ export const enUS: DeepString<I18nSchema> = {
     copySchema: "Copy Schema",
   },
   agentsPage: {
+    invalidTomlLine: "TOML syntax error near line {{line}}. Check quotes, brackets and field names.",
+    invalidRoleFields: "Check the field types, permissions and length limits in the role settings.",
+    roleFileTooBig: "Role files must be 256 KiB or smaller.",
     getStarted: "Import a role to see its model, tools and permissions here.",
     title: "Agents, Hooks & Migration",
     subtitle: "Specialist roles and lifecycle hooks",

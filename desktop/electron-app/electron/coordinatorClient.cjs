@@ -207,7 +207,7 @@ const V1_ROUTE_RULES = [
   },
 
   { pattern: /^\/roles$/, methods: new Set(["GET"]) },
-  { pattern: /^\/roles\/import$/, methods: new Set(["POST"]) },
+  { pattern: /^\/roles\/(?:import|validate)$/, methods: new Set(["POST"]) },
   { pattern: /^\/roles\/[^/]+$/, methods: new Set(["DELETE"]) },
 
   { pattern: /^\/imports\/legacy$/, methods: new Set(["POST"]) },
