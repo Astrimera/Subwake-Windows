@@ -76,6 +76,7 @@ async function serve(req, env, ctx) {
       res = new Response(res.body,res);
       res.headers.set("X-Subwake-Cache","HIT");
     }
+    if (feed) res.headers.set("Cache-Control","no-store");
     if (latest) {
       const m=await res.json();
       return version.test(m.version) ? redirect(url.origin+"/v"+m.version+"/"+exe) : fallback(path);
@@ -84,27 +85,70 @@ async function serve(req, env, ctx) {
   } catch { return fallback(path); }
 }
 
-async function get(url) {
-  const res = await fetch(url,{headers:{"User-Agent":"Subwake-Release-Mirror","Accept-Encoding":"identity"}});
-  if (!res.ok) throw Error("GitHub returned " + res.status);
+const headers = {"User-Agent":"Subwake-Release-Mirror","Accept-Encoding":"identity"};
+async function get(url, method = "GET") {
+  const res = await fetch(url,{headers,method});
+  if (!res.ok) {
+    await res.body?.cancel();
+    throw Error(new URL(url).pathname.split("/").pop()+" returned HTTP "+res.status);
+  }
   return res;
+}
+
+// GitHub's anonymous API quota is shared across a Cloudflare egress IP.
+// The public release page provides candidates only. Never follow a URL from HTML.
+async function latestRelease() {
+  try {
+    const release = await (await get("https://api.github.com/repos/"+repo+"/releases/latest")).json();
+    if (release.draft || release.prerelease) return null;
+    return {tag:release.tag_name, asset:release.assets?.find(a=>a.name===exe && a.state==="uploaded")};
+  } catch (error) {
+    console.warn("Release API unavailable, trying GitHub web", error.message);
+    // Both redirects identify the latest stable tag. Do not trust their hosts or paths.
+    for (const [route,prefix,suffix] of [
+      ["/latest/download/"+exe+".sig", gh+"/download/", "/"+exe+".sig"],
+      ["/latest", gh+"/tag/", ""],
+    ]) {
+      const res = await fetch(gh+route,{headers,redirect:"manual"});
+      await res.body?.cancel();
+      const location = res.headers.get("Location") || "";
+      if ([301,302,303,307,308].includes(res.status) &&
+          location.startsWith(prefix) && location.endsWith(suffix)) {
+        return {tag:location.slice(prefix.length,location.length-suffix.length)};
+      }
+      if (res.headers.has("Retry-After")) break;
+    }
+    throw Error("No valid GitHub stable release redirect");
+  }
+}
+
+async function webAsset(tag, url) {
+  const html = await (await get(gh+"/expanded_assets/"+tag)).text();
+  const row = html.split("</li>").find(item=>item.includes('href="'+new URL(url).pathname+'"'));
+  const digest = row?.match(/\bsha256:[0-9a-f]{64}\b/i)?.[0].toLowerCase();
+  if (!digest) throw Error("Missing GitHub installer digest");
+  const info = await get(url,"HEAD");
+  return {digest, size:Number(info.headers.get("Content-Length"))};
 }
 
 async function sync(env) {
   if (!await reserve(env,"sync")) return;
-  const release = await (await get("https://api.github.com/repos/"+repo+"/releases/latest")).json();
-  const tag = release.tag_name;
-  if (release.draft || release.prerelease || !tag.startsWith("v") || !version.test(tag.slice(1))) return;
+  const release = await latestRelease();
+  if (!release) return;
+  const tag = release.tag;
+  if (typeof tag !== "string" || !tag.startsWith("v") || !version.test(tag.slice(1)))
+    throw Error("Invalid stable release tag");
+  console.log("Stable release",tag,release.asset ? "API" : "web");
   const old = await env.FILES.get("stable.json");
   if (old) {
     const current = (await old.json()).version;
     if (version.test(current) && current.localeCompare(tag.slice(1),"en",{numeric:true}) >= 0) return;
   }
-  const asset = release.assets.find(a=>a.name===exe && a.state==="uploaded");
-  if (!asset || !/^sha256:[a-f0-9]{64}$/.test(asset.digest) || !Number.isSafeInteger(asset.size) ||
-      asset.size <= 16 || asset.size > 1073741824) throw Error("Invalid GitHub metadata");
   const path = tag + "/" + exe;
   const url = gh + "/download/" + path;
+  const asset = release.asset ?? await webAsset(tag,url);
+  if (!/^sha256:[a-f0-9]{64}$/.test(asset.digest) || !Number.isSafeInteger(asset.size) ||
+      asset.size <= 16 || asset.size > 1073741824) throw Error("Invalid GitHub metadata");
   const sig = (await (await get(url+".sig")).text()).trim();
   const digest = asset.digest.slice(7);
   const payload = JSON.stringify(["Subwake Windows x64 installer signature v1",repo.toLowerCase(),
@@ -113,15 +157,13 @@ async function sync(env) {
   if (!await crypto.subtle.verify("Ed25519",publicKey,binary(sig),new TextEncoder().encode(payload)))
     throw Error("Invalid publisher signature");
   const list = await env.FILES.list({limit:1000});
-  if (list.truncated || list.objects.reduce((sum,i)=>sum+i.size,0)+asset.size+1024 > 8000000000) {
-    // Advance the signed feed. Missing binaries redirect to their GitHub release.
-    await env.FILES.put("stable.json",JSON.stringify({version:tag.slice(1),prerelease:false,bytes:asset.size,digest,signature:sig}),{onlyIf:old?{etagMatches:old.etag}:{etagDoesNotMatch:"*"},httpMetadata:{contentType:"application/json"}});
-    return;
+  // At the storage cutoff only publish verified metadata; downloads fall back to GitHub.
+  if (!list.truncated && list.objects.reduce((sum,i)=>sum+i.size,0)+asset.size+1024 <= 8000000000) {
+    const file = await get(url);
+    if (Number(file.headers.get("Content-Length"))!==asset.size) throw Error("Length mismatch");
+    await env.FILES.put(path,file.body,{sha256:digest,httpMetadata:{contentType:"application/octet-stream"}});
+    await env.FILES.put(path+".sig",sig+"\n");
   }
-  const file = await get(url);
-  if (Number(file.headers.get("Content-Length"))!==asset.size) throw Error("Length mismatch");
-  await env.FILES.put(path,file.body,{sha256:digest,httpMetadata:{contentType:"application/octet-stream"}});
-  await env.FILES.put(path+".sig",sig+"\n");
   const manifest = {version:tag.slice(1),prerelease:false,bytes:asset.size,digest,signature:sig};
   const result = await env.FILES.put("stable.json",JSON.stringify(manifest)+"\n",{
     onlyIf:old ? {etagMatches:old.etag} : {etagDoesNotMatch:"*"},httpMetadata:{contentType:"application/json"}});
