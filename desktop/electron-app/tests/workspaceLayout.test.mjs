@@ -12,6 +12,15 @@ function readAppFile(relPath) {
 }
 
 describe("Workspace layout & performance regressions", () => {
+  it("gives recovery and persistent status distinct keys for the same active run", () => {
+    const chat = readAppFile("src/components/ChatWorkspace.tsx");
+    const key = name => chat.match(new RegExp("<" + name + " key=([^ ]+)"))?.[1];
+    const recovery = key("ToolRecoveryCard");
+    const persistent = key("PersistentStatus");
+    assert.ok(recovery?.includes("activeRun.id") && persistent?.includes("activeRun.id"));
+    assert.notEqual(recovery, persistent);
+  });
+
   it("keeps the browser dock at the trailing edge even before the next page mounts", () => {
     const css = readAppFile("src/styles/browser.css");
     const dock = css.match(/\.cy-browser-root\.is-docked\s*\{([^}]*)\}/)?.[1] ?? "";

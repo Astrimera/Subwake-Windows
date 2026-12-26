@@ -2542,7 +2542,7 @@ export function ChatWorkspace({
           )}
           <HistoryBar control={history} />
           {showRecoveryCard && (
-            <ToolRecoveryCard key={activeRun.id} runId={activeRun.id} onRun={onRecoveredRun} />
+            <ToolRecoveryCard key={`recovery:${activeRun.id}`} runId={activeRun.id} onRun={onRecoveredRun} />
           )}
 
           {state?.activity?.tool_progress?.length ? (
@@ -2615,7 +2615,7 @@ export function ChatWorkspace({
           ) : null}
 
           {!isDraftingNew && isV1Active && activeRun && activeRun.chat_id === session?.id &&
-            !activeRun.cancel_requested && <PersistentStatus key={activeRun.id} run={activeRun} onError={setLocalError} />}
+            !activeRun.cancel_requested && <PersistentStatus key={`persistent:${activeRun.id}`} run={activeRun} onError={setLocalError} />}
           {workConversation?.replyBanner}
           {session?.archived && !isDraftingNew ? (
             <div className="cy-composer-gate">
