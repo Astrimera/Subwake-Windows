@@ -351,6 +351,55 @@ async fn work_continues_in_one_chat_with_scoped_memory_and_durable_triggers() ->
 }
 
 #[tokio::test]
+async fn coordinator_retries_padded_interval_as_the_same_schedule() -> Result<()> {
+    let provider = Server::start(Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(body): Json<Value>| async move {
+            let mut proposal = json!({
+                "title":"Joint check", "objective":"Check both fixture sources.",
+                "deliverable":"One combined report.", "silent_when_idle":true,
+                "draft_only":false, "project":null, "credential_keys":[],
+                "trigger":{"kind":"interval","minutes":120}
+            });
+            let call_id = match last_chat_tool(&body) {
+                None => {
+                    proposal["trigger"] = json!({
+                        "kind":"interval","minutes":120,"branch":"","command":"","days":[],
+                        "description":null,"hour":0,"minute":0,"offset_minutes":null,
+                        "owner":"","repo":"","url":""
+                    });
+                    "padded"
+                }
+                Some((id, output)) => {
+                    assert_eq!(output["status"], "created", "{output}");
+                    assert_eq!(output["draft"]["plan"]["trigger"], proposal["trigger"]);
+                    if id == "minimal" {
+                        return chat_sse(Answer::Text("Scheduled."));
+                    }
+                    "minimal"
+                }
+            };
+            chat_sse(call(call_id, "propose_responsibility", proposal))
+        }),
+    ))
+    .await?;
+    let tmp = tempfile::tempdir()?;
+    let backend = Backend::start(&tmp.path().join("data"), &tmp.path().join("excluded")).await?;
+    let model = backend.add_model(&provider.url, "fixture-scheduler", "chat_completions").await?;
+    let run = backend.post("/chats/top/runs", json!({
+        "request_id":"combined-schedule","model_id":model,
+        "input":{"text":"Check both sources together every two hours."}
+    })).await?;
+    backend.poll(&format!("/runs/{}", id(&run)), |v| v["state"] == "succeeded").await?;
+    let list = backend.get("/responsibilities").await?;
+    assert_eq!(array(&list["items"]).len(), 1);
+    let task = &list["items"][0];
+    assert_eq!(task["plan"]["trigger"], json!({"kind":"interval","minutes":120}));
+    assert_eq!(task["next_at"].as_i64().unwrap() - task["created_at"].as_i64().unwrap(), 7_200_000);
+    backend.stop().await
+}
+
+#[tokio::test]
 async fn coordinator_activates_a_requested_schedule_without_desktop_confirmation() -> Result<()> {
     let provider = Server::start(Router::new().route(
         "/v1/chat/completions",

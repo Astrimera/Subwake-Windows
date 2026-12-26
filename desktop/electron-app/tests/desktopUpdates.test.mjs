@@ -41,6 +41,140 @@ function response(body, url) {
   return result;
 }
 
+const official = { ...installation, repository: "Astrimera/Subwake-Windows" };
+const mirror = "https://download.subwake.dev";
+function signedFeed(version = "0.5.0", prerelease = false, hash = digest) {
+  const data = { version: parseVersion(version), prerelease, bytes: payload.length, digest: hash };
+  const signature = sign(null, signingPayload(official.repository, data), publisher.privateKey).toString("base64");
+  return { ...data, version, signature };
+}
+
+function dualFeed({ stable = signedFeed(), beta, github, calls = [], cdnPayload = payload } = {}) {
+  return async (url, options) => {
+    calls.push(url);
+    assert.equal(options.credentials, "omit");
+    if (url === mirror + "/stable.json") return response(JSON.stringify(stable), url);
+    if (url === mirror + "/beta.json" && beta) return response(JSON.stringify(beta), url);
+    if (url.startsWith("https://api.github.com/") && github) {
+      return response(JSON.stringify([release("v" + github.version, github.prerelease)]), url);
+    }
+    if (url.startsWith("https://github.com/") && url.endsWith(".sig") && github) return response(github.signature, url);
+    if (url.startsWith(mirror + "/") && url.endsWith(".exe")) return response(cdnPayload, url);
+    if (url.startsWith("https://github.com/") && url.endsWith(".exe")) return response(payload, url);
+    throw new Error("feed unavailable");
+  };
+}
+
+test("official installer can update from R2 alone and ignores URLs in the manifest", async (t) => {
+  const calls = [];
+  const stable = { ...signedFeed(), url: "https://other.invalid/setup.exe", fallbackUrl: "https://other.invalid" };
+  const updater = new DesktopUpdater({
+    installation: official, userData: await isolated(t), fetch: dualFeed({ stable, calls }), onChange() {},
+  });
+  t.after(() => updater.stop());
+  assert.equal((await updater.checkNow()).phase, "ready");
+  assert.deepEqual(await fs.readFile(updater.installerPath), payload);
+  assert.deepEqual(calls.filter(url => url.endsWith(".exe")), [mirror + "/v0.5.0/" + SETUP_NAME]);
+  assert.ok(!calls.some(url => url.endsWith("beta.json")));
+});
+
+test("mirror verification rejects unsigned, altered, oversized and wrong-channel feeds", async () => {
+  const signal = new AbortController().signal;
+  const bad = [
+    { ...signedFeed(), signature: "" }, { ...signedFeed(), version: "0.9.0" },
+    { ...signedFeed(), comment: "x".repeat(4096) }, signedFeed("0.6.0-beta.1", false),
+    signedFeed("0.6.0", true), { ...signedFeed(), digest: "0".repeat(64) },
+  ];
+  for (const stable of bad) {
+    await assert.rejects(releasesModule.findUpdate(dualFeed({ stable }), official, "stable", signal));
+    const gh = await releasesModule.findUpdate(dualFeed({ stable, github: signedFeed() }), official, "stable", signal);
+    assert.equal(new URL(gh.url).hostname, "github.com");
+  }
+});
+
+test("both feeds choose the newest eligible signed update, with R2 preferred for a match", async () => {
+  const find = (config, channel = "stable") => releasesModule.findUpdate(
+    dualFeed(config), official, channel, new AbortController().signal);
+  assert.equal((await find({ github: signedFeed() })).url, mirror + "/v0.5.0/" + SETUP_NAME);
+  assert.equal((await find({ github: signedFeed("0.7.0") })).version.name, "0.7.0");
+  assert.equal((await find({ beta: signedFeed("0.8.0-rc.1", true) }, "beta")).version.name, "0.8.0-rc.1");
+  assert.equal((await find({}, "beta")).version.name, "0.5.0");
+  assert.equal(await find({ stable: signedFeed("0.4.0") }), null);
+  await assert.rejects(find({ stable: signedFeed("0.3.0") }));
+  await assert.rejects(find({ stable: signedFeed("0.5.0", false, "1".repeat(64)), github: signedFeed() }), /Conflicting/);
+});
+
+test("a corrupt R2 object retries the same signed release on GitHub and cleans up the failed file", async (t) => {
+  const calls = [];
+  const fetch = dualFeed({ cdnPayload: Buffer.alloc(payload.length), calls });
+  const signal = new AbortController().signal;
+  const update = await releasesModule.findUpdate(fetch, official, "stable", signal);
+  const dir = await isolated(t);
+  const output = path.join(dir, SETUP_NAME);
+  await releasesModule.downloadInstaller(fetch, update, output, () => {}, signal);
+  assert.deepEqual(calls.slice(-2), [mirror + "/v0.5.0/" + SETUP_NAME,
+    "https://github.com/" + official.repository + "/releases/download/v0.5.0/" + SETUP_NAME]);
+  assert.deepEqual(await fs.readdir(dir), [SETUP_NAME]);
+  assert.deepEqual(await fs.readFile(output), payload);
+});
+
+test("mirror failures never bypass verification or retry a cancelled download", async (t) => {
+  const controller = new AbortController();
+  const update = await releasesModule.findUpdate(dualFeed(), official, "stable", controller.signal);
+  const dir = await isolated(t);
+  const attempt = fetch => releasesModule.downloadInstaller(fetch, update, path.join(dir, SETUP_NAME), () => {}, controller.signal);
+  await assert.rejects(attempt(async () => response(payload, "https://other.invalid/setup.exe")), /Unexpected update source/);
+  await assert.rejects(attempt(async url => response(Buffer.alloc(100), url)), /SHA-256/);
+  let requests = 0;
+  await assert.rejects(attempt(async () => {
+    requests++;
+    controller.abort();
+    controller.signal.throwIfAborted();
+  }), { name: "AbortError" });
+  assert.equal(requests, 1);
+  assert.deepEqual(await fs.readdir(dir), []);
+});
+
+test("an older reachable mirror cannot evict a newer verified offline download", async (t) => {
+  const userData = await isolated(t);
+  const first = new DesktopUpdater({ installation: official, userData, fetch: dualFeed(), onChange() {} });
+  t.after(() => first.stop());
+  assert.equal((await first.checkNow()).phase, "ready");
+  first.stop();
+  const next = new DesktopUpdater({
+    installation: official, userData, fetch: dualFeed({ stable: signedFeed("0.4.0") }), onChange() {},
+  });
+  t.after(() => next.stop());
+  const status = await next.checkNow();
+  assert.equal(status.phase, "ready");
+  assert.equal(status.version, "0.5.0");
+  assert.equal(status.problem, "check");
+  assert.deepEqual(await fs.readFile(next.installerPath), payload);
+});
+
+test("R2 staging only publishes verified files and separates preview manifests", async (t) => {
+  const dir = await isolated(t);
+  const publicPem = path.join(dir, "publisher.pem");
+  const script = fileURLToPath(new URL("../../../installer/prepare-r2.cjs", import.meta.url));
+  const stage = (dirName, ...flags) => promisify(execFile)(process.execPath,
+    [script, dir, "v0.5.0", publicPem, path.join(dir, dirName), ...flags]);
+  await fs.writeFile(publicPem, publisher.publicKey.export({ format: "pem", type: "spki" }));
+  await fs.writeFile(path.join(dir, SETUP_NAME), payload);
+  for (const channel of ["stable", "beta"]) {
+    const data = signedFeed("0.5.0", channel === "beta");
+    await fs.writeFile(path.join(dir, SETUP_NAME + ".sig"), data.signature + "\n");
+    await stage(channel, ...channel === "beta" ? ["--prerelease"] : []);
+    const output = path.join(dir, channel);
+    assert.deepEqual((await fs.readdir(output)).sort(), [channel + ".json", "v0.5.0"]);
+    assert.deepEqual(JSON.parse(await fs.readFile(path.join(output, channel + ".json"), "utf8")), data);
+    assert.deepEqual((await fs.readdir(path.join(output, "v0.5.0"))).sort(), [SETUP_NAME, SETUP_NAME + ".sig"]);
+  }
+  await assert.rejects(stage("wrong-channel"), /signature mismatch/);
+  await fs.writeFile(path.join(dir, SETUP_NAME), Buffer.alloc(payload.length));
+  await assert.rejects(stage("corrupt", "--prerelease"), /signature mismatch/);
+  await assert.rejects(fs.stat(path.join(dir, "corrupt")), { code: "ENOENT" });
+});
+
 function fixtureFetch(body = payload, onDownload = () => {}, signer = publisher.privateKey) {
   return async (url) => {
     if (url.startsWith("https://api.github.com/")) {

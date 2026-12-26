@@ -152,7 +152,7 @@ class DesktopUpdater {
       await this.restoreCached(signal);
     }
     signal.throwIfAborted();
-    const update = await findUpdate(this.fetch, this.installation, this.preferences.channel, signal);
+    const update = await findUpdate(this.fetch, this.installation, this.preferences.channel, signal, this.ready?.version);
     signal.throwIfAborted();
     this.checkedAt = Date.now();
     if (!update) {

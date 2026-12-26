@@ -57,6 +57,20 @@ node installer/sign-update.cjs dist-installer/Subwake-Setup.exe OWNER/REPO v0.5.
 
 Use a tag such as `v0.5.0` for stable releases. For a prerelease, mark it as a prerelease on GitHub and pass `--prerelease` to the signing tool. The beta channel receives both. The installed updater verifies the publisher signature over the repository, version, channel flag, installer size and SHA-256 before making the update available. A verified download remains installable offline. For existing installations that predate publisher verification, distribute the first key-bearing installer through a separately trusted channel.
 
+### Cloudflare R2 mirror
+
+Windows builds configured for `Astrimera/Subwake-Windows` check both GitHub and `https://download.subwake.dev`. The updater selects the newest eligible signed version, prefers R2 for matching releases and retries the same signed installer on GitHub if the mirror download fails. Builds targeting other repositories continue to use GitHub alone.
+
+After signing the final files, stage a new public directory with the publisher **public** key. Use the same version and prerelease flag as the GitHub release.
+
+```powershell
+node installer/prepare-r2.cjs dist-installer v0.5.0 C:\keys\publisher-public.pem out\r2-v0.5.0
+```
+
+1. Upload `v0.5.0/Subwake-Setup.exe` and its `.sig` to the same paths in `subwake-downloads`. Keep each version immutable.
+2. Check the public installer's byte count and SHA-256 against the signed release.
+3. Publish `stable.json` at the bucket root last. For a preview, stage with `--prerelease` and publish `beta.json` instead. Keep manifests out of long-lived caches. A release may remain on GitHub alone if the mirror is unavailable.
+
 ## Working in Subwake
 
 [中文桌面使用指南](docs/subwake-workflows.zh-CN.md) · [桌面会话接入](backend/DESKTOP_BRIDGE.md)

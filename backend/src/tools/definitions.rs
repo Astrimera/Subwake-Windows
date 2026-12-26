@@ -565,7 +565,7 @@ pub(crate) fn project_recheck() -> Definition {
 pub fn responsibility_proposal() -> Definition {
     def(
         "propose_responsibility",
-        "Schedule recurring work explicitly requested by the user. Timed triggers in the global conversation activate immediately. Omit offset_minutes for local time. Use draft_only only if the user requests a preview. Manual and webhook plans remain drafts. Use saved agent_credentials keys, never plaintext secrets.",
+        "Schedule recurring work explicitly requested by the user. Send only the selected trigger's fields. For intervals use only kind and minutes. Omit offset_minutes for local time. Timed triggers in the global conversation activate on status=created. For a requested merge, verify the replacement before pausing the original schedules and confirm the final active list. On error, report the specific field and reason without secrets. Use draft_only only if the user requests a preview. Manual and webhook plans remain drafts. Use saved agent_credentials keys, never plaintext secrets.",
         json!({
             "draft_only":{"type":"boolean"},
             "title":{"type":"string"},
@@ -574,25 +574,7 @@ pub fn responsibility_proposal() -> Definition {
             "deliverable":{"type":"string"},
             "credential_keys":{"type":"array","items":{"type":"string"}},
             "silent_when_idle":{"type":"boolean"},
-            "trigger":{
-                "type":"object",
-                "additionalProperties":false,
-                "properties":{
-                    "kind":{"type":"string","enum":["manual","interval","calendar","github","webhook","http_probe","command_probe"]},
-                    "minutes":{"type":"integer","minimum":1,"maximum":1440},
-                    "days":{"type":"array","items":{"type":"integer","minimum":0,"maximum":6}},
-                    "hour":{"type":"integer","minimum":0,"maximum":23},
-                    "minute":{"type":"integer","minimum":0,"maximum":59},
-                    "offset_minutes":{"type":["integer","null"],"minimum":-840,"maximum":840},
-                    "owner":{"type":"string"},
-                    "repo":{"type":"string"},
-                    "branch":{"type":"string"},
-                    "description":{"type":["string","null"]},
-                    "url":{"type":"string"},
-                    "command":{"type":"string"}
-                },
-                "required":["kind"]
-            }
+            "trigger":super::responsibilities::trigger_schema()
         }),
         &["title", "objective", "deliverable", "trigger"],
     )

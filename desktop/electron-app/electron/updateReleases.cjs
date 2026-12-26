@@ -12,6 +12,9 @@ const MAX_INSTALLER_BYTES = 1024 * 1024 * 1024;
 const MAX_RELEASES_BYTES = 8 * 1024 * 1024;
 const RELEASE_HOSTS = new Set(["github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"]);
 const WEB_HOSTS = new Set(["github.com"]);
+const MIRROR_REPOSITORY = "astrimera/subwake-windows";
+const MIRROR_HOST = "download.subwake.dev";
+const MIRROR_HOSTS = new Set([MIRROR_HOST]);
 
 function parseVersion(raw) {
   if (typeof raw !== "string" || raw.length > 100 || raw.trim() !== raw) return null;
@@ -180,12 +183,12 @@ async function openResponse(fetch, url, hosts, headers, signal, method = "GET") 
   }
 }
 
-async function releaseText(response) {
+async function releaseText(response, limit = MAX_RELEASES_BYTES) {
   let length = 0;
   const chunks = [];
   for await (const chunk of response.body) {
     length += chunk.byteLength;
-    if (length > MAX_RELEASES_BYTES) throw new Error("Release list exceeds its size limit");
+    if (length > limit) throw new Error("Release list exceeds its size limit");
     chunks.push(Buffer.from(chunk));
   }
   return Buffer.concat(chunks).toString("utf8");
@@ -257,7 +260,7 @@ async function lookupRelease(fetch, installation, channel, signal) {
   return selectUpdate(rows, installation, channel);
 }
 
-async function findUpdate(fetch, installation, channel, signal) {
+async function findGitHubUpdate(fetch, installation, channel, signal) {
   const update = await lookupRelease(fetch, installation, channel,
     AbortSignal.any([signal, AbortSignal.timeout(30000)]));
   if (!update) return null;
@@ -276,6 +279,72 @@ async function findUpdate(fetch, installation, channel, signal) {
   return update;
 }
 
+// Only the signed metadata is portable. Never follow a URL supplied by a manifest.
+async function mirrorRelease(fetch, installation, channel, signal) {
+  const origin = "https://" + MIRROR_HOST;
+  const response = await openResponse(fetch, origin + "/" + channel + ".json", MIRROR_HOSTS,
+    { Accept: "application/json", "User-Agent": "Subwake-Updater" },
+    AbortSignal.any([signal, AbortSignal.timeout(7000)]));
+  const data = JSON.parse(await releaseText(response, 4096));
+  const version = parseVersion(data?.version);
+  if (!version || version.name !== data.version ||
+      data.prerelease !== (channel === "beta") || (!data.prerelease && version.prerelease.length) ||
+      !Number.isSafeInteger(data.bytes) || data.bytes <= 16 || data.bytes > MAX_INSTALLER_BYTES ||
+      typeof data.digest !== "string" || !/^[a-f0-9]{64}$/.test(data.digest)) {
+    throw new Error("Invalid mirror release metadata");
+  }
+  const { prerelease, digest, signature, bytes } = data;
+  const update = { version, prerelease, digest, signature, bytes };
+  if (!isAuthentic(installation, update)) throw new Error("Invalid mirror publisher signature");
+  const asset = "/v" + encodeURIComponent(version.name) + "/" + SETUP_NAME;
+  return { ...update, url: origin + asset,
+    fallbackUrl: "https://github.com/" + installation.repository + "/releases/download" + asset };
+}
+
+async function findUpdate(fetch, installation, channel, signal, cachedVersion) {
+  signal.throwIfAborted();
+  if (installation.repository.toLowerCase() !== MIRROR_REPOSITORY) {
+    return findGitHubUpdate(fetch, installation, channel, signal);
+  }
+  // Check both during publication skew. Beta users also receive stable releases.
+  const channels = channel === "beta" ? ["stable", "beta"] : ["stable"];
+  const github = new AbortController();
+  const primary = Promise.allSettled([
+    findGitHubUpdate(fetch, installation, channel, AbortSignal.any([signal, github.signal])),
+  ]);
+  const results = await Promise.allSettled(channels.map(name => mirrorRelease(fetch, installation, name, signal)));
+  // Give a slow GitHub feed a short grace period only if we already have a verified feed.
+  let timer;
+  if (results.some(r => r.status === "fulfilled" && compareVersions(r.value.version, installation.currentVersion) >= 0)) {
+    timer = setTimeout(() => github.abort(), 6000);
+  }
+  const [gh] = await primary;
+  clearTimeout(timer);
+  signal.throwIfAborted();
+  let newest = gh.status === "fulfilled" ? gh.value : null;
+  let current = false;
+  for (const result of results) {
+    if (result.status !== "fulfilled") continue;
+    const candidate = result.value;
+    const order = compareVersions(candidate.version, installation.currentVersion);
+    if (order === 0) current = true;
+    if (order <= 0) continue;
+    if (newest && compareVersions(candidate.version, newest.version) < 0) continue;
+    if (newest && candidate.version.name === newest.version.name && candidate.signature !== newest.signature) {
+      throw new Error("Conflicting signed update metadata");
+    }
+    newest = candidate;
+  }
+  if (!newest && !current && gh.status === "rejected") throw gh.reason;
+  // An incomplete check must not discard a newer verified offline installer
+  // just because the reachable feed still lists an older release.
+  if (cachedVersion && (!newest || compareVersions(newest.version, cachedVersion) < 0) &&
+      (gh.status === "rejected" || results.some(r => r.status === "rejected"))) {
+    throw new Error("Incomplete release check for cached update");
+  }
+  return newest;
+}
+
 async function verifyInstaller(file, update, signal) {
   try {
     const stat = await fs.promises.lstat(file);
@@ -290,14 +359,29 @@ async function verifyInstaller(file, update, signal) {
 }
 
 async function downloadInstaller(fetch, update, destination, report, signal) {
+  if (!update.fallbackUrl) return downloadFrom(fetch, update.url, RELEASE_HOSTS, update, destination, report, signal);
+  try {
+    await downloadFrom(fetch, update.url, MIRROR_HOSTS, update, destination, report, signal);
+  } catch (error) {
+    signal.throwIfAborted();
+    if (["ENOSPC", "EACCES", "EPERM", "EROFS"].includes(error.code)) throw error;
+    report(0, update.bytes);
+    await downloadFrom(fetch, update.fallbackUrl, RELEASE_HOSTS, update, destination, report, signal);
+  }
+}
+
+async function downloadFrom(fetch, url, hosts, update, destination, report, signal) {
   const part = `${destination}.${crypto.randomUUID()}.part`;
-  const timeout = AbortSignal.any([signal, AbortSignal.timeout(30 * 60 * 1000)]);
+  const stalled = new AbortController();
+  const timeout = AbortSignal.any([signal, stalled.signal, AbortSignal.timeout(30 * 60 * 1000)]);
+  const idleTimer = setTimeout(() => stalled.abort(), 45000);
   const hash = crypto.createHash("sha256");
   let received = 0;
   try {
-    const response = await openResponse(fetch, update.url, RELEASE_HOSTS, { Accept: "application/octet-stream" }, timeout);
+    const response = await openResponse(fetch, url, hosts, { Accept: "application/octet-stream" }, timeout);
     const meter = new Transform({
       transform(chunk, _encoding, done) {
+        idleTimer.refresh();
         received += chunk.length;
         if (received > update.bytes) {
           done(new Error("Installer exceeds the expected size"));
@@ -315,6 +399,7 @@ async function downloadInstaller(fetch, update, destination, report, signal) {
     signal.throwIfAborted();
     await fs.promises.rename(part, destination);
   } finally {
+    clearTimeout(idleTimer);
     await fs.promises.rm(part, { force: true }).catch(() => {});
   }
 }
