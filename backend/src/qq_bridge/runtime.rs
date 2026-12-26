@@ -423,17 +423,19 @@ impl QqBridge {
         state_set(&service.store, "transport", "onebot_legacy").await?;
         self.cancel_active_login().await;
         self.inner.client.native.use_legacy().await;
-        if saved.enabled && is_bridge_ready(&service.store, &saved).await? {
+        if saved.enabled && saved.auto_start && is_bridge_ready(&service.store, &saved).await? {
             if let Err(err) = self.start_listener(service.clone()).await {
                 self.set_last_error(Some(err.message.clone())).await;
             }
+        } else {
+            self.stop_listener(&service.store).await?;
         }
-        let probe = self
-            .inner
-            .client
-            .probe(&saved.onebot_url, &saved.onebot_token)
-            .await;
-        self.inner.state.lock().await.last_probe = Some(probe);
+        let probe = if saved.enabled && saved.auto_start {
+            Some(self.inner.client.probe(&saved.onebot_url, &saved.onebot_token).await)
+        } else {
+            None
+        };
+        self.inner.state.lock().await.last_probe = probe;
         self.inner.wake.notify_waiters();
         let mut status = self.status(&service.store).await?;
         if let Some(obj) = status.as_object_mut() {

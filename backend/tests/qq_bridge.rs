@@ -459,6 +459,43 @@ async fn qq_bridge_end_to_end_import_media_approvals_and_tool() -> Result<()> {
     assert!(!db_bytes.windows(onebot_token.len()).any(|w| w == onebot_token.as_bytes()));
     assert!(!db_bytes.windows(event_secret.len()).any(|w| w == event_secret.as_bytes()));
 
+    // Unrelated JSON and malformed switches must not replace working settings.
+    let alternate = sample_dir.join("replacement.json");
+    let import_path = json!({"path": alternate.to_string_lossy()});
+    for bad in [
+        json!({"enabled":false, "theme":"light"}),
+        json!({"onebot_url":onebot.url, "enabled":"false"}),
+        json!({"onebot_url":onebot.url, "listen_port":65536}),
+        json!({"onebot_url":onebot.url, "allowed_users":[false]}),
+    ] {
+        std::fs::write(&alternate, serde_json::to_vec(&bad)?)?;
+        assert!(back.post("/extensions/qq-bridge/import", import_path.clone()).await.is_err());
+        let status = back.get("/extensions/qq-bridge/status").await?;
+        assert_eq!(status["config"], imported["config"]);
+        assert_eq!(status["running"], true);
+    }
+    for (enabled, auto_start) in [(false, true), (true, false)] {
+        std::fs::write(&alternate, serde_json::to_vec(&json!({
+            "qq_account":100000001, "allowed_users":[100000002],
+            "onebot_url":onebot.url, "onebot_token":onebot_token,
+            "event_secret":event_secret, "listen_port":0,
+            "enabled":enabled,"auto_start":auto_start,
+            "forward_approvals":false,"sync_all_replies":false,"auto_launch_napcat":true
+        }))?)?;
+        let disabled = back.post("/extensions/qq-bridge/import", import_path.clone()).await?;
+        assert_eq!(disabled["running"], false);
+        assert!(disabled["bound_port"].is_null());
+        assert_eq!(disabled["config"]["enabled"], enabled);
+        assert_eq!(disabled["config"]["auto_start"], auto_start);
+        for key in ["forward_approvals", "sync_all_replies", "auto_launch_napcat"] {
+            assert_eq!(disabled["config"][key], false, "{key}");
+        }
+    }
+    let imported = back
+        .post("/extensions/qq-bridge/import", json!({"path":sample_dir}))
+        .await?;
+    assert_eq!(imported["running"], true);
+
     // Verify NapCat OneBot11 config generator writes valid JSON
     let generated = back
         .post(

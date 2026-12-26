@@ -1470,10 +1470,13 @@ fn import_from_napcat_onebot_file(
     let parsed: Value = serde_json::from_str(&raw)
         .map_err(|e| Fault::invalid(format!("解析 NapCat OneBot11 配置失败: {e}")))?;
 
+    if !["/network/httpServers", "/network/httpClients"]
+        .iter()
+        .any(|path| parsed.pointer(path).is_some_and(Value::is_array))
+    {
+        return Err(Fault::invalid("未找到 NapCat OneBot11 的 HTTP 配置"));
+    }
     let mut cfg = QqBridgeConfig::default();
-    cfg.auto_start = true;
-    cfg.forward_approvals = true;
-    cfg.sync_all_replies = true;
 
     if let Some(name) = file_path.file_name().and_then(|s| s.to_str())
         && let Some(qq) = name
@@ -1553,30 +1556,65 @@ fn import_from_bridge_json(base_dir: &Path, config_file: &Path) -> Result<Import
     let parsed: Value = serde_json::from_str(&raw)
         .map_err(|e| Fault::invalid(format!("解析 config.json 失败: {e}")))?;
 
-    let mut cfg = QqBridgeConfig::default();
-    cfg.enabled = true;
-    cfg.auto_start = true;
-    cfg.forward_approvals = true;
-    cfg.sync_all_replies = true;
+    // Older portable bridge configs omit the switches. Keep their defaults
+    // but never silently turn an explicit opt-out back on.
+    let switch = |name: &str| match parsed.get(name) {
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| Fault::invalid(format!("{name} 必须为 true 或 false"))),
+        None => Ok(true),
+    };
+    let mut cfg = QqBridgeConfig {
+        enabled: switch("enabled")?,
+        auto_start: switch("auto_start")?,
+        forward_approvals: switch("forward_approvals")?,
+        sync_all_replies: switch("sync_all_replies")?,
+        // Importing a file must not opt into launching a local executable.
+        ..QqBridgeConfig::default()
+    };
 
-    if let Some(qq) = parsed.get("qq_account").and_then(json_string_or_int) {
+    if let Some(value) = parsed.get("qq_account")
+        && value.as_str().is_none_or(|s| !s.trim().is_empty())
+    {
+        let qq = json_string_or_int(value)
+            .ok_or_else(|| Fault::invalid("qq_account 必须为 QQ 号"))?;
         cfg.qq_account = validate_qq_id(&qq, "qq_account")?;
     }
-    if let Some(arr) = parsed.get("allowed_users").and_then(Value::as_array) {
-        let users: Vec<String> = arr.iter().filter_map(json_string_or_int).collect();
+    if let Some(value) = parsed.get("allowed_users") {
+        let users = value
+            .as_array()
+            .ok_or_else(|| Fault::invalid("allowed_users 必须为 QQ 号数组"))?
+            .iter()
+            .map(|v| json_string_or_int(v).ok_or_else(|| Fault::invalid("allowed_users 包含无效 QQ 号")))
+            .collect::<Result<Vec<_>>>()?;
         cfg.allowed_users = normalize_allowed_users(&users)?;
     }
-    if let Some(url) = parsed.get("onebot_url").and_then(Value::as_str) {
+    if let Some(value) = parsed.get("onebot_url") {
+        let url = value
+            .as_str()
+            .ok_or_else(|| Fault::invalid("onebot_url 必须为本机 HTTP 地址"))?;
         cfg.onebot_url = validate_loopback_onebot_url(url)?;
     }
-    if let Some(port) = parsed.get("listen_port").and_then(Value::as_u64) {
-        cfg.listen_port = validate_listen_port(port.min(65535) as u16)?;
+    if let Some(value) = parsed.get("listen_port") {
+        let port = value
+            .as_u64()
+            .and_then(|n| u16::try_from(n).ok())
+            .ok_or_else(|| Fault::invalid("listen_port 必须为 0 或 1024-65535 之间的整数"))?;
+        cfg.listen_port = validate_listen_port(port)?;
     }
     if let Some(token) = parsed.get("onebot_token").and_then(Value::as_str) {
         cfg.onebot_token = token.trim().to_owned();
     }
     if let Some(secret) = parsed.get("event_secret").and_then(Value::as_str) {
         cfg.event_secret = secret.trim().to_owned();
+    }
+    if cfg.qq_account.is_empty()
+        && cfg.allowed_users.is_empty()
+        && parsed.get("onebot_url").is_none()
+        && cfg.onebot_token.is_empty()
+        && cfg.event_secret.is_empty()
+    {
+        return Err(Fault::invalid("未找到 QQ 桥接配置，请选择桥接或 OneBot11 配置文件"));
     }
     if let Some(max_a) = parsed.get("max_attachments").and_then(Value::as_i64) {
         cfg.max_attachments = max_a.clamp(1, 20);
