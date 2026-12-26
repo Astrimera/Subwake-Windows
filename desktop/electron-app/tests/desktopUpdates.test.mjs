@@ -118,6 +118,81 @@ test("Electron follows approved installer redirects and streams the body", async
   assert.deepEqual(await fs.readFile(target), payload);
 });
 
+function limitedFeed({ status = 403, tag = "v0.5.0", prerelease = false, bytes = payload.length,
+  hash = digest, target, calls = [] } = {}) {
+  const base = "https://github.com/" + installation.repository + "/releases";
+  const asset = base + "/download/" + tag + "/" + SETUP_NAME;
+  return async (url, options) => {
+    const { method, credentials, headers } = options;
+    assert.equal(credentials, "omit");
+    assert(!Object.keys(headers).some(key => key.toLowerCase() === "authorization"));
+    calls.push(method + " " + new URL(url).pathname);
+    if (url.startsWith("https://api.github.com/")) {
+      return { ok: false, url, status, body: new Response("limit").body };
+    }
+    if (url === base + "/latest" && method === "HEAD") {
+      return { ok: true, status: 200, url: target ?? base + "/tag/" + tag };
+    }
+    if (url === base + ".atom") {
+      return response(`<feed><link href="${base}/tag/v0.4.0"/><link href="${base}/tag/${tag}"/>
+        <link href="https://github.com/other/project/releases/tag/v9.0.0"/></feed>`, url);
+    }
+    if (url === base + "/expanded_assets/" + tag) {
+      const file = new URL(asset).pathname;
+      return response(`<li><a href="${file}.sig"></a>sha256:${"0".repeat(64)}</li>
+        <li><a href="${file}"></a>sha256:${hash}</li>`, url);
+    }
+    if (url === asset && method === "HEAD") return { ok: true, status: 200, url, contentLength: String(bytes) };
+    if (url === asset + ".sig") {
+      const metadata = { version: parseVersion(tag), prerelease, bytes: payload.length, digest };
+      return response(sign(null, signingPayload(installation.repository, metadata), publisher.privateKey).toString("base64"), url);
+    }
+    assert.equal(url, asset);
+    return response(payload, url);
+  };
+}
+
+test("a rate-limited stable check uses public metadata, verifies the download and reuses it", async (t) => {
+  const calls = [];
+  const updater = new DesktopUpdater({
+    installation, userData: await isolated(t), onChange() {}, fetch: limitedFeed({ calls }),
+  });
+  t.after(() => updater.stop());
+  assert.equal((await updater.checkNow()).phase, "ready");
+  assert.equal((await updater.checkNow()).problem, null);
+  assert.equal(calls.filter(call => call.startsWith("GET ") && call.endsWith(".exe")).length, 1);
+  assert.deepEqual(await fs.readFile(updater.installerPath), payload);
+});
+
+test("rate-limited checks honor the channel, current version and publisher's preview flag", async () => {
+  const find = (options, channel = "stable") =>
+    releasesModule.findUpdate(limitedFeed(options), installation, channel, new AbortController().signal);
+  const calls = [];
+  assert.equal(await find({ status: 429, tag: "v0.4.0", calls }), null);
+  assert.equal(calls.length, 2);
+  assert.equal((await find({ status: 429, tag: "v0.6.0-beta.1", prerelease: true }, "beta")).version.name, "0.6.0-beta.1");
+  assert.equal((await find({ prerelease: true }, "beta")).prerelease, true);
+  assert.equal((await find({}, "beta")).prerelease, false);
+  await assert.rejects(find({ prerelease: true }), /signature/);
+  await assert.rejects(find({ tag: "v0.6.0-beta.1" }), /Invalid public release/);
+});
+
+test("public metadata cannot substitute another repository, size or digest, or hide non-quota failures", async () => {
+  for (const [options, expected] of [
+    [{ target: "https://github.com/wrong/repo/releases/tag/v1.0.0" }, /Invalid public release/],
+    [{ target: "https://example.org/redirect" }, /Unexpected update source/],
+    [{ bytes: 0 }, /installer size/], [{ bytes: payload.length + 1 }, /signature/],
+    [{ hash: "a".repeat(64) }, /signature/], [{ hash: "" }, /digest/],
+    [{ status: 401 }, /401/],
+  ]) {
+    const calls = [];
+    await assert.rejects(releasesModule.findUpdate(limitedFeed({ ...options, calls }),
+      installation, "stable", new AbortController().signal), expected);
+    assert(!calls.some(call => call.startsWith("GET ") && call.endsWith(".exe")));
+    if (options.status === 401) assert.equal(calls.length, 1);
+  }
+});
+
 test("Electron refuses unapproved update hops before following them", async () => {
   for (const next of ["http://api.github.com/list", "https://api.github.com.invalid/list",
     "https://api.github.com:8443/list", "https://user@api.github.com/list", "https://github.com/list", ""]) {

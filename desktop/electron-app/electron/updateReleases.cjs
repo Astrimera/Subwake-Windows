@@ -11,6 +11,7 @@ const SETUP_NAME = "Subwake-Setup.exe";
 const MAX_INSTALLER_BYTES = 1024 * 1024 * 1024;
 const MAX_RELEASES_BYTES = 8 * 1024 * 1024;
 const RELEASE_HOSTS = new Set(["github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"]);
+const WEB_HOSTS = new Set(["github.com"]);
 
 function parseVersion(raw) {
   if (typeof raw !== "string" || raw.length > 100 || raw.trim() !== raw) return null;
@@ -119,11 +120,11 @@ function assertUpdateUrl(raw, hosts) {
 
 // Electron net.fetch can return an empty Response.url even after a redirect.
 // Track the actual hops with ClientRequest and authorize each before following it.
-function fetchUpdate(net, url, { headers, signal, credentials, cache }, hosts) {
+function fetchUpdate(net, url, { headers, signal, credentials, cache, method = "GET" }, hosts) {
   return new Promise((resolve, reject) => {
     signal.throwIfAborted();
     assertUpdateUrl(url, hosts);
-    const request = net.request({ url, headers, credentials, cache, redirect: "manual" });
+    const request = net.request({ url, method, headers, credentials, cache, redirect: "manual" });
     let current = url;
     let redirects = 0;
     let stream;
@@ -157,17 +158,21 @@ function fetchUpdate(net, url, { headers, signal, credentials, cache }, hosts) {
       });
       response.once("aborted", () => fail(new Error("Update response interrupted")));
       response.once("close", () => { if (!response.readableEnded) request.abort(); });
-      resolve({ status, ok: status >= 200 && status < 300, url: current, body });
+      const length = response.headers?.["content-length"];
+      resolve({ status, ok: status >= 200 && status < 300, url: current, body,
+        contentLength: Array.isArray(length) ? length[0] : length });
     });
     request.end();
   });
 }
 
-async function openResponse(fetch, url, hosts, headers, signal) {
-  const response = await fetch(url, { headers, signal, credentials: "omit", cache: "no-store" }, hosts);
+async function openResponse(fetch, url, hosts, headers, signal, method = "GET") {
+  const response = await fetch(url, { method, headers, signal, credentials: "omit", cache: "no-store" }, hosts);
   try {
     assertUpdateUrl(response.url, hosts);
-    if (!response.ok || !response.body) throw new Error(`Unexpected update response (${response.status})`);
+    if (!response.ok || (!response.body && method !== "HEAD")) {
+      throw Object.assign(new Error(`Unexpected update response (${response.status})`), { status: response.status });
+    }
     return response;
   } catch (error) {
     await response.body?.cancel().catch(() => {});
@@ -175,24 +180,86 @@ async function openResponse(fetch, url, hosts, headers, signal) {
   }
 }
 
-async function findUpdate(fetch, installation, channel, signal) {
-  const releases = await openResponse(
-    fetch,
-    `https://api.github.com/repos/${installation.repository}/releases?per_page=100`,
-    new Set(["api.github.com"]),
-    { Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "Subwake-Updater" },
-    AbortSignal.any([signal, AbortSignal.timeout(30000)])
-  );
+async function releaseText(response) {
   let length = 0;
   const chunks = [];
-  for await (const chunk of releases.body) {
+  for await (const chunk of response.body) {
     length += chunk.byteLength;
     if (length > MAX_RELEASES_BYTES) throw new Error("Release list exceeds its size limit");
     chunks.push(Buffer.from(chunk));
   }
-  const rows = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+// GitHub's unauthenticated REST quota is shared by everyone on the same egress IP.
+// Public release pages supply candidate metadata only. A valid publisher signature
+// over the exact version, channel, byte count and digest is still required below.
+async function publicRelease(fetch, installation, channel, signal) {
+  const { repository, currentVersion } = installation;
+  const base = `https://github.com/${repository}/releases`;
+  const tagPrefix = base + "/tag/";
+  const headers = { "User-Agent": "Subwake-Updater" };
+  const head = async (url, hosts) => {
+    const res = await openResponse(fetch, url, hosts, headers, signal, "HEAD");
+    await res.body?.cancel();
+    return res;
+  };
+  let tags;
+  if (channel === "stable") {
+    const latest = await head(base + "/latest", WEB_HOSTS);
+    tags = [latest.url];
+  } else {
+    const feed = await releaseText(await openResponse(fetch, base + ".atom", WEB_HOSTS, headers, signal));
+    tags = Array.from(feed.matchAll(/<link\b[^>]*\bhref="([^"]+)"/g), match => match[1]);
+  }
+  const candidates = tags.filter(url => url.startsWith(tagPrefix))
+    .map(url => url.slice(tagPrefix.length))
+    .map(tag => ({ tag, version: parseVersion(tag) }))
+    .filter(({ version }) => version && (channel === "beta" || !version.prerelease.length))
+    .sort((a, b) => compareVersions(b.version, a.version));
+  if (!candidates.length) throw new Error("Invalid public release list");
+  const { tag, version } = candidates[0];
+  if (compareVersions(version, currentVersion) <= 0) return null;
+
+  const assetPath = `/${repository}/releases/download/${encodeURIComponent(tag)}/${SETUP_NAME}`;
+  const assets = await releaseText(await openResponse(fetch,
+    base + "/expanded_assets/" + encodeURIComponent(tag), WEB_HOSTS, headers, signal));
+  const row = assets.split("</li>").find(item => item.includes(`href="${assetPath}"`));
+  const digest = row?.match(/\bsha256:([0-9a-f]{64})\b/i)?.[1]?.toLowerCase();
+  if (!digest) throw new Error("Missing public installer digest");
+  const url = "https://github.com" + assetPath;
+  const info = await head(url, RELEASE_HOSTS);
+  const bytes = Number(info.contentLength);
+  if (!Number.isSafeInteger(bytes) || bytes <= 16 || bytes > MAX_INSTALLER_BYTES) {
+    throw new Error("Invalid public installer size");
+  }
+  // Atom omits GitHub's prerelease flag for preview builds without a SemVer suffix.
+  const prerelease = version.prerelease.length > 0 ? true : channel === "beta" ? null : false;
+  return { version, prerelease, bytes, digest, url };
+}
+
+async function lookupRelease(fetch, installation, channel, signal) {
+  let releases;
+  try {
+    releases = await openResponse(
+      fetch,
+      `https://api.github.com/repos/${installation.repository}/releases?per_page=100`,
+      new Set(["api.github.com"]),
+      { Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28", "User-Agent": "Subwake-Updater" },
+      signal
+    );
+  } catch (error) {
+    if (signal.aborted || (error.status !== 403 && error.status !== 429)) throw error;
+    return publicRelease(fetch, installation, channel, signal);
+  }
+  const rows = JSON.parse(await releaseText(releases));
   if (!Array.isArray(rows)) throw new Error("Invalid release list");
-  const update = selectUpdate(rows, installation, channel);
+  return selectUpdate(rows, installation, channel);
+}
+
+async function findUpdate(fetch, installation, channel, signal) {
+  const update = await lookupRelease(fetch, installation, channel,
+    AbortSignal.any([signal, AbortSignal.timeout(30000)]));
   if (!update) return null;
   const signed = await openResponse(fetch, update.url + ".sig", RELEASE_HOSTS,
     { Accept: "application/octet-stream" }, AbortSignal.any([signal, AbortSignal.timeout(30000)]));
@@ -202,6 +269,9 @@ async function findUpdate(fetch, installation, channel, signal) {
     signature += Buffer.from(chunk).toString("latin1");
   }
   update.signature = signature.trim();
+  if (channel === "beta" && update.prerelease === null) {
+    update.prerelease = isAuthentic(installation, { ...update, prerelease: true });
+  }
   if (!isAuthentic(installation, update)) throw new Error("Invalid publisher signature on update");
   return update;
 }
