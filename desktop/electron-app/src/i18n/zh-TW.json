@@ -805,6 +805,8 @@
   "chat.attachmentLimit": "每則訊息最多可附加 12 個檔案。已略過多餘的檔案。",
   "chat.duplicateAttachment": "這個檔案已附加。",
   "chat.inputTooLong": "訊息超過 128 KiB。請縮短內容或改為附加檔案。",
+  "chat.draftKeptAt": "上一份草稿仍在「{{name}}」中。",
+  "chat.returnToDraft": "返回草稿",
   "chat.draftProjectMissing": "草稿所屬專案無法使用。請選擇其他專案。",
   "chat.mediaAsFilePrompt": "目前模型或檔案格式不支援直接讀取部分音訊或影片。仍要當作一般檔案傳送嗎？取消可保留草稿並切換模型。",
   "chat.imageAsFilePrompt": "此模型無法查看圖片，只會收到檔案參照。仍要傳送嗎？取消可保留草稿並切換模型。",

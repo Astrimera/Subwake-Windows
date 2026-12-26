@@ -805,6 +805,8 @@
   "chat.attachmentLimit": "Höchstens 12 Anhänge pro Nachricht. Weitere Dateien wurden übersprungen.",
   "chat.duplicateAttachment": "Diese Datei ist bereits angehängt.",
   "chat.inputTooLong": "Nachricht größer als 128 KiB. Kürze sie oder hänge eine Datei an.",
+  "chat.draftKeptAt": "Dein vorheriger Entwurf bleibt in „{{name}}“.",
+  "chat.returnToDraft": "Zurück zum Entwurf",
   "chat.draftProjectMissing": "Projekt des Entwurfs nicht verfügbar. Wähle ein anderes Projekt.",
   "chat.mediaAsFilePrompt": "Das Modell oder Dateiformat lässt das direkte Einlesen einiger Audio- oder Videoclips nicht zu. Als Dateiverweise senden? Mit Abbrechen bleibt der Entwurf zum Modellwechsel erhalten.",
   "chat.imageAsFilePrompt": "Das Modell kann keine Bilder sehen und erhält nur Dateiverweise. Trotzdem senden? Brich ab, um den Entwurf zu behalten und das Modell zu wechseln.",

@@ -805,6 +805,8 @@
   "chat.attachmentLimit": "Limite de 12 pièces jointes par message. Les fichiers en trop ont été ignorés.",
   "chat.duplicateAttachment": "Ce fichier est déjà joint.",
   "chat.inputTooLong": "Le message dépasse 128 KiB. Raccourcissez-le ou joignez un fichier.",
+  "chat.draftKeptAt": "Votre brouillon précédent est toujours dans « {{name}} ».",
+  "chat.returnToDraft": "Revenir au brouillon",
   "chat.draftProjectMissing": "Projet du brouillon indisponible. Choisissez un autre projet.",
   "chat.mediaAsFilePrompt": "Le modèle ou le format empêche la lecture directe de certains fichiers audio ou vidéo. Envoyer uniquement les références à ces fichiers ? Annulez pour changer de modèle sans perdre le brouillon.",
   "chat.imageAsFilePrompt": "Ce modèle ne voit pas les images. Il recevra uniquement les références aux fichiers. Envoyer quand même ? Annulez pour garder le brouillon et changer de modèle.",

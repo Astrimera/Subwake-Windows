@@ -5540,7 +5540,25 @@ export function App() {
                     onShowAside={() => handleChangeQuickAsideMode("normal")}
                     onToggleAside={toggleInspector}
                     onOpenSummary={handleOpenSummary}
-                    onChangeNewChatTarget={(target) => handleStartNewQuickChat(target)}
+                    onChangeNewChatTarget={(target) => {
+                      const previous = quickNewTarget;
+                      const from = newDraftKey(true, previous);
+                      const toastId = "quick-project-draft";
+                      dismissToast(toastId);
+                      handleStartNewQuickChat(target);
+                      if (previous && from !== newDraftKey(true, target) && unsentDraftKeys().has(from)) {
+                        // Never carry attachments or project-specific instructions across scopes.
+                        const name = previous.kind === "project" ? previous.label : t("workChat.noProject");
+                        pushToast(t("chat.draftKeptAt", { name }), "info", {
+                          id: toastId,
+                          actionLabel: t("chat.returnToDraft"),
+                          onAction: () => {
+                            dismissToast(toastId);
+                            handleStartNewQuickChat(previous);
+                          },
+                        });
+                      }
+                    }}
                     onPickNewChatProject={() => void handleCreateProject("quick")}
                     onOpenModels={() => {
                       setModelsInitialAdding(false);

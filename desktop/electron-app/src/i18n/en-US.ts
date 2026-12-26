@@ -830,6 +830,8 @@ export const enUS: DeepString<I18nSchema> = {
     attachmentLimit: "Up to 12 attachments per message. Extra files were skipped.",
     duplicateAttachment: "This file is already attached.",
     inputTooLong: "Message exceeds 128 KiB. Shorten it or attach a file.",
+    draftKeptAt: "Your previous draft is still in “{{name}}”.",
+    returnToDraft: "Back to draft",
     draftProjectMissing: "The draft’s project is unavailable. Select another project.",
     mediaAsFilePrompt: "The selected model or file format prevents direct playback of some clips. Send them as file references? Cancel to keep the draft and switch models.",
     imageAsFilePrompt: "This model cannot see images. It will receive file references only. Send anyway? Cancel to keep the draft and switch models.",

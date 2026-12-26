@@ -805,6 +805,8 @@
   "chat.attachmentLimit": "添付は 1 通に 12 件までです。超過分はスキップしました。",
   "chat.duplicateAttachment": "このファイルは添付済みです。",
   "chat.inputTooLong": "メッセージが 128 KiB を超えています。短くするかファイルを添付してください。",
+  "chat.draftKeptAt": "前の下書きは「{{name}}」に残っています。",
+  "chat.returnToDraft": "下書きに戻る",
   "chat.draftProjectMissing": "下書きのプロジェクトを利用できません。別のプロジェクトを選んでください。",
   "chat.mediaAsFilePrompt": "選択したモデルまたはファイル形式では、一部の音声や動画を直接読み取れません。通常のファイルとして送信しますか？キャンセルすると下書きを残してモデルを切り替えられます。",
   "chat.imageAsFilePrompt": "このモデルは画像を認識できず、ファイル参照のみ受け取ります。送信しますか？ キャンセルすると下書きを残してモデルを変更できます。",

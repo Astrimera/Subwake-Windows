@@ -805,6 +805,8 @@
   "chat.attachmentLimit": "Máximo 12 adjuntos por mensaje. Se omitieron los demás.",
   "chat.duplicateAttachment": "Este archivo ya está adjunto.",
   "chat.inputTooLong": "El mensaje supera los 128 KiB. Acórtalo o adjunta un archivo.",
+  "chat.draftKeptAt": "Tu borrador anterior sigue en «{{name}}».",
+  "chat.returnToDraft": "Volver al borrador",
   "chat.draftProjectMissing": "El proyecto del borrador no está disponible. Elige otro.",
   "chat.mediaAsFilePrompt": "El modelo o el formato impide leer directamente algunos audios o vídeos. ¿Quieres enviarlos como referencias a archivos? Si cancelas, podrás cambiar de modelo sin perder el borrador.",
   "chat.imageAsFilePrompt": "Este modelo no ve imágenes. Solo recibirá referencias a los archivos. ¿Enviar de todos modos? Cancela para conservar el borrador y cambiar de modelo.",

@@ -824,6 +824,8 @@ export const zhCN = {
     attachmentLimit: "每条消息最多 12 个附件，超出的文件未添加。",
     duplicateAttachment: "附件已在列表中。",
     inputTooLong: "消息超过 128 KiB，请缩短内容或改用附件。",
+    draftKeptAt: "上一份草稿仍在「{{name}}」里。",
+    returnToDraft: "返回草稿",
     draftProjectMissing: "草稿所属项目已不可用，请重新选择项目。",
     mediaAsFilePrompt: "当前模型或文件格式不支持直接读取部分音视频。仍要按普通文件发送吗？取消可保留草稿并切换模型。",
     imageAsFilePrompt: "当前模型不支持直接看图，只能收到图片的文件引用。仍要发送吗？取消可保留草稿并切换模型。",
