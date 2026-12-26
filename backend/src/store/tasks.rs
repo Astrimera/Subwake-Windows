@@ -701,9 +701,10 @@ impl Store {
         } else {
             None
         };
+        // A specialist route already includes the reviewer's configured effort
+        // and any high-risk escalation. Use the generic gate only as a fallback.
         let effort = spec
             .effort
-            .or(review_auto_effort)
             .or_else(|| {
                 if routed_model_id.is_some() {
                     routed.as_ref().and_then(|r| r.effort.clone())
@@ -711,6 +712,7 @@ impl Store {
                     None
                 }
             })
+            .or(review_auto_effort)
             .or_else(|| ranked.as_ref().and(target.settings.effort.clone()));
         let parent_hop = actor.map_or(0, |a| a.hop_count);
         let child_hop = if actor.is_some() { parent_hop + 1 } else { 0 };

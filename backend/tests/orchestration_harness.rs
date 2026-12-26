@@ -47,6 +47,54 @@ async fn top_effort_validation_uses_the_bound_lead_and_rejects_stale_policy_writ
     Ok(())
 }
 
+#[tokio::test]
+async fn reviewer_depth_respects_the_role_escalation_and_explicit_overrides() -> Result<()> {
+    let server = Server::start(Router::new().route(
+        "/v1/chat/completions",
+        post(|| async { chat_sse(Answer::Text("Review completed.")) }),
+    ))
+    .await?;
+    let tmp = tempfile::tempdir()?;
+    let backend = Backend::start(&tmp.path().join("data"), &tmp.path().join("home")).await?;
+    let model = backend
+        .post(
+            "/models",
+            json!({"spec":{"name":"Reviewer","model":"reviewer",
+                "url":format!("{}/v1", server.url),"wire":"chat_completions",
+                "efforts":["low","medium","high","xhigh"]}}),
+        )
+        .await?;
+    let route = "/orchestration-settings";
+    let revision = backend.get(route).await?["revision"].clone();
+    backend
+        .put(
+            route,
+            json!({"expected_revision":revision,
+                "roles":{"reviewer":{"model_id":id(&model),"effort":"medium"}},
+                "review_gate":{"default_effort":"high","high_risk_effort":"xhigh"}}),
+        )
+        .await?;
+    for (key, path, explicit, expected) in [
+        ("regular", "src/view.rs", None, "medium"),
+        ("sensitive", "src/auth.rs", None, "xhigh"),
+        ("pinned", "src/auth.rs", Some("low"), "low"),
+    ] {
+        let task = backend
+            .post(
+                "/chats/top/tasks",
+                json!({"request_id":key,"task_kind":"code_review","title":key,
+                    "brief":"Review changes.","high_risk_paths":[path],"effort":explicit}),
+            )
+            .await?;
+        let run_id = task["active_run_id"].as_str().unwrap();
+        let run = backend.get(&format!("/runs/{run_id}")).await?;
+        assert_eq!(run["model_id"], id(&model), "{key}");
+        assert_eq!(run["effort"], expected, "{key}");
+    }
+    backend.stop().await?;
+    Ok(())
+}
+
 fn next_unseen_tool<'a>(body: &'a Value, seen_count: &mut usize) -> Option<(&'a str, Value)> {
     let tools: Vec<&Value> = array(&body["messages"])
         .iter()
