@@ -397,6 +397,30 @@ def check_harness_sessions(api, root):
             break
         result = api(preview + "?cursor=" + result["next_cursor"])
     check(values == [f"message {n}" for n in range(126)], "missing, out-of-order or duplicated history")
+    # The app-wide binding uses POST history and open, unlike a direct
+    # session binding. Verify both paths against the same synthetic listing.
+    app_worker = api(WORKERS, {**request, "name": "Application", "command": f"harness:{kind}:app"})
+    base = WORKERS + "/" + app_worker["id"]
+    session = {"command": request["command"]}
+    recent = api(base + "/desktop-history", session)
+    page = recent
+    items = []
+    for _ in range(3):
+        items = [m["text"] for m in page["messages"]] + items
+        if not page.get("next_cursor"):
+            break
+        page = api(base + "/desktop-history", {**session, "cursor": page["next_cursor"]})
+    check(items == values, "application history and direct history disagree")
+    api(base + "/desktop-history", {**session, "cursor": "invalid"}, reject=(400,))
+    api(base + "/desktop-history", {"command": "harness:chatgpt-desktop:" + ids[0][0]}, reject=(400, 409))
+    chat = api(base + "/desktop-chat", {**session, "title": "Open from history"})
+    again = api(base + "/desktop-chat", {**session, "title": "Reopened"})
+    check(chat["id"] == again["id"] and again["title"] == "Open from history", "reopen created a duplicate chat")
+    check(chat["settings"]["acp_worker_id"] == app_worker["id"], "history lost its application")
+    history = api("/chats/" + chat["id"] + "/messages")["messages"]
+    check(len(history) == len(recent["messages"]) and "discard" not in json.dumps(history),
+          "open must copy only the latest public page once")
+    print("PASS application history paging, isolation and idempotent open", flush=True)
     _, _, listing, data = ids[0]
     twin = project.parent / "another" / (data["cliSessionId"] + ".jsonl")
     twin.parent.mkdir()
