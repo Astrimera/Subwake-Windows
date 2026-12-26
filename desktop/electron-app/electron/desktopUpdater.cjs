@@ -205,7 +205,7 @@ class DesktopUpdater {
       }
       await launch(this.installerPath, update.version.name, this.installation.installDir);
     } catch (error) {
-      this.installFailed("install");
+      this.installFailed(error.code === "update_instance" ? "instance" : "install");
       console.warn("Subwake update preparation failed:", error.message);
     }
   }

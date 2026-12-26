@@ -26,6 +26,19 @@ internal static class Launcher
     internal static int LaunchDesktop(bool newChat = false)
     {
         string root = AppDomain.CurrentDomain.BaseDirectory;
+        // Do not start a replacement backend between desktop shutdown and the
+        // update swap. The lock file persists, only the exclusive handle matters.
+        try
+        {
+            using (File.Open(Path.Combine(root, ".subwake-update.lock"),
+                FileMode.Open, FileAccess.Read, FileShare.ReadWrite)) { }
+        }
+        catch (FileNotFoundException) { }
+        catch (IOException error)
+        {
+            if ((error.HResult & 0xffff) == 32) return 0; // ERROR_SHARING_VIOLATION
+            throw;
+        }
         string installedAppDir = Path.Combine(root, "app");
         string installedElectron = Path.Combine(installedAppDir, "SubwakeApp.exe");
         bool isInstalledLayout = File.Exists(installedElectron);

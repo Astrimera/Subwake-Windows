@@ -333,8 +333,8 @@ export const NavRail = React.memo(function NavRail({
         })()}
         {(desktopUpdate?.phase === "ready" || desktopUpdate?.phase === "installing") && (() => {
           const installing = desktopUpdate.phase === "installing";
-          const hasProblem =
-            desktopUpdate.problem === "busy" || desktopUpdate.problem === "install";
+          const blocked = desktopUpdate.problem === "busy" || desktopUpdate.problem === "instance";
+          const hasProblem = blocked || desktopUpdate.problem === "install";
           const versionLabel = desktopUpdate.version
             ? desktopUpdate.version.startsWith("v")
               ? desktopUpdate.version
@@ -385,12 +385,12 @@ export const NavRail = React.memo(function NavRail({
                   <span
                     className={cn(
                       "cy-navrail-tooltip-sub",
-                      desktopUpdate.problem === "busy" && "is-warn",
+                      blocked && "is-warn",
                       desktopUpdate.problem === "install" && "is-error"
                     )}
                   >
-                    {desktopUpdate.problem === "busy"
-                      ? t("updates.busy")
+                    {blocked
+                      ? t(desktopUpdate.problem === "instance" ? "updates.instance" : "updates.busy")
                       : desktopUpdate.problem === "install"
                         ? t("updates.installFailed")
                         : installing

@@ -1759,6 +1759,7 @@
   "updates.installingShort": "Update läuft…",
   "updates.installVersion": "Update installieren und neu starten · {{version}}",
   "updates.busy": "Es laufen noch Agenten. Warte mit dem Update, bis sie fertig sind.",
+  "updates.instance": "Eine weitere Instanz von Subwake läuft. Beende sie im Infobereich der Taskleiste und versuche das Update erneut.",
   "updates.checkFailed": "Suche nach Updates fehlgeschlagen. Subwake versucht es automatisch erneut.",
   "updates.downloadFailed": "Download oder Prüfung fehlgeschlagen. Subwake versucht es automatisch erneut.",
   "updates.installFailed": "Das Update konnte nicht gestartet werden. Klicke zum erneuten Versuch auf „Aktualisieren“.",

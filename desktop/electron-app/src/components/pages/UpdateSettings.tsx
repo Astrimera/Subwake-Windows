@@ -72,6 +72,7 @@ export function UpdateSettings({ status }: { status: DesktopUpdateStatus }) {
 
   const problems = {
     busy: "updates.busy",
+    instance: "updates.instance",
     check: status.enabled ? "updates.checkFailed" : "updates.manualCheckFailed",
     download: status.enabled ? "updates.downloadFailed" : "updates.manualDownloadFailed",
     install: "updates.installFailed",
@@ -329,7 +330,7 @@ export function UpdateSettings({ status }: { status: DesktopUpdateStatus }) {
       {feedbackKey && (
         <div
           className="cy-update-callout"
-          data-tone={status.problem === "busy" && !saveFailed ? "warn" : "error"}
+          data-tone={(status.problem === "busy" || status.problem === "instance") && !saveFailed ? "warn" : "error"}
           role="status"
         >
           <IconAlert size={14} className="cy-update-callout-icon" />

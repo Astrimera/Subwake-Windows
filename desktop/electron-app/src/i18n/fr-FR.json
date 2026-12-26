@@ -1759,6 +1759,7 @@
   "updates.installingShort": "Mise à jour…",
   "updates.installVersion": "Installer la mise à jour et redémarrer · {{version}}",
   "updates.busy": "Des agents sont encore actifs. Attendez la fin de leur travail pour mettre à jour.",
+  "updates.instance": "Une autre instance de Subwake est ouverte. Quittez-la depuis la zone de notification, puis relancez la mise à jour.",
   "updates.checkFailed": "Impossible de rechercher les mises à jour. Subwake réessaiera automatiquement.",
   "updates.downloadFailed": "Échec du téléchargement ou de la vérification. Subwake réessaiera automatiquement.",
   "updates.installFailed": "La mise à jour n’a pas pu démarrer. Réessayez avec le bouton de mise à jour.",

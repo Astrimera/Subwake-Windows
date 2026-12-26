@@ -1759,6 +1759,7 @@
   "updates.installingShort": "更新中…",
   "updates.installVersion": "更新をインストールして再起動 · {{version}}",
   "updates.busy": "エージェントが実行中です。完了後に更新してください。",
+  "updates.instance": "別の Subwake が起動しています。タスクトレイからそちらを終了し、もう一度更新してください。",
   "updates.checkFailed": "更新を確認できません。Subwake が自動で再試行します。",
   "updates.downloadFailed": "ダウンロードまたは検証に失敗しました。Subwake が自動で再試行します。",
   "updates.installFailed": "更新を開始できませんでした。更新ボタンから再試行してください。",

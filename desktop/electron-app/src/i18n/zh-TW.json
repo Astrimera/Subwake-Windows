@@ -1759,6 +1759,7 @@
   "updates.installingShort": "更新中…",
   "updates.installVersion": "安裝更新並重新啟動 · {{version}}",
   "updates.busy": "代理仍在執行中，請等代理完成後再更新。",
+  "updates.instance": "另一份 Subwake 正在執行。請從系統匣結束另一份，再按一下更新。",
   "updates.checkFailed": "無法檢查更新，Subwake 會自動重試。",
   "updates.downloadFailed": "下載或驗證失敗，Subwake 會自動重試。",
   "updates.installFailed": "無法開始更新。請按更新按鈕重試。",

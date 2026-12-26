@@ -1812,6 +1812,7 @@ export const zhCN = {
     installingShort: "更新中",
     installVersion: "安装更新并重启 · {{version}}",
     busy: "仍有代理在运行，完成后可再次点击更新。",
+    instance: "另一份 Subwake 正在运行。请从系统托盘退出另一份，再点击更新。",
     checkFailed: "暂时无法检查更新，稍后会自动重试。",
     downloadFailed: "更新包下载或校验失败，稍后会自动重试。",
     installFailed: "未能启动更新，可再次点击更新重试。",

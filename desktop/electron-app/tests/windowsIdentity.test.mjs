@@ -4,7 +4,33 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { EventEmitter } from "node:events";
-import { APP_ID, configureInstalledWindow, registerWindowsIdentity, updateTaskbarProgress } from "../electron/windowsAppIdentity.cjs";
+import { APP_ID, prepareInstalledDesktop, configureInstalledWindow, registerWindowsIdentity, updateTaskbarProgress } from "../electron/windowsAppIdentity.cjs";
+
+test("direct and launcher starts agree on a local profile and ignore a stale update lock file", async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "subwake-profile-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const exe = path.join(root, "app", "SubwakeApp.exe");
+  const local = path.join(root, "Local");
+  const profile = path.join(local, "Subwake", "profile");
+  function start(switchValue, override) {
+    const paths = {};
+    const app = {
+      commandLine: { getSwitchValue: key => key === "user-data-dir" ? switchValue : "" },
+      setPath(key, value) { paths[key] = value; },
+    };
+    assert(prepareInstalledDesktop(app, exe, { LOCALAPPDATA: local, SUBWAKE_DESKTOP_PROFILE: override }));
+    return paths;
+  }
+  const direct = start("");
+  assert.deepEqual(direct, { userData: profile, sessionData: profile });
+  assert.ok((await fs.stat(profile)).isDirectory());
+  await fs.writeFile(path.join(root, ".subwake-update.lock"), "");
+  assert.deepEqual(start(profile), direct);
+  const custom = path.join(root, "custom");
+  assert.deepEqual(start("", custom), { userData: custom, sessionData: custom });
+  assert.deepEqual(start(custom), start("", custom));
+  assert.throws(() => start("", "relative"), /absolute/);
+});
 
 test("development and portable windows do not require shell folders", async () => {
   let lookups = 0;

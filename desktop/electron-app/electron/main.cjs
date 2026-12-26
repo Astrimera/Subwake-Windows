@@ -71,7 +71,7 @@ const {
 const { AutomationsManager } = require("./automationsManager.cjs");
 const { AccountsManager } = require("./accountsManager.cjs");
 const { createBuiltinBrowserManager } = require("./builtinBrowser.cjs");
-const { APP_ID, APP_NAME, registerWindowsIdentity, updateTaskbarProgress } = require("./windowsAppIdentity.cjs");
+const { APP_ID, APP_NAME, prepareInstalledDesktop, registerWindowsIdentity, updateTaskbarProgress } = require("./windowsAppIdentity.cjs");
 
 const DEV_ORIGIN = "http://127.0.0.1:5178";
 const DIST_DIR = path.resolve(__dirname, "..", "dist");
@@ -3176,7 +3176,9 @@ app.setName(APP_NAME);
   }
 }
 
-const gotSingleInstanceLock = app.requestSingleInstanceLock({ newChat: launchNewChat });
+const installedWindows = process.platform === "win32" && path.basename(process.execPath).toLowerCase() === "subwakeapp.exe";
+const gotSingleInstanceLock = (!installedWindows || prepareInstalledDesktop(app, process.execPath)) &&
+  app.requestSingleInstanceLock({ newChat: launchNewChat });
 if (!gotSingleInstanceLock) {
   app.quit();
 } else {
@@ -3269,7 +3271,7 @@ if (!gotSingleInstanceLock) {
   });
 
   void app.whenReady().then(async () => {
-    if (process.platform === "win32" && path.basename(process.execPath).toLowerCase() === "subwakeapp.exe") {
+    if (installedWindows) {
       listenForAgentRestart({
         dataDir: getV1DataDir(),
         reserve() {

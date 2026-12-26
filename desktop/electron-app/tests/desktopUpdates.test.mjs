@@ -267,6 +267,27 @@ test("background download reports progress, reuses the verified installer, and i
   });
 });
 
+test("a second desktop blocks installation without losing the verified update or requiring another download", async t => {
+  let downloads = 0;
+  const updater = new DesktopUpdater({
+    installation, userData: await isolated(t), onChange() {},
+    fetch: fixtureFetch(payload, () => { downloads++; }),
+  });
+  t.after(() => updater.stop());
+  await updater.checkNow();
+  await updater.install(async () => {
+    throw Object.assign(new Error("Other desktop"), { code: "update_instance" });
+  });
+  assert.equal(updater.status().phase, "ready");
+  assert.equal(updater.status().problem, "instance");
+  assert.equal(updater.installInFlight, false);
+  let launched = false;
+  await updater.install(async () => { launched = true; });
+  assert(launched);
+  assert.equal(updater.status().problem, null);
+  assert.equal(downloads, 1);
+});
+
 test("turning updates off aborts the request and persists the channel preference", async (t) => {
   const userData = await isolated(t);
   let signal;

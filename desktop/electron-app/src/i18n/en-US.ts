@@ -1818,6 +1818,7 @@ export const enUS: DeepString<I18nSchema> = {
     installingShort: "Wait…",
     installVersion: "Install update and restart · {{version}}",
     busy: "Agents are still running. Try updating after they finish.",
+    instance: "Another copy of Subwake is running. Quit it from the system tray, then try updating again.",
     checkFailed: "Unable to check for updates. Subwake will retry automatically.",
     downloadFailed: "The download or verification failed. Subwake will retry automatically.",
     installFailed: "The update could not start. Use the update button to try again.",

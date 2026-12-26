@@ -26,6 +26,7 @@ $setup = (Resolve-Path .\dist-installer\Subwake-Setup.exe).Path
 powershell.exe -NoProfile -STA -File .\installer\tests\windows-identity.ps1 -SetupPath $setup
 powershell.exe -NoProfile -STA -File .\installer\tests\bundled-tools.ps1 -SetupPath $setup
 powershell.exe -NoProfile -STA -File .\installer\tests\upgrade-defaults.ps1 -SetupPath $setup
+powershell.exe -NoProfile -STA -File .\installer\tests\update-instances.ps1 -SetupPath $setup
 pwsh.exe -NoProfile -File .\installer\tests\signed-payload.ps1 -SetupPath $setup
 npm --prefix desktop/electron-app test
 ```

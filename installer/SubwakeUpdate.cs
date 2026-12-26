@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Web.Script.Serialization;
@@ -53,6 +54,8 @@ internal static class SubwakeUpdate
             {
                 if (!SamePath(desktop.MainModule.FileName, desktopExe))
                     throw new InvalidOperationException(SubwakeI18n.T("UpdProcessMismatch"));
+                if (AnotherDesktopRunning(desktopExe, desktop.Id))
+                    return ReportDesktopConflict(progress);
 
                 ProtectData(root, options.DataDir);
                 ProtectData(root, Value(config, "data_dir") as string);
@@ -60,13 +63,18 @@ internal static class SubwakeUpdate
                 stage = Path.Combine(root, ".subwake-update-" + Guid.NewGuid().ToString("N"));
                 string incoming = Path.Combine(stage, "incoming");
                 string backup = Path.Combine(stage, "previous");
+                SubwakeStorage.PrepareRoot(stage, false);
                 Directory.CreateDirectory(incoming);
                 Directory.CreateDirectory(backup);
                 using (Stream zip = InstallEngine.OpenEmbeddedPayload())
-                    installedBytes = InstallEngine.ExtractZipSafely(zip, incoming, progress);
+                    installedBytes = InstallEngine.ExtractUpdatePayload(zip, incoming, progress);
                 VerifyPayload(incoming);
                 if (File.Exists(cancel)) return 0;
 
+                // Older launchers can still start a second desktop during extraction.
+                // Recheck before letting the requesting desktop stop its backend.
+                if (AnotherDesktopRunning(desktopExe, desktop.Id))
+                    return ReportDesktopConflict(progress);
                 File.WriteAllText(ready, options.UpdateVersion);
                 var wait = Stopwatch.StartNew();
                 while (!File.Exists(cancel))
@@ -91,6 +99,8 @@ internal static class SubwakeUpdate
             SubwakeShortcut.UpgradeExisting(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), launcher);
             SubwakeShortcut.UpgradeExisting(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Programs), "Subwake"), launcher);
             progress(100, SubwakeI18n.T("UpdComplete"));
+            updateLock.Dispose();
+            updateLock = null;
             if (options.LaunchAfterInstall) InstallEngine.LaunchInstalledApp(root);
             return 0;
         }
@@ -99,6 +109,7 @@ internal static class SubwakeUpdate
             progress(0, SubwakeI18n.F("UpdFailedLogFmt", error.Message));
             if (desktopStopped)
             {
+                if (updateLock != null) { updateLock.Dispose(); updateLock = null; }
                 if (!preserveBackup && options.LaunchAfterInstall)
                 {
                     try { InstallEngine.LaunchInstalledApp(root); } catch { }
@@ -156,6 +167,69 @@ internal static class SubwakeUpdate
         }
         if (!Directory.Exists(Path.Combine(incoming, "assets")))
             throw new InvalidDataException(SubwakeI18n.T("UpdMissingAssets"));
+    }
+
+    private static int ReportDesktopConflict(Action<int, string> progress)
+    {
+        progress(0, SubwakeI18n.F("UpdFailedLogFmt", SubwakeI18n.T("UpdProcessesBusy")));
+        return 32; // ERROR_SHARING_VIOLATION, handled by updateInstall.cjs
+    }
+
+    // A tray window has no reliable MainWindowHandle. Count process trees for
+    // this exact executable, not Electron's renderer, GPU and utility children.
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct ProcessEntry
+    {
+        internal uint Size, Usage;
+        internal int Id;
+        internal UIntPtr Heap;
+        internal uint Module, Threads;
+        internal int ParentId, Priority;
+        internal uint Flags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] internal string Name;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern Microsoft.Win32.SafeHandles.SafeFileHandle CreateToolhelp32Snapshot(uint flags, uint id);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool Process32First(Microsoft.Win32.SafeHandles.SafeFileHandle handle, ref ProcessEntry entry);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool Process32Next(Microsoft.Win32.SafeHandles.SafeFileHandle handle, ref ProcessEntry entry);
+
+    private static bool AnotherDesktopRunning(string executable, int initiatingPid)
+    {
+        var parents = new Dictionary<int, int>();
+        using (var snapshot = CreateToolhelp32Snapshot(2, 0)) // TH32CS_SNAPPROCESS
+        {
+            var entry = new ProcessEntry { Size = (uint)Marshal.SizeOf(typeof(ProcessEntry)) };
+            if (snapshot.IsInvalid || !Process32First(snapshot, ref entry))
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            do
+            {
+                if (String.Equals(entry.Name, Path.GetFileName(executable), StringComparison.OrdinalIgnoreCase))
+                    parents[entry.Id] = entry.ParentId;
+            } while (Process32Next(snapshot, ref entry));
+            int error = Marshal.GetLastWin32Error();
+            if (error != 18) throw new System.ComponentModel.Win32Exception(error); // ERROR_NO_MORE_FILES
+        }
+        foreach (int pid in parents.Keys)
+        {
+            // Ignore only the initiating tree. A same-named parent could belong
+            // to a different installation. Bound traversal in case of PID reuse.
+            int ancestor = pid;
+            for (int i = 0; ancestor != initiatingPid && i < parents.Count; i++)
+                if (!parents.TryGetValue(ancestor, out ancestor)) break;
+            if (ancestor == initiatingPid) continue;
+            try
+            {
+                using (var other = Process.GetProcessById(pid))
+                    if (SamePath(other.MainModule.FileName, executable)) return true;
+            }
+            catch (ArgumentException) { } // Exited since the snapshot.
+            catch (InvalidOperationException) { }
+            catch (System.ComponentModel.Win32Exception) { } // Final check still runs before the swap.
+        }
+        return false;
     }
 
     private static void WaitForInstalledProcesses(string root)

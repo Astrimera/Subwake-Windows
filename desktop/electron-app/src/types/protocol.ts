@@ -801,7 +801,7 @@ export interface DesktopUpdateStatus extends DesktopUpdatePreferences {
   currentVersion: string | null;
   version: string | null;
   progress: number;
-  problem: "busy" | "check" | "download" | "install" | null;
+  problem: "busy" | "instance" | "check" | "download" | "install" | null;
 }
 
 export interface DesktopNotificationPayload {

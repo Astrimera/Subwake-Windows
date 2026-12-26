@@ -36,6 +36,9 @@ async function prepareUpdateInstaller(file, version, installDir, dataDir) {
     await once(installer, "spawn");
     const deadline = Date.now() + 60000;
     while (Date.now() < deadline) {
+      if (installer.exitCode === 32) {
+        throw Object.assign(new Error("Another Subwake desktop is using this installation"), { code: "update_instance" });
+      }
       if (spawnError || installer.exitCode !== null || installer.signalCode !== null) {
         throw spawnError ?? new Error("The update installer exited during preparation");
       }

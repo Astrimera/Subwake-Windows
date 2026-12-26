@@ -690,6 +690,19 @@ internal static class InstallEngine
         }
     }
 
+    // The updater already owns a staging directory and a component rollback
+    // transaction. Nesting the full installer transaction here adds another
+    // 59 characters to every path, including the temporary atomic writes.
+    internal static long ExtractUpdatePayload(Stream zip, string incoming, Action<int, string> progress)
+    {
+        using (SubwakePinnedPath pin = SubwakePinnedPath.Open(incoming, false))
+        {
+            if (Directory.GetFileSystemEntries(incoming).Length != 0)
+                throw new IOException("Update staging directory is not empty.");
+            return ExpandZip(zip, incoming, progress);
+        }
+    }
+
     private static long ExpandZip(Stream zip, string installDir, Action<int, string> progress)
     {
         string normalizedRoot = System.IO.Path.GetFullPath(installDir);

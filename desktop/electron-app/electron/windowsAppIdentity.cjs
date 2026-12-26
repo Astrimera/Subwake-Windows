@@ -1,12 +1,40 @@
 "use strict";
 
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 
 const { desktopStrings } = require("./desktopLocale.cjs");
 
 const APP_ID = "Subwake.Desktop";
 const APP_NAME = "Subwake";
+
+// A pinned shortcut can start app/SubwakeApp.exe without going through Launcher.cs.
+// Electron scopes the Windows single-instance lock to userData. Resolve it before
+// taking the lock, and keep session storage and downloaded updates together.
+function prepareInstalledDesktop(app, execPath, env = process.env) {
+  const root = path.resolve(path.dirname(execPath), "..");
+  let fd;
+  try {
+    // The installer holds this file with FileShare.None until the swap is complete.
+    fd = fs.openSync(path.join(root, ".subwake-update.lock"), "r");
+  } catch (error) {
+    if (error.code === "EBUSY") return false;
+    if (error.code !== "ENOENT") throw error;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
+
+  const local = env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local");
+  const explicit = app.commandLine.getSwitchValue("user-data-dir") || env.SUBWAKE_DESKTOP_PROFILE?.trim();
+  const profile = explicit || path.join(local, APP_NAME, "profile");
+  if (!path.isAbsolute(profile)) throw new Error("Subwake requires an absolute desktop profile path");
+  const dir = path.resolve(profile);
+  fs.mkdirSync(dir, { recursive: true });
+  app.setPath("userData", dir);
+  app.setPath("sessionData", dir);
+  return true;
+}
 
 function resolveLauncher(execPath, sourceDir) {
   const installed = path.basename(execPath).toLowerCase() === "subwakeapp.exe";
@@ -128,4 +156,4 @@ function updateTaskbarProgress(win, state) {
   win.setProgressBar(downloading ? Math.max(0, Math.min(1, (state.progress || 0) / 100)) : -1);
 }
 
-module.exports = { APP_ID, APP_NAME, configureInstalledWindow, registerWindowsIdentity, updateTaskbarProgress };
+module.exports = { APP_ID, APP_NAME, prepareInstalledDesktop, configureInstalledWindow, registerWindowsIdentity, updateTaskbarProgress };

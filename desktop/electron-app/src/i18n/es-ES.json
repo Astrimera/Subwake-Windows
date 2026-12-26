@@ -1759,6 +1759,7 @@
   "updates.installingShort": "Actualizando…",
   "updates.installVersion": "Instalar actualización y reiniciar · {{version}}",
   "updates.busy": "Aún hay agentes en ejecución. Espera a que terminen para actualizar.",
+  "updates.instance": "Hay otra instancia de Subwake abierta. Ciérrala desde la bandeja del sistema y vuelve a intentar la actualización.",
   "updates.checkFailed": "No se pudieron buscar actualizaciones. Subwake volverá a intentarlo automáticamente.",
   "updates.downloadFailed": "Falló la descarga o la verificación. Subwake volverá a intentarlo automáticamente.",
   "updates.installFailed": "No se pudo iniciar la actualización. Vuelve a intentarlo con el botón de actualizar.",
