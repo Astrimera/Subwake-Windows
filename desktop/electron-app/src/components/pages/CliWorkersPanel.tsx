@@ -1541,6 +1541,7 @@ export function CliWorkersPanel({
                       <button
                         type="button"
                         role="switch"
+                        aria-label={t("cli.enableWorker")}
                         aria-checked={form.enabled}
                         className="cy-switch cy-switch-sm"
                         onClick={() => setForm((f) => (f ? { ...f, enabled: !f.enabled } : f))}

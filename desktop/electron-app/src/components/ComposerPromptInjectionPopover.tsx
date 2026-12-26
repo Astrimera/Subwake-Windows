@@ -234,6 +234,7 @@ export function ComposerPromptInjectionPopover({
                 <button
                   type="button"
                   role="switch"
+                  aria-label={t("promptInjection.inheritGlobal")}
                   aria-checked={chatNorm.inherit_global}
                   className="cy-switch cy-switch-sm"
                   disabled={saving}
@@ -305,6 +306,7 @@ export function ComposerPromptInjectionPopover({
                 <button
                   type="button"
                   role="switch"
+                  aria-label={t("promptInjection.chatCustomTitle")}
                   aria-checked={chatNorm.enabled}
                   className="cy-switch cy-switch-sm"
                   disabled={saving}

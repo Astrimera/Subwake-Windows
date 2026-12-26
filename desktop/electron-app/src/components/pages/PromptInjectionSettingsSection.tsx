@@ -727,6 +727,7 @@ export function PromptInjectionSettingsSection({
                 <button
                   type="button"
                   role="switch"
+                  aria-label={t("promptInjection.enableGlobally")}
                   aria-checked={editingPreset.enabled_globally}
                   disabled={busy}
                   className="cy-switch cy-switch-sm"

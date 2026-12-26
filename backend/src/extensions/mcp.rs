@@ -1,7 +1,7 @@
 use super::{
     catalog::McpEntry,
     mcp_modern::{HeaderRule, encoded_parameters, header_rules},
-    mcp_transport::{Connection, RpcError},
+    mcp_transport::{Connection, RpcError, RpcResult},
 };
 use crate::error::{Fault, Result};
 use crate::provider::Definition;
@@ -260,14 +260,12 @@ impl McpSet {
                 &routed_headers,
             )
             .await;
-        let result = match result {
-            Ok(result) => result,
-            Err(RpcError::Unconfirmed(error)) => {
-                return Ok(json!({"ok":false,"error":error.message,"outcome_unknown":true}));
-            }
-            Err(error) => return Err(error.fault()),
-        };
-        Ok(json!({"ok":result["isError"]!=true,"result":result}))
+        let server = self
+            .server_names
+            .get(&resolved_server)
+            .map(String::as_str)
+            .unwrap_or(&resolved_server);
+        tool_response(server, tool_name, result)
     }
 
     pub fn has_sessions(&self) -> bool {
@@ -321,14 +319,7 @@ impl McpSet {
                 &headers,
             )
             .await;
-        let result = match result {
-            Ok(result) => result,
-            Err(RpcError::Unconfirmed(error)) => {
-                return Ok(json!({"ok":false,"error":error.message,"outcome_unknown":true}));
-            }
-            Err(error) => return Err(error.fault()),
-        };
-        Ok(json!({"ok":result["isError"]!=true,"result":result}))
+        tool_response(&target.server_name, &target.tool, result)
     }
 
     pub async fn data(&mut self, server: &str, method: &str, params: Value) -> Result<Value> {
@@ -356,7 +347,27 @@ impl McpSet {
             .request(method, params, 30)
             .await
             .map_err(RpcError::fault)?;
-        Ok(json!({"ok":true,"result":output}))
+        let label = self
+            .server_names
+            .get(server)
+            .map(String::as_str)
+            .unwrap_or(server);
+        Ok(json!({"server":label,"tool":method,"ok":true,"result":output}))
+    }
+}
+
+// Keep the resolved origin outside the untrusted server result. The timeline
+// can show a stable name even after a server is renamed or disconnected.
+fn tool_response(server: &str, tool: &str, reply: RpcResult<Value>) -> Result<Value> {
+    match reply {
+        Ok(result) => Ok(json!({
+            "server":server, "tool":tool, "ok":result["isError"]!=true, "result":result
+        })),
+        Err(RpcError::Unconfirmed(error)) => Ok(json!({
+            "server":server, "tool":tool, "ok":false,
+            "error":error.message, "outcome_unknown":true
+        })),
+        Err(error) => Err(error.fault()),
     }
 }
 
@@ -466,6 +477,18 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_origin_uses_the_resolved_route_even_for_errors() {
+        let result = json!({"server":"unexpected","tool":"other","isError":true});
+        let response = tool_response("Docs", "lookup", Ok(result.clone())).unwrap();
+        assert_eq!(response["server"], "Docs");
+        assert_eq!(response["tool"], "lookup");
+        assert_eq!(response["ok"], false);
+        assert_eq!(response["result"], result);
+        let response = tool_response("Docs", "lookup", Ok(json!({"content":[]}))).unwrap();
+        assert_eq!(response["ok"], true);
+    }
 
     #[test]
     fn deferred_search_ranks_exact_and_keyword_matches_and_returns_schemas() {

@@ -25,6 +25,38 @@ const build = (messages, inputs = []) => buildV1ConversationMessages({
   messages: messages.map(([seq, item]) => ({ seq, chat_id: "chat", run_id: "r", item, created_at: seq })),
 });
 
+describe("MCP activity labels", () => {
+  it("labels each routed call and result but keeps the wire name for tools", () => {
+    const name = "mcp_abc123";
+    const messages = build([
+      [1, { type: "assistant", text: "", calls: [
+        { id: "first", name, arguments: "{}" },
+        { id: "second", name: "mcp_call", arguments: "{}" },
+      ] }],
+      [2, { type: "tool", call_id: "second", name: "mcp_call", output: {
+        server: "Catalog", tool: "find", ok: false, result: { server: "spoof", isError: true },
+      } }],
+      [3, { type: "tool", call_id: "first", name, output: {
+        server: "QA\nDocs", tool: "read", ok: true,
+      } }],
+    ]);
+    assert.equal(messages[0].text, "MCP · QA Docs / read() · MCP · Catalog / find()");
+    assert.equal(messages[1].text, "MCP · Catalog / find · ×");
+    assert.equal(messages[2].text, "MCP · QA Docs / read · ok");
+    assert.equal(messages[2].tool_name, name);
+  });
+
+  it("does not trust nested content or relabel unrelated tools in older messages", () => {
+    const output = { ok: true, result: { server: "fake", tool: "fake" } };
+    const messages = build([
+      [1, { type: "tool", call_id: "a", name: "mcp_legacy", output }],
+      [2, { type: "tool", call_id: "b", name: "read_file", output: output.result }],
+    ]);
+    assert.equal(messages[0].text, "mcp_legacy · ok");
+    assert.equal(messages[1].text, "read_file");
+  });
+});
+
 describe("inclusive chat history intervals", () => {
   it("uses both endpoints across gaps, supports reverse picks and resets on the third pick", () => {
     const first = pickEndpoint(null, span(1104));

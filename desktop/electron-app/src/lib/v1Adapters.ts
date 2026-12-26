@@ -559,6 +559,18 @@ export function buildAttachmentsFromFileIds(
   });
 }
 
+// Only use fields supplied by the resolved MCP route. Values nested in
+// result/content come from an external server and are never display identities.
+function mcpOrigin(name: string, output: unknown): string | undefined {
+  if (!name.startsWith("mcp_") || !output || typeof output !== "object") return;
+  const { server, tool } = output as Record<string, unknown>;
+  if (typeof server !== "string" || typeof tool !== "string") return;
+  const clean = (s: string) => s.replace(/[\s\u202a-\u202e\u2066-\u2069]+/g, " ").trim().slice(0, 96);
+  const label = clean(server);
+  const action = clean(tool);
+  if (label && action) return `MCP · ${label} / ${action}`;
+}
+
 function formatToolOutputBrief(name: string, output: unknown): string {
   if (name === "agent_credentials" && output && typeof output === "object") {
     const rec = output as Record<string, unknown>;
@@ -581,9 +593,11 @@ function formatToolOutputBrief(name: string, output: unknown): string {
   if (typeof output === "string") return `${name}: ${output.slice(0, 260)}`;
   if (output && typeof output === "object") {
     const rec = output as Record<string, unknown>;
+    const origin = mcpOrigin(name, rec);
     if (typeof rec.error === "string" && rec.error) {
-      return `${name} · ${rec.error.slice(0, 220)}`;
+      return `${origin ?? name} · ${rec.error.slice(0, 220)}`;
     }
+    if (origin) return rec.ok === false ? `${origin} · ×` : rec.ok === true ? `${origin} · ok` : origin;
     if (name === "apply_patch" && Array.isArray(rec.files) && rec.files.length > 0) {
       const summary = rec.files
         .slice(0, 3)
@@ -1003,6 +1017,14 @@ export function buildV1ConversationMessages(params: {
   const materializedMessageSeqs = new Set<number>();
   const seenRequestIds = new Set<string>();
   const seenSchedules = new Set<string>();
+  const mcpCalls = new Map<string, string>();
+  if (!supervisor) {
+    for (const { item, run_id } of messages) {
+      if (item.type !== "tool") continue;
+      const origin = mcpOrigin(item.name, item.output);
+      if (origin) mcpCalls.set(JSON.stringify([run_id, item.name, item.call_id]), origin);
+    }
+  }
 
   const activeDeltaList: StreamingDeltaState[] = [];
   if (Array.isArray(streamingDeltas) && streamingDeltas.length > 0) {
@@ -1123,7 +1145,10 @@ export function buildV1ConversationMessages(params: {
         });
       }
       if (!supervisor && hasCalls) {
-        const callSummary = calls.map((c) => `${c.name}()`).join(" · ");
+        const callSummary = calls.map((c) => {
+          const label = mcpCalls.size ? mcpCalls.get(JSON.stringify([msg.run_id, c.name, c.id])) : undefined;
+          return `${label ?? c.name}()`;
+        }).join(" · ");
         out.push({
           id: trimmedText.length > 0 ? `msg:${msg.seq}:calls` : `msg:${msg.seq}`,
           session_id: chatId,
