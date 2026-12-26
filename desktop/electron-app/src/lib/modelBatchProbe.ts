@@ -8,6 +8,12 @@ export interface ModelProbeIssue {
 
 // Both editors probe the same local backend. A subsequent check in the other
 // editor supersedes our transient error, even if that check also failed.
+export function isSupersededProbe(err: unknown): boolean {
+  // This is the store's exact "lost ticket" conflict. IPC keeps the message,
+  // but drops the HTTP status. Never suppress other conflicts or provider errors.
+  return formatBatchProbeError(err) === "a newer model connection test was started";
+}
+
 export function currentProbeError(row: ProbeRow, issue?: ModelProbeIssue) {
   if (!issue || (row.last_probe && row.last_probe.checked_at > issue.receivedAt)) {
     return undefined;
@@ -16,6 +22,7 @@ export function currentProbeError(row: ProbeRow, issue?: ModelProbeIssue) {
 }
 
 export function batchApplies(progress: BatchModelProbeProgress, rows: readonly ProbeRow[]) {
+  if (progress.superseded) return false;
   const finished = progress.finished;
   if (!finished) return true;
   return rows.length === finished.size && rows.every((row) => {
@@ -39,6 +46,7 @@ export interface BatchModelProbeProgress {
   activeIds: string[];
   cancelled: boolean;
   finished?: ReadonlyMap<string, number>;
+  superseded?: boolean;
 }
 
 export interface BatchModelProbeResult extends BatchModelProbeProgress {
@@ -91,6 +99,7 @@ export async function runBatchModelProbe(
   let completed = 0;
   let passed = 0;
   let failed = 0;
+  let superseded = false;
 
   const snapshot = (): BatchModelProbeProgress => ({
     total,
@@ -99,6 +108,7 @@ export async function runBatchModelProbe(
     failed,
     activeIds: Array.from(active),
     cancelled: Boolean(options.signal?.aborted),
+    ...(superseded ? { superseded: true } : {}),
   });
 
   if (total === 0) {
@@ -121,7 +131,7 @@ export async function runBatchModelProbe(
       options.onProgress?.(snapshot());
 
       const startedAt = Date.now();
-      let outcome: BatchModelProbeOutcome;
+      let outcome: BatchModelProbeOutcome | undefined;
       try {
         await options.probe(modelId);
         outcome = {
@@ -131,15 +141,25 @@ export async function runBatchModelProbe(
         };
         passed += 1;
       } catch (err) {
-        outcome = {
-          modelId,
-          ok: false,
-          error: formatBatchProbeError(err),
-          durationMs: Math.max(0, Date.now() - startedAt),
-        };
-        failed += 1;
+        if (isSupersededProbe(err)) {
+          // Keep processing unrelated models, but this batch can no longer
+          // describe the entire catalog. Don't count an obsolete check as failed.
+          superseded = true;
+        } else {
+          outcome = {
+            modelId,
+            ok: false,
+            error: formatBatchProbeError(err),
+            durationMs: Math.max(0, Date.now() - startedAt),
+          };
+          failed += 1;
+        }
       } finally {
         active.delete(modelId);
+      }
+      if (!outcome) {
+        options.onProgress?.(snapshot());
+        continue;
       }
 
       completed += 1;

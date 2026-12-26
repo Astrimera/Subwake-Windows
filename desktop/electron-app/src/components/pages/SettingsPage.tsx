@@ -65,6 +65,7 @@ import {
   type BatchModelProbeProgress,
   type ModelProbeIssue,
   currentProbeError,
+  isSupersededProbe,
   batchApplies,
 } from "../../lib/modelBatchProbe";
 import {
@@ -1741,6 +1742,7 @@ export function SettingsPage({
         await v1Api.probeModel(modelId);
         notifyRef.current?.(t("v1.probeModelOk"), "success");
       } catch (err) {
+        if (isSupersededProbe(err)) return;
         const msg = errorMessage(err);
         const issue = { message: msg, receivedAt: Date.now() };
         setV1ProbeErrorsByModel((prev) => ({ ...prev, [modelId]: issue }));
@@ -1812,6 +1814,10 @@ export function SettingsPage({
         },
       });
       if (v1BatchProbeAbortRef.current !== controller) return;
+      if (result.superseded) {
+        setV1BatchProbeProgress(null);
+        return;
+      }
       setV1BatchProbeProgress(result);
       if (result.cancelled) {
         notifyRef.current?.(

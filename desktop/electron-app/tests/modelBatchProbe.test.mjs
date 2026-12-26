@@ -36,11 +36,40 @@ function loadTsModule(relPath) {
   return mod.exports;
 }
 
-const { runBatchModelProbe, formatBatchProbeError, batchApplies, currentProbeError } = loadTsModule(
+const { runBatchModelProbe, formatBatchProbeError, batchApplies, currentProbeError, isSupersededProbe } = loadTsModule(
   "src/lib/modelBatchProbe.ts"
 );
 
 describe("src/lib/modelBatchProbe.ts", () => {
+  it("distinguishes superseded single probes from real connection failures", () => {
+    assert.equal(isSupersededProbe(new Error("a newer model connection test was started")), true);
+    assert.equal(isSupersededProbe({ message: "a newer model connection test was started" }), true);
+    assert.equal(isSupersededProbe(new Error("model connection changed during testing")), false);
+    assert.equal(isSupersededProbe("HTTP 409: provider conflict"), false);
+    assert.equal(isSupersededProbe(null), false);
+  });
+
+  it("discards a late conflict while still probing and reporting the other models", async () => {
+    const seen = [];
+    const batch = await runBatchModelProbe({
+      modelIds: ["slow", "ok", "offline"],
+      concurrency: 1,
+      probe: async (id) => {
+        if (id === "slow") throw new Error("a newer model connection test was started");
+        if (id === "offline") throw new Error("offline");
+      },
+      onProgress: (_, latest) => { if (latest) seen.push(latest.modelId); },
+    });
+    assert.deepEqual(seen, ["ok", "offline"]);
+    assert.equal(batch.failed, 1);
+    assert.equal(batch.passed, 1);
+    assert.equal(batch.completed, 2);
+    assert.equal(batch.activeIds.length, 0);
+    assert.equal(batch.outcomes[1].error, "offline");
+    assert.equal(batch.superseded, true);
+    assert.equal(batchApplies(batch, ["slow", "ok", "offline"].map(id => ({ id }))), false);
+  });
+
   it("invalidates stale batch totals after filtering or a retest from the other editor", async () => {
     let active;
     const batch = await runBatchModelProbe({
@@ -157,6 +186,8 @@ describe("src/lib/modelBatchProbe.ts", () => {
       assert.ok(src.includes("runBatchModelProbe"));
       assert.ok(src.includes("batchApplies("));
       assert.ok(src.includes("currentProbeError("));
+      assert.ok(src.includes("if (isSupersededProbe(err)) return;"));
+      assert.ok(src.includes("if (result.superseded)"));
       assert.ok(src.includes('t("v1.probeAllModelsBtn")'));
       assert.ok(src.includes('t("v1.probeAllCancel")'));
       assert.ok(src.includes("cy-probe-batch-bar"));
