@@ -64,7 +64,8 @@ export function TaskWorkspacePanel({ task }: { task: V1Task }) {
       await load();
     } catch (failure) {
       await load();
-      setError(String(failure));
+      const message = String(failure);
+      setError(message.includes("worktree directory is busy") ? t("v1.checkoutLocked") : message);
     } finally {
       setClosing(false);
     }
@@ -93,10 +94,7 @@ export function TaskWorkspacePanel({ task }: { task: V1Task }) {
           <pre className="cy-mono">{git.diff_stat}</pre>
         </details>}
       </>}
-      {pendingCleanup && !closed && <span role="status">{label(
-        "Git 已移除工作区。关闭占用目录的程序后，可以再次清理。",
-        "Git removed the checkout. Close any program using the folder, then retry cleanup."
-      )}</span>}
+      {pendingCleanup && !closed && <span role="status">{t("v1.checkoutDetached")}</span>}
       {reason && <span role="status">{reason}</span>}
       {review && !reason ? <div className="cy-checkout-review">
         <p>{label("将移除任务目录，保留分支和所有提交。此会话将无法再操作该目录。",

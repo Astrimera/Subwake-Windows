@@ -3394,7 +3394,8 @@
 .cy-legacy-cell-name {
   font-weight: 550;
   color: var(--fg-primary);
-  white-space: nowrap;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .cy-legacy-cell-detail {

@@ -183,6 +183,9 @@ async fn explicitly_imports_legacy_settings_and_portable_and_codex_plugins() -> 
     preview["preview"] = json!(true);
     let reviewed = back.post("/imports/legacy", preview).await?;
     assert_eq!(reviewed["entries"][0]["status"], "requires_credential");
+    assert_eq!(reviewed["entries"][0]["detail"], "formerly-gpt · http://127.0.0.1:9");
+    assert!(!reviewed.to_string().contains("synthetic-fixture"));
+    assert!(!reviewed.to_string().contains("LEGACY_KEY"));
     let mut confirmed = request.clone();
     confirmed["expected_digest"] = reviewed["preview_digest"].clone();
     let saved = std::fs::read(&models)?;

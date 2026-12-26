@@ -25,6 +25,7 @@ import { useModelFilter } from "./ModelFilter";
 import { ModelProbeStatus } from "./ModelProbeStatus";
 import { desktopBridge, hasDesktopBridge } from "../lib/ipc";
 import { hasV1Feature, v1Api } from "../lib/v1Client";
+import { hasImportableEntries, legacyRowText, legacyStatusMeta } from "../lib/legacyImport";
 import {
   formatBatchProbeError,
   runBatchModelProbe,
@@ -1199,7 +1200,8 @@ export function ModelsModal({
   }, [busy, legacyBusy, onToast, runLegacyModelsPreview, t]);
 
   const handleCommitLegacyModels = useCallback(async () => {
-    if (!legacyPreview || legacyBusy || legacyPreview.committed) return;
+    if (!legacyPreview || legacyBusy || legacyPreview.committed ||
+        !hasImportableEntries(legacyPreview.response.entries)) return;
     setLegacyBusy(true);
     setError("");
     try {
@@ -1977,29 +1979,20 @@ export function ModelsModal({
                             </thead>
                             <tbody>
                               {legacyPreview.response.entries.map((entry, idx) => {
-                                const norm = entry.status.trim().toLowerCase();
-                                const tone =
-                                  norm === "imported" || norm === "created" || norm === "updated"
-                                    ? "done"
-                                    : norm === "ready" || norm === "reused" || norm === "already_imported"
-                                      ? "active"
-                                      : norm === "requires_credential" ||
-                                          norm === "requires_configuration" ||
-                                          norm === "needs_configuration"
-                                        ? "warn"
-                                        : "idle";
+                                const meta = legacyStatusMeta(entry.status);
+                                const row = legacyRowText(entry, t);
                                 return (
                                   <tr key={`${entry.name}-${idx}`}>
                                     <td className="cy-legacy-cell-name cy-mono">
-                                      {entry.name}
+                                      {row.name}
                                     </td>
                                     <td>
-                                      <span className="cy-pill" data-tone={tone}>
-                                        {entry.status}
+                                      <span className="cy-pill" data-tone={meta.tone}>
+                                        {t(meta.label)}
                                       </span>
                                     </td>
                                     <td className="cy-legacy-cell-detail">
-                                      {entry.detail || "—"}
+                                      {row.detail || "—"}
                                     </td>
                                   </tr>
                                 );
@@ -2022,7 +2015,7 @@ export function ModelsModal({
                             type="button"
                             className="cy-btn cy-btn-primary cy-btn-sm"
                             disabled={
-                              legacyBusy || legacyPreview.response.entries.length === 0
+                              legacyBusy || !hasImportableEntries(legacyPreview.response.entries)
                             }
                             onClick={() => void handleCommitLegacyModels()}
                           >

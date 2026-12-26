@@ -58,6 +58,7 @@ import {
   hasDesktopBridge,
 } from "../../lib/ipc";
 import { hasV1Feature, v1Api } from "../../lib/v1Client";
+import { hasImportableEntries, legacyRowText, legacyStatusMeta } from "../../lib/legacyImport";
 import {
   formatBatchProbeError,
   runBatchModelProbe,
@@ -2354,7 +2355,8 @@ export function SettingsPage({
   );
 
   const handleCommitLegacyImport = useCallback(async () => {
-    if (!legacyPreview || legacyBusy || legacyPreview.committed) return;
+    if (!legacyPreview || legacyBusy || legacyPreview.committed ||
+        !hasImportableEntries(legacyPreview.response.entries)) return;
     setLegacyBusy(true);
     setLegacyError("");
     try {
@@ -2385,33 +2387,7 @@ export function SettingsPage({
     }
   }, [legacyPreview, legacyBusy, loadV1ModelsSection, t]);
 
-  const legacyStatusMeta = useCallback(
-    (status: string): { label: string; tone: "done" | "active" | "warn" | "idle" } => {
-      const norm = status.trim().toLowerCase();
-      if (norm === "imported" || norm === "created" || norm === "updated") {
-        return { label: t("v1.legacyStatusImported"), tone: "done" };
-      }
-      if (norm === "ready") {
-        return { label: t("v1.legacyReady"), tone: "active" };
-      }
-      if (norm === "reused" || norm === "existing" || norm === "already_imported") {
-        return { label: t("v1.legacyStatusReused"), tone: "active" };
-      }
-      if (
-        norm === "needs_configuration" ||
-        norm === "needs_config" ||
-        norm === "requires_configuration" ||
-        norm === "requires_credential"
-      ) {
-        return { label: t("v1.legacyStatusNeedsConfig"), tone: "warn" };
-      }
-      if (norm === "skipped") {
-        return { label: t("v1.legacyStatusSkipped"), tone: "idle" };
-      }
-      return { label: status, tone: "idle" };
-    },
-    [t]
-  );
+
 
   /* ------------------------------------------------------------------------ */
   /* Memory & Experimental Feature Actions                                    */
@@ -6327,18 +6303,19 @@ export function SettingsPage({
                       <tbody>
                         {legacyPreview.response.entries.map((entry, idx) => {
                           const meta = legacyStatusMeta(entry.status);
+                          const row = legacyRowText(entry, t);
                           return (
                             <tr key={`${entry.name}-${idx}`}>
                               <td className="cy-legacy-cell-name cy-mono">
-                                {entry.name}
+                                {row.name}
                               </td>
                               <td>
                                 <span className="cy-pill" data-tone={meta.tone}>
-                                  {meta.label}
+                                  {t(meta.label)}
                                 </span>
                               </td>
                               <td className="cy-legacy-cell-detail">
-                                {entry.detail || "—"}
+                                {row.detail || "—"}
                               </td>
                             </tr>
                           );
@@ -6362,7 +6339,7 @@ export function SettingsPage({
                       type="button"
                       className="cy-btn cy-btn-primary cy-btn-sm"
                       disabled={
-                        legacyBusy || legacyPreview.response.entries.length === 0
+                        legacyBusy || !hasImportableEntries(legacyPreview.response.entries)
                       }
                       onClick={() => void handleCommitLegacyImport()}
                     >

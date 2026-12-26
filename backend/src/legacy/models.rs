@@ -87,22 +87,24 @@ pub(super) async fn apply(
     let source = source_key(file, &fingerprint);
     let existing:Option<String>=sqlx::query_scalar("SELECT l.import_id FROM legacy_imports l JOIN models m ON m.id=l.import_id WHERE l.source_key=?")
         .bind(&source).fetch_optional(&mut *db).await?;
+    // Only show the origin: a legacy URL may carry a secret in its path.
+    // Users can distinguish two endpoints even if the display names match.
+    let origin = reqwest::Url::parse(url)
+        .map_err(|_| Fault::invalid("legacy model URL is invalid"))?
+        .origin()
+        .ascii_serialization();
+    let detail = format!("{model} · {origin}");
     if existing.is_some() {
         return Ok(Entry::new(
             name,
             "already_imported",
             existing,
-            "preserved current Subwake entry",
+            detail,
         ));
     }
     // Legacy credential blobs authenticate the Windows user, not the model endpoint.
     let needs_key = item["credential"].as_str().is_some_and(|v| !v.is_empty())
         || item["api_key_env"].as_str().is_some_and(|v| !v.is_empty());
-    let detail = if needs_key {
-        "verify the model URL and configure a new credential after import"
-    } else {
-        "registered without probing the upstream"
-    };
     let spec = json!({"name":name,"model":model,"url":url,"wire":wire,
         "context_tokens":item["context_window"].as_u64().unwrap_or(272_000),
         "efforts":imported_efforts(item),
