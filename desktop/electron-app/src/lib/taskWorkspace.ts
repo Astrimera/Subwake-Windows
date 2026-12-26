@@ -19,6 +19,7 @@ export interface TaskWorkspace {
   };
   git: {
     missing?: boolean;
+    cleanup_pending?: boolean;
     branch?: string;
     head?: string;
     dirty_files?: number;

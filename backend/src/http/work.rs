@@ -298,9 +298,7 @@ async fn cleanup_worktree(
     Body(body): Body<WorktreeCleanupBody>,
 ) -> Result<Json<Value>> {
     Ok(Json(
-        s.store
-            .cleanup_task_worktree(&id, body.delete_branch)
-            .await?,
+        s.cleanup_task_worktree(&id, body.delete_branch).await?,
     ))
 }
 

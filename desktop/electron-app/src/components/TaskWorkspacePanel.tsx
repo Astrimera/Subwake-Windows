@@ -43,11 +43,12 @@ export function TaskWorkspacePanel({ task }: { task: V1Task }) {
   const dir = detail?.worktree;
   const git = detail?.git;
   const closed = dir?.state === "cleaned";
+  const pendingCleanup = Boolean(git?.cleanup_pending);
   const changedBranch = git?.branch && git.branch !== dir?.branch_name;
   const reason = !dir ? "" : closed
     ? label("任务目录已清理。", "Checkout removed.")
-    : git?.missing ? t("inspector.missingCheckout")
-    : dir.state !== "active" ? label("工作区正在准备或清理中。", "The checkout is being prepared or removed.")
+    : git?.missing && !pendingCleanup ? t("inspector.missingCheckout")
+    : dir.state !== "active" && !pendingCleanup ? label("工作区正在准备或清理中。", "The checkout is being prepared or removed.")
     : changedBranch ? label("请先切回任务分支。", "Switch back to the assigned task branch first.")
     : isV1RunActive(task.run_state) ? label("任务正在执行。", "Work is in progress.")
     : git?.dirty_files || git?.ignored_files
@@ -92,6 +93,10 @@ export function TaskWorkspacePanel({ task }: { task: V1Task }) {
           <pre className="cy-mono">{git.diff_stat}</pre>
         </details>}
       </>}
+      {pendingCleanup && !closed && <span role="status">{label(
+        "Git 已移除工作区。关闭占用目录的程序后，可以再次清理。",
+        "Git removed the checkout. Close any program using the folder, then retry cleanup."
+      )}</span>}
       {reason && <span role="status">{reason}</span>}
       {review && !reason ? <div className="cy-checkout-review">
         <p>{label("将移除任务目录，保留分支和所有提交。此会话将无法再操作该目录。",
@@ -102,11 +107,11 @@ export function TaskWorkspacePanel({ task }: { task: V1Task }) {
             {label("保留分支并清理目录", "Remove checkout, keep branch")}
           </button>
         </div>
-      </div> : !closed && !git.missing && <div className="cy-work-actions">
-        <button type="button" className="cy-btn cy-btn-sm" disabled={loading || closing}
+      </div> : !closed && (!git.missing || pendingCleanup) && <div className="cy-work-actions">
+        {!git.missing && <button type="button" className="cy-btn cy-btn-sm" disabled={loading || closing}
           onClick={() => void desktopBridge.openPathSafe(dir.worktree_path).catch(err => setError(String(err)))}>
           {label("打开任务目录", "Open task folder")}
-        </button>
+        </button>}
         <button type="button" className="cy-btn cy-btn-sm cy-btn-ghost" disabled={loading || closing || Boolean(reason)}
           onClick={() => setReview(true)}>{label("清理工作区", "Clean up checkout")}</button>
       </div>}

@@ -235,6 +235,10 @@ impl Tools {
             .any(|tool| tool.name == call.call.name)
     }
 
+    pub(crate) fn uses_workspace(&self, root: &std::path::Path) -> bool {
+        self.root.as_deref() == Some(root)
+    }
+
     pub fn has_sessions(&self) -> bool {
         self.mcp.has_sessions()
     }

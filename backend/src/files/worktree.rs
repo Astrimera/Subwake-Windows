@@ -142,6 +142,65 @@ async fn git_output(cwd: &Path, overrides: &[String], args: &[&str]) -> Result<S
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn directory_probe_respects_an_open_checkout_without_removing_files() -> anyhow::Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+        let temp = tempfile::tempdir()?;
+        let path = temp.path();
+        let pin = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)?;
+        std::fs::write(path.join("note.txt"), b"keep")?;
+        assert!(wait_for_directory_release(path).await.is_err());
+        drop(pin);
+        wait_for_directory_release(path).await?;
+        assert_eq!(std::fs::read(path.join("note.txt"))?, b"keep");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn interrupted_removal_only_retries_empty_detached_checkouts() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let data = dunce::canonicalize(temp.path())?;
+        let root = data.join("repo");
+        std::fs::create_dir(&root)?;
+        run_git(&root, &["init"]).await?;
+        let (path, branch_name) = layout(&data, "fixture");
+        std::fs::create_dir_all(&path)?;
+        let mut row = TaskWorktree {
+            task_id: "fixture".into(),
+            project_root: root.to_string_lossy().into_owned(),
+            worktree_path: path.to_string_lossy().into_owned(),
+            branch_name,
+            base_commit: String::new(),
+            state: "active".into(),
+            created_at: 0,
+            updated_at: 0,
+        };
+        assert!(registered_checkout(&root, &root).await?);
+        assert!(cleanup_pending(&root, &path, &row).await?);
+        let note = path.join("keep.txt");
+        std::fs::write(&note, "unsaved")?;
+        assert!(!cleanup_pending(&root, &path, &row).await?);
+        assert!(finish_empty_checkout(&data, &root, &row).await.is_err());
+        assert_eq!(std::fs::read_to_string(&note)?, "unsaved");
+        std::fs::remove_file(&note)?;
+        finish_empty_checkout(&data, &root, &row).await?;
+        assert!(!path.exists());
+        assert!(!cleanup_pending(&root, &path, &row).await?);
+        row.state = "cleaning".into();
+        assert!(cleanup_pending(&root, &path, &row).await?);
+        row.state = "cleaned".into();
+        assert!(!cleanup_pending(&root, &path, &row).await?);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn internal_worktrees_skip_checkout_hooks_and_external_filters() -> anyhow::Result<()> {
         let temp = tempfile::tempdir()?;
@@ -232,17 +291,91 @@ fn validate_path(data: &Path, row: &TaskWorktree) -> Result<PathBuf> {
     Ok(path)
 }
 
+async fn registered_checkout(root: &Path, path: &Path) -> Result<bool> {
+    let listing = run_git(root, &["worktree", "list", "--porcelain", "-z"]).await?;
+    Ok(listing
+        .split('\0')
+        .filter_map(|line| line.strip_prefix("worktree "))
+        .any(|s| Path::new(s) == path))
+}
+
+// Git for Windows can unregister a worktree yet fail to remove its final
+// directory when another process briefly holds a handle. Only retry that last
+// non-recursive step. A registered, reused or non-empty path is never eligible.
+async fn cleanup_pending(root: &Path, path: &Path, row: &TaskWorktree) -> Result<bool> {
+    if !matches!(row.state.as_str(), "active" | "cleaning") {
+        return Ok(false);
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if !metadata.is_dir() || metadata.is_symlink()
+                || std::fs::read_dir(path).map_err(Fault::internal)?.next().is_some()
+            {
+                return Ok(false);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && row.state == "cleaning" => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(Fault::internal(e)),
+    }
+    Ok(!registered_checkout(root, path).await?)
+}
+
+#[cfg(windows)]
+async fn wait_for_directory_release(path: &Path) -> Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    // Request delete access without marking anything for deletion. Do this
+    // before Git can unregister a checkout whose directory is locked.
+    for ms in [0, 50, 150, 350, 750] {
+        if ms != 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        }
+        match std::fs::OpenOptions::new()
+            .access_mode(DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        {
+            Ok(_) => return Ok(()),
+            Err(e) if directory_busy(&e) => continue,
+            Err(e) => return Err(Fault::conflict(format!("cannot remove worktree directory: {e}"))),
+        }
+    }
+    Err(Fault::conflict("worktree directory is busy; close programs using it and retry cleanup"))
+}
+
+fn directory_busy(error: &std::io::Error) -> bool {
+    error.kind() == std::io::ErrorKind::PermissionDenied
+        || (cfg!(windows) && error.raw_os_error() == Some(32)) // ERROR_SHARING_VIOLATION
+}
+
+async fn finish_empty_checkout(data: &Path, root: &Path, row: &TaskWorktree) -> Result<()> {
+    for ms in [0, 50, 150, 350, 750] {
+        if ms != 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+        }
+        let path = validate_path(data, row)?;
+        if !cleanup_pending(root, &path, row).await? {
+            return Err(Fault::conflict("worktree directory changed during cleanup"));
+        }
+        match std::fs::remove_dir(&path) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if directory_busy(&e) => continue,
+            Err(_) => return Err(Fault::conflict("worktree directory is no longer empty or accessible")),
+        }
+    }
+    Err(Fault::conflict("worktree directory is busy; close programs using it and retry cleanup"))
+}
+
 async fn validate_checkout(root: &Path, path: &Path) -> Result<()> {
     if !path.join(".git").is_file() {
         return Err(Fault::conflict("isolated worktree is missing"));
     }
     // Git must recognize the checkout at this exact path in the registered repository.
-    let listing = run_git(root, &["worktree", "list", "--porcelain", "-z"]).await?;
-    if !listing
-        .split('\0')
-        .filter_map(|line| line.strip_prefix("worktree "))
-        .any(|s| Path::new(s) == path)
-    {
+    if !registered_checkout(root, path).await? {
         return Err(Fault::conflict(
             "isolated worktree no longer belongs to this project",
         ));
@@ -401,7 +534,9 @@ impl Store {
         };
         let root = self.worktree_project(&row).await?;
         let path = validate_path(&self.root, &row)?;
-        let git = if path.is_dir() {
+        let git = if cleanup_pending(&root, &path, &row).await? {
+            json!({"missing":true, "cleanup_pending":true})
+        } else if path.is_dir() {
             validate_checkout(&root, &path).await?;
             let head = run_git(&path, &["rev-parse", "--verify", "HEAD"]).await?;
             let status = run_git(
@@ -431,16 +566,21 @@ impl Store {
         Ok(Some(json!({"worktree":row, "git":git})))
     }
 
+}
+
+impl crate::engine::Service {
     pub async fn cleanup_task_worktree(&self, task_id: &str, delete_branch: bool) -> Result<Value> {
-        let _lock = self
+        let store = &self.store;
+        let _lock = store
             .operation_lock(&format!("worktree:{task_id}"))
             .await
             .lock_owned()
             .await;
-        let row = self.worktree_record(task_id).await?;
-        let root = self.worktree_project(&row).await?;
-        let path = validate_path(&self.root, &row)?;
-        let mut tx = self.write().await?;
+        let row = store.worktree_record(task_id).await?;
+        let root = store.worktree_project(&row).await?;
+        let path = validate_path(&store.root, &row)?;
+        let target = store.task(task_id).await?.target_chat_id;
+        let mut tx = store.write().await?;
         let active: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM runs WHERE chat_id=(SELECT target_chat_id FROM tasks WHERE id=?) AND state NOT IN ('succeeded','failed','cancelled'))")
             .bind(task_id).fetch_one(&mut *tx).await?;
         if active {
@@ -458,12 +598,20 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
         }
-        self.commit(tx).await?;
+        store.commit(tx).await?;
+        let mut row = row;
+        if row.state != "cleaned" {
+            row.state = "cleaning".into();
+        }
         if path.try_exists().map_err(Fault::internal)? {
             if row.state == "cleaned" {
                 return Err(Fault::conflict("closed worktree path has been reused"));
             }
             let removal = async {
+                if cleanup_pending(&root, &path, &row).await? {
+                    self.release_checkout_tools(&target, &path).await;
+                    return finish_empty_checkout(&store.root, &root, &row).await;
+                }
                 validate_checkout(&root, &path).await?;
                 let checkout = run_git(&path, &["symbolic-ref", "--short", "HEAD"]).await?;
                 if checkout != row.branch_name {
@@ -498,26 +646,50 @@ impl Store {
                         "worktree contains local files or uncommitted changes",
                     ));
                 }
+                // A warm stdio peer may still be using this checkout as its cwd.
+                self.release_checkout_tools(&target, &path).await;
+                #[cfg(windows)]
+                wait_for_directory_release(&path).await?;
                 // Git independently rejects dirty, locked, and unsafe checkouts.
-                run_git(&root, &["worktree", "remove", &row.worktree_path]).await
+                match run_git(&root, &["worktree", "remove", &row.worktree_path]).await {
+                    Ok(_) => Ok(()),
+                    Err(_) if cleanup_pending(&root, &path, &row).await? => {
+                        finish_empty_checkout(&store.root, &root, &row).await
+                    }
+                    Err(e) => Err(e),
+                }
             }
             .await;
             if let Err(e) = removal {
+                // Keep an interrupted removal retryable. Never label a detached
+                // checkout active or allow its worker to use the shared root.
+                if !path.join(".git").is_file() {
+                    return Err(e);
+                }
                 sqlx::query("UPDATE task_worktrees SET state='active', updated_at=? WHERE task_id=? AND state='cleaning'")
-                    .bind(now()).bind(task_id).execute(&self.pool).await?;
+                    .bind(now()).bind(task_id).execute(&store.pool).await?;
                 return Err(e);
             }
+        } else if row.state == "cleaning" && registered_checkout(&root, &path).await? {
+            return Err(Fault::conflict("missing worktree is still registered with Git"));
         }
         if delete_branch {
             let existing = run_git(&root, &["branch", "--list", &row.branch_name]).await?;
             if !existing.is_empty() {
+                // Recheck for retries where the checkout no longer exists.
+                if run_git(&root, &["branch", "--merged", "HEAD", "--list", &row.branch_name])
+                    .await?
+                    .is_empty()
+                {
+                    return Err(Fault::conflict("merge the task branch or retain it during cleanup"));
+                }
                 run_git(&root, &["branch", "-d", &row.branch_name]).await?;
             }
         }
         sqlx::query("UPDATE task_worktrees SET state='cleaned', updated_at=? WHERE task_id=?")
             .bind(now())
             .bind(task_id)
-            .execute(&self.pool)
+            .execute(&store.pool)
             .await?;
         Ok(
             json!({"ok":true,"task_id":task_id,"branch_name":row.branch_name,"branch_deleted":delete_branch}),

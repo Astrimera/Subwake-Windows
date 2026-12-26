@@ -203,6 +203,20 @@ impl Service {
         Ok(())
     }
 
+    /// Cleanup holds the checkout lock and has already ruled out active runs.
+    /// Leave peers in other worktrees and interactive terminals untouched.
+    pub(crate) async fn release_checkout_tools(&self, chat_id: &str, checkout: &Path) {
+        self.idle_tool_pool
+            .lock()
+            .await
+            .retain(|entry| !entry.state.tools.uses_workspace(checkout));
+        self.suspended_tools
+            .lock()
+            .await
+            .retain(|_, entry| !entry.tools.uses_workspace(checkout));
+        self.codex.release_chat_mcp(chat_id).await;
+    }
+
     pub async fn reconcile_tool_sessions(&self) -> Result<()> {
         self.codex.invalidate_mcp_sessions().await;
         self.idle_tool_pool.lock().await.clear();

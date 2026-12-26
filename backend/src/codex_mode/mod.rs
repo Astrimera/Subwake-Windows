@@ -61,6 +61,13 @@ impl CodexSessionRegistry {
         self.mcp_policy.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    pub(crate) async fn release_chat_mcp(&self, chat_id: &str) {
+        let session = self.sessions.lock().await.get(chat_id).cloned();
+        if let Some(session) = session {
+            session.lock().await.mcp = mcp::CodexMcpManager::default();
+        }
+    }
+
     pub(crate) async fn invalidate_mcp_sessions(&self) {
         {
             let mut policy = self.mcp_policy.lock().unwrap_or_else(|e| e.into_inner());
