@@ -30,6 +30,9 @@ import {
   formatBatchProbeError,
   runBatchModelProbe,
   type BatchModelProbeProgress,
+  type ModelProbeIssue,
+  currentProbeError,
+  batchApplies,
 } from "../lib/modelBatchProbe";
 import { cn } from "../lib/format";
 import { ChatgptSubscriptionCard } from "./ChatgptSubscriptionCard";
@@ -270,7 +273,7 @@ export function ModelsModal({
   const [batchProbeProgress, setBatchProbeProgress] =
     useState<BatchModelProbeProgress | null>(null);
   const [probeErrorsByModel, setProbeErrorsByModel] = useState<
-    Record<string, string>
+    Record<string, ModelProbeIssue>
   >({});
   const batchProbeAbortRef = useRef<AbortController | null>(null);
 
@@ -633,6 +636,7 @@ export function ModelsModal({
       batchProbeAbortRef.current?.abort();
       batchProbeAbortRef.current = null;
       setBatchProbeRunning(false);
+      setBatchProbeProgress(null);
       setProbingModelIds(new Set());
     }
     return () => {
@@ -643,6 +647,7 @@ export function ModelsModal({
 
   const handleProbeModel = useCallback(
     async (modelId: string) => {
+      setBatchProbeProgress(null);
       setProbingModelIds((prev) => {
         const next = new Set(prev);
         next.add(modelId);
@@ -660,7 +665,8 @@ export function ModelsModal({
         onToast(t("v1.probeModelOk"), "done");
       } catch (err) {
         const msg = errorMessage(err);
-        setProbeErrorsByModel((prev) => ({ ...prev, [modelId]: msg }));
+        const issue = { message: msg, receivedAt: Date.now() };
+        setProbeErrorsByModel((prev) => ({ ...prev, [modelId]: issue }));
         setError(msg);
         onToast(msg, "error");
       } finally {
@@ -714,13 +720,16 @@ export function ModelsModal({
           setBatchProbeProgress(progress);
           setProbingModelIds(new Set(progress.activeIds));
           if (latest) {
+            const receivedAt = Date.now();
             setProbeErrorsByModel((prev) => {
               const next = { ...prev };
               if (latest.ok) {
                 delete next[latest.modelId];
               } else {
-                next[latest.modelId] =
-                  latest.error || formatBatchProbeError(null);
+                next[latest.modelId] = {
+                  message: latest.error || formatBatchProbeError(null),
+                  receivedAt,
+                };
               }
               return next;
             });
@@ -2452,7 +2461,7 @@ export function ModelsModal({
                   )}
                 </div>
 
-                {batchProbeProgress && (
+                {batchProbeProgress && batchApplies(batchProbeProgress, modelFilter.visible) && (
                   <div className="cy-probe-batch-bar" role="status" aria-live="polite">
                     <div className="cy-probe-batch-top">
                       <span className="cy-probe-batch-title">
@@ -2556,7 +2565,7 @@ export function ModelsModal({
                       const isRemoving = removingId === model.id;
                       const isCardEditing = editingId === model.id;
                       const isProbing = probingModelIds.has(model.id);
-                      const probeError = probeErrorsByModel[model.id];
+                      const probeError = currentProbeError(model, probeErrorsByModel[model.id]);
                       const isCapsOpen = openCapsModelId === model.id;
                       const caps = capsByModelId[model.id];
                       const isLoadingCaps = loadingCapsId === model.id;

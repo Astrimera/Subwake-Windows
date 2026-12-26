@@ -63,6 +63,9 @@ import {
   formatBatchProbeError,
   runBatchModelProbe,
   type BatchModelProbeProgress,
+  type ModelProbeIssue,
+  currentProbeError,
+  batchApplies,
 } from "../../lib/modelBatchProbe";
 import {
   filterModelEffortsByCapabilities,
@@ -936,7 +939,7 @@ export function SettingsPage({
   const [v1BatchProbeProgress, setV1BatchProbeProgress] =
     useState<BatchModelProbeProgress | null>(null);
   const [v1ProbeErrorsByModel, setV1ProbeErrorsByModel] = useState<
-    Record<string, string>
+    Record<string, ModelProbeIssue>
   >({});
   const v1BatchProbeAbortRef = useRef<AbortController | null>(null);
   const [v1OpenCapsId, setV1OpenCapsId] = useState<string | null>(null);
@@ -1722,6 +1725,7 @@ export function SettingsPage({
 
   const handleProbeV1Model = useCallback(
     async (modelId: string) => {
+      setV1BatchProbeProgress(null);
       setV1ProbingModelIds((prev) => {
         const next = new Set(prev);
         next.add(modelId);
@@ -1738,7 +1742,8 @@ export function SettingsPage({
         notifyRef.current?.(t("v1.probeModelOk"), "success");
       } catch (err) {
         const msg = errorMessage(err);
-        setV1ProbeErrorsByModel((prev) => ({ ...prev, [modelId]: msg }));
+        const issue = { message: msg, receivedAt: Date.now() };
+        setV1ProbeErrorsByModel((prev) => ({ ...prev, [modelId]: issue }));
         notifyRef.current?.(msg, "error");
       } finally {
         setV1ProbingModelIds((prev) => {
@@ -1790,13 +1795,16 @@ export function SettingsPage({
           setV1BatchProbeProgress(progress);
           setV1ProbingModelIds(new Set(progress.activeIds));
           if (latest) {
+            const receivedAt = Date.now();
             setV1ProbeErrorsByModel((prev) => {
               const next = { ...prev };
               if (latest.ok) {
                 delete next[latest.modelId];
               } else {
-                next[latest.modelId] =
-                  latest.error || formatBatchProbeError(null);
+                next[latest.modelId] = {
+                  message: latest.error || formatBatchProbeError(null),
+                  receivedAt,
+                };
               }
               return next;
             });
@@ -4001,7 +4009,7 @@ export function SettingsPage({
           </div>
         </div>
 
-        {hasV1Bridge && v1BatchProbeProgress && (
+        {hasV1Bridge && v1BatchProbeProgress && batchApplies(v1BatchProbeProgress, modelFilter.visible) && (
           <div className="cy-probe-batch-bar" role="status" aria-live="polite">
             <div className="cy-probe-batch-top">
               <span className="cy-probe-batch-title">
@@ -4103,7 +4111,7 @@ export function SettingsPage({
                   apiProviderName(model.spec.url, linkedSvc?.name || model.providerName);
                 const isRemoving = removingModelId === model.id;
                 const isProbing = v1ProbingModelIds.has(model.id);
-                const probeError = v1ProbeErrorsByModel[model.id];
+                const probeError = currentProbeError(model, v1ProbeErrorsByModel[model.id]);
                 const isCapsOpen = v1OpenCapsId === model.id;
                 const caps = v1CapsByModel[model.id];
                 const isLoadingCaps = v1LoadingCapsId === model.id;

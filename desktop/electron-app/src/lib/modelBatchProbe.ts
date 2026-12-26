@@ -1,3 +1,29 @@
+import type { V1Model } from "../types/protocol";
+
+type ProbeRow = Pick<V1Model, "id" | "last_probe">;
+export interface ModelProbeIssue {
+  message: string;
+  receivedAt: number;
+}
+
+// Both editors probe the same local backend. A subsequent check in the other
+// editor supersedes our transient error, even if that check also failed.
+export function currentProbeError(row: ProbeRow, issue?: ModelProbeIssue) {
+  if (!issue || (row.last_probe && row.last_probe.checked_at > issue.receivedAt)) {
+    return undefined;
+  }
+  return issue.message;
+}
+
+export function batchApplies(progress: BatchModelProbeProgress, rows: readonly ProbeRow[]) {
+  const finished = progress.finished;
+  if (!finished) return true;
+  return rows.length === finished.size && rows.every((row) => {
+    const receivedAt = finished.get(row.id);
+    return receivedAt !== undefined && (!row.last_probe || row.last_probe.checked_at <= receivedAt);
+  });
+}
+
 export interface BatchModelProbeOutcome {
   modelId: string;
   ok: boolean;
@@ -12,6 +38,7 @@ export interface BatchModelProbeProgress {
   failed: number;
   activeIds: string[];
   cancelled: boolean;
+  finished?: ReadonlyMap<string, number>;
 }
 
 export interface BatchModelProbeResult extends BatchModelProbeProgress {
@@ -58,6 +85,7 @@ export async function runBatchModelProbe(
   }
 
   const total = uniqueIds.length;
+  const finished = new Map(uniqueIds.map((id) => [id, Date.now()] as const));
   const active = new Set<string>();
   const outcomes: BatchModelProbeOutcome[] = [];
   let completed = 0;
@@ -74,7 +102,7 @@ export async function runBatchModelProbe(
   });
 
   if (total === 0) {
-    return { ...snapshot(), outcomes };
+    return { ...snapshot(), outcomes, finished };
   }
 
   const concurrency = Math.max(
@@ -115,11 +143,12 @@ export async function runBatchModelProbe(
       }
 
       completed += 1;
+      finished.set(modelId, Date.now());
       outcomes.push(outcome);
       options.onProgress?.(snapshot(), outcome);
     }
   };
 
   await Promise.all(Array.from({ length: concurrency }, () => worker()));
-  return { ...snapshot(), outcomes };
+  return { ...snapshot(), outcomes, finished };
 }

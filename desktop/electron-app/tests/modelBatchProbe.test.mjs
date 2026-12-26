@@ -36,11 +36,34 @@ function loadTsModule(relPath) {
   return mod.exports;
 }
 
-const { runBatchModelProbe, formatBatchProbeError } = loadTsModule(
+const { runBatchModelProbe, formatBatchProbeError, batchApplies, currentProbeError } = loadTsModule(
   "src/lib/modelBatchProbe.ts"
 );
 
 describe("src/lib/modelBatchProbe.ts", () => {
+  it("invalidates stale batch totals after filtering or a retest from the other editor", async () => {
+    let active;
+    const batch = await runBatchModelProbe({
+      modelIds: ["a", "b"],
+      probe: async () => { throw new Error("offline"); },
+      onProgress: (p) => { active = p; },
+    });
+    const at = batch.finished.get("a");
+    const a = { id: "a", last_probe: { ok: false, checked_at: at } };
+    const b = { id: "b", last_probe: null };
+    assert.equal(batchApplies(active, [a]), true);
+    assert.equal(batchApplies(batch, [b, a]), true);
+    assert.equal(batchApplies(batch, [a]), false);
+    assert.equal(batchApplies(batch, [a, { id: "c" }]), false);
+    const failure = { message: "offline", receivedAt: at };
+    assert.equal(currentProbeError(a, failure), "offline");
+    for (const ok of [true, false]) {
+      const fresh = { ...a, last_probe: { ok, checked_at: at + 1 } };
+      assert.equal(currentProbeError(fresh, failure), undefined);
+      assert.equal(batchApplies(batch, [fresh, b]), false);
+    }
+  });
+
   it("probes unique models with bounded concurrency and reports mixed outcomes", async () => {
     let inFlight = 0;
     let peakInFlight = 0;
@@ -132,6 +155,8 @@ describe("src/lib/modelBatchProbe.ts", () => {
 
     for (const src of [settingsSrc, modalSrc]) {
       assert.ok(src.includes("runBatchModelProbe"));
+      assert.ok(src.includes("batchApplies("));
+      assert.ok(src.includes("currentProbeError("));
       assert.ok(src.includes('t("v1.probeAllModelsBtn")'));
       assert.ok(src.includes('t("v1.probeAllCancel")'));
       assert.ok(src.includes("cy-probe-batch-bar"));
