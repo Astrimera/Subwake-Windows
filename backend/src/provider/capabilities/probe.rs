@@ -62,6 +62,7 @@ impl Store {
         .await;
         self.record_probes(
             &selected,
+            &super::fingerprint(&selected.model)?,
             results.into_iter().collect::<BTreeMap<_, _>>(),
         )
         .await
@@ -125,6 +126,9 @@ async fn run(
         vec![],
     )];
     let effort = key.strip_prefix("effort:");
+    if effort == Some("persistent") {
+        crate::provider::multimodal::use_astra_responses(&mut selected.model.spec)?;
+    }
     let answer = ask(client, &selected, &input, &HashMap::new(), &[], effort).await?;
     if answer.text.trim() != nonce {
         return Err(Fault::upstream("provider did not return the probe marker"));
@@ -134,7 +138,9 @@ async fn run(
             "provider returned JSON when SSE was requested",
         ));
     }
-    Ok(if effort.is_some() {
+    Ok(if effort == Some("persistent") && selected.is_chatgpt() {
+        "accepted the input for Subwake local Persistent mode (no hosted clock)"
+    } else if effort.is_some() {
         "accepted the reasoning effort parameter and produced the marker"
     } else if key == "streaming" {
         "received a completed SSE response with the marker"

@@ -154,18 +154,27 @@ impl HistoryBudget {
     /// local provenance. Never split a tool exchange or guess from message text.
     pub fn hold_pending(&mut self, items: &mut Vec<Value>, count: usize) -> crate::error::Result<Vec<Value>> {
         let mut held = Vec::new();
-        if count > 0 && count <= self.protected
-            && let Some(start) = items.iter().enumerate().rev()
-                .filter(|(_, item)| item["_subwake_user"] == true)
-                .nth(count - 1).map(|(i, _)| i)
-            && items[start..].iter().all(|item| matches!(
-                item["role"].as_str(), Some("user" | "developer" | "system")
-            ))
-        {
+        // A supervisor may wake with a report alone, or receive a report
+        // before the next steer. Keep this unsampled reference outside the
+        // summary without counting it as a protected user instruction.
+        let tail = items.iter().rposition(|item| {
+            !matches!(item["role"].as_str(), Some("user" | "developer" | "system"))
+                || is_summary_message(item)
+        }).map_or(0, |index| index + 1);
+        let pending = &items[tail..];
+        let user = count.checked_sub(1).filter(|_| count <= self.protected).and_then(|index| {
+            pending.iter().enumerate().rev().filter(|(_, item)| item["_subwake_user"] == true)
+                .nth(index).map(|(index, _)| index)
+        });
+        let report = pending.iter().position(|item| item["_subwake_report"] == true);
+        if let Some(first) = user.into_iter().chain(report).min() {
+            let start = tail + first;
             let cost = framed_tokens(&items[start..]);
             check_fit(cost, self.tokens)?;
             self.tokens -= cost;
-            self.protected -= count;
+            if user.is_some() {
+                self.protected -= count;
+            }
             held = items.split_off(start);
             check_fit(self.required(items), self.tokens)?;
         }

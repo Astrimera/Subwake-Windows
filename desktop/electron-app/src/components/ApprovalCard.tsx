@@ -288,7 +288,7 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
   const usage = isUsagePause ? v1Detail.usage : undefined;
   const taskBudget = isUsagePause && v1Detail.task_budget ? v1Detail.budget : undefined;
   const guard = isUsagePause ? v1Detail.cache_guard : undefined;
-  const title = guard && v1Detail?.trigger === "cache_hit_rate" ? t("approval.cacheTitle")
+  const title = guard && (v1Detail?.trigger === "cache_hit_rate" || v1Detail?.trigger === "plan_cache_miss") ? t("approval.cacheTitle")
     : isUsagePause ? t("approval.usageTitle")
     : v1QuestionTitle || (isQuestionMode ? t("approval.titleQuestion") : t("approval.titleConfirm"));
   const headerMethodBadge = isUsagePause ? "" : isV1
@@ -333,7 +333,10 @@ export function ApprovalCard({ request, busy = false, onReply }: ApprovalCardPro
           {guard ? (
             <>
               <p className="cy-approval-reason">
-                {v1Detail?.trigger === "paused" ? t("approval.cacheWaiting") : t("approval.cacheReason", {
+                {v1Detail?.trigger === "paused" ? t("approval.cacheWaiting")
+                  : v1Detail?.trigger === "plan_cache_miss" ? t("approval.planCacheMiss", {
+                    samples: guard.samples, length: guard.avg_input.toLocaleString(locale),
+                  }) : t("approval.cacheReason", {
                   samples: guard.samples,
                   length: guard.avg_input.toLocaleString(locale),
                   rate: guardHitRate(guard, locale),

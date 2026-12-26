@@ -43,6 +43,7 @@ use tokio_util::sync::CancellationToken;
 
 #[cfg(test)]
 mod native_tests;
+mod history;
 mod reconnect;
 use reconnect::{NativeLogin, NativeReconnect};
 
@@ -214,6 +215,7 @@ impl QqBridge {
         let incoming = recent_incoming(store, 20).await?;
         let outgoing = recent_outgoing(store, 20).await?;
         let uncertain = uncertain_outgoing(store).await?;
+        let history_gaps = history::gap_count(store).await?;
         let watermark = state_get(store, "top_watermark_seq").await?;
         let last_active_user = state_get(store, "last_active_qq_user").await?;
         let effective_runtime = effective_napcat_dir(store, &cfg);
@@ -248,7 +250,9 @@ impl QqBridge {
             "running": running,
             "bound_port": bound_port,
             "event_endpoint": format!("http://127.0.0.1:{effective_port}/events"),
-            "last_error": last_error,
+            "last_error": last_error.or_else(|| (history_gaps > 0).then(|| {
+                format!("有 {history_gaps} 位联系人的 QQ 历史记录存在缺口，保留原恢复进度，将自动重试")
+            })),
             "probe": last_probe,
             "onebot_port_listening": onebot_port_listening,
             "napcat_pid": napcat_pid,
@@ -264,6 +268,7 @@ impl QqBridge {
                 "incoming": incoming.len(),
                 "outgoing": outgoing.len(),
                 "uncertain": uncertain.len(),
+                "history_gaps": history_gaps,
                 "bindings": chat_bindings.len(),
             },
             "recent_incoming": incoming,
@@ -2300,65 +2305,6 @@ impl QqBridge {
         Ok(summary)
     }
 
-    async fn reconcile_history(&self, service: Arc<Service>, cfg: &QqBridgeConfig) -> Result<()> {
-        let now_secs = now() / 1000;
-        let mut users: Vec<String> = cfg.allowed_users.clone();
-        for binding in list_chat_bindings(&service.store).await? {
-            if !users.iter().any(|u| u == &binding.qq_user) {
-                users.push(binding.qq_user);
-            }
-        }
-        for qq_user in &users {
-            let key = format!("recovery_since:{qq_user}");
-            let since: i64 = match state_get(&service.store, &key).await? {
-                Some(v) => v.parse::<i64>().unwrap_or(now_secs - 5),
-                None => {
-                    // First start: anchor at now - 5s so we never replay old historical chats.
-                    state_set(&service.store, &key, &(now_secs - 5).to_string()).await?;
-                    now_secs - 5
-                }
-            };
-            let Ok(mut messages) = self
-                .inner
-                .client
-                .get_friend_msg_history(&cfg.onebot_url, &cfg.onebot_token, qq_user, 40)
-                .await
-            else {
-                continue;
-            };
-            messages.sort_by_key(|event| event.get("time").and_then(Value::as_i64).unwrap_or(0));
-            let mut max_seen = since;
-            for mut event in messages {
-                let msg_time = event.get("time").and_then(Value::as_i64).unwrap_or(0);
-                if msg_time < since {
-                    let Some(mid) = json_id(event.get("message_id")) else {
-                        continue;
-                    };
-                    if !super::inbox::is_pending_legacy(&service.store, qq_user, &mid).await? {
-                        continue;
-                    }
-                }
-                if msg_time > max_seen {
-                    max_seen = msg_time;
-                }
-                if let Some(obj) = event.as_object_mut() {
-                    obj.entry("post_type".to_owned())
-                        .or_insert_with(|| json!("message"));
-                    obj.entry("message_type".to_owned())
-                        .or_insert_with(|| json!("private"));
-                    if !cfg.qq_account.is_empty() {
-                        obj.entry("self_id".to_owned())
-                            .or_insert_with(|| json!(cfg.qq_account));
-                    }
-                }
-                ingest_onebot_event(&service, cfg, event).await?;
-            }
-            if max_seen > since {
-                state_set(&service.store, &key, &max_seen.to_string()).await?;
-            }
-        }
-        Ok(())
-    }
 }
 
 #[derive(Default)]
@@ -2390,11 +2336,15 @@ async fn handle_event_http(
     let Ok(event) = serde_json::from_slice::<Value>(&body) else {
         return StatusCode::BAD_REQUEST;
     };
-    if let Err(err) = ingest_onebot_event(&service, &cfg, event).await {
-        tracing::warn!(%err, "qq-bridge failed to ingest OneBot event");
-        return StatusCode::INTERNAL_SERVER_ERROR;
+    match ingest_onebot_event(&service, &cfg, event).await {
+        Ok(super::groups::Intake::Deferred) => StatusCode::ACCEPTED,
+        Ok(_) => StatusCode::NO_CONTENT,
+        Err(err) if err.is_rate_limited() => StatusCode::TOO_MANY_REQUESTS,
+        Err(err) => {
+            tracing::warn!(%err, "qq-bridge failed to ingest OneBot event");
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
     }
-    StatusCode::NO_CONTENT
 }
 
 pub(super) async fn native_state_changed(service: &Arc<Service>, state: &Value, generation: u64) {
@@ -2509,7 +2459,7 @@ pub(super) async fn ingest_onebot_event(
     service: &Service,
     cfg: &QqBridgeConfig,
     event: Value,
-) -> Result<()> {
+) -> Result<super::groups::Intake> {
     let post_type = event.get("post_type").and_then(Value::as_str).unwrap_or("");
     let message_type = event
         .get("message_type")
@@ -2518,6 +2468,13 @@ pub(super) async fn ingest_onebot_event(
     if post_type == "message" && message_type == "group" {
         return super::groups::ingest(&service.store, cfg, &event).await;
     }
+    ingest_private_event(service, cfg, event).await?;
+    Ok(super::groups::Intake::Accepted)
+}
+
+async fn ingest_private_event(service: &Service, cfg: &QqBridgeConfig, event: Value) -> Result<()> {
+    let post_type = event["post_type"].as_str().unwrap_or("");
+    let message_type = event["message_type"].as_str().unwrap_or("");
     if post_type != "message" || message_type != "private" {
         return Ok(());
     }
@@ -2593,7 +2550,7 @@ async fn run_inbox(service: Arc<Service>) {
 async fn drain_inbox(service: &Arc<Service>) -> Result<bool> {
     let pending = super::inbox::pending(&service.store).await?;
     let mut drained = false;
-    for (key, user, raw) in pending {
+    for (key, user, original_target, raw) in pending {
         let cfg = load_config(&service.store).await?;
         if !cfg.enabled {
             return Ok(false);
@@ -2601,14 +2558,14 @@ async fn drain_inbox(service: &Arc<Service>) -> Result<bool> {
         let event: Value = serde_json::from_str(&raw)?;
         let account = json_id(event.get("self_id")).unwrap_or_default();
         let route = resolve_incoming_route(&service.store, &cfg, &user).await?;
-        if route.is_none()
+        if route.as_ref().map(IncomingRoute::chat_id) != Some(original_target.as_str())
             || (!cfg.qq_account.is_empty() && !account.is_empty() && cfg.qq_account != account)
         {
             super::inbox::finish_reply(
                 &service.store,
                 &key,
                 &user,
-                "top",
+                &original_target,
                 "chat",
                 "revoked",
                 None,

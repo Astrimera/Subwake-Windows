@@ -721,15 +721,18 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     format!("{prefix}...")
 }
 
-/// Extract explicit `$skill-name` and `[$skill-name](path)` mentions from user text
-/// and build verbatim Codex `role: "user"` `<skill>...</skill>` injection items!
-pub fn build_explicit_skill_injection_items(
+/// Resolve links and plain names independently for each message. A plugin
+/// link in a later steer must not mask a plain skill mention in an earlier one.
+fn explicit_skills<'a>(
     user_text: &str,
-    discovered: &DiscoveredSkills,
-) -> Vec<(String, Value)> {
+    discovered: &'a DiscoveredSkills,
+) -> Vec<&'a CodexSkill> {
+    if !user_text.contains('$') {
+        return Vec::new();
+    }
     let enabled_skills: Vec<&CodexSkill> =
         discovered.skills.iter().filter(|s| s.enabled).collect();
-    if enabled_skills.is_empty() || !user_text.contains('$') {
+    if enabled_skills.is_empty() {
         return Vec::new();
     }
 
@@ -793,28 +796,75 @@ pub fn build_explicit_skill_injection_items(
         }
     }
 
-    let mut out = Vec::new();
-    for skill in selected {
-        let Ok(bytes) = crate::files::workspace::read_scoped(&skill.root_dir, &skill.path_to_skills_md, MAX_SKILL_FILE_BYTES) else { continue; };
-        let Ok(contents) = std::str::from_utf8(&bytes) else {
-            continue;
+    selected
+}
+
+fn skill_item(skill: &CodexSkill) -> crate::error::Result<Value> {
+    let bytes = crate::files::workspace::read_scoped(
+        &skill.root_dir, &skill.path_to_skills_md, MAX_SKILL_FILE_BYTES,
+    )?;
+    let contents = std::str::from_utf8(&bytes)
+        .map_err(|_| crate::error::Fault::invalid("skill file is not UTF-8 text"))?;
+    let xml = format!(
+        "<skill>\n<name>{}</name>\n<path>{}</path>\n{}\n</skill>",
+        skill.name,
+        skill.discovery_path.display(),
+        contents.trim_end()
+    );
+    Ok(json!({
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": xml}],
+    }))
+}
+
+#[cfg(test)]
+fn build_explicit_skill_injection_items(
+    user_text: &str,
+    discovered: &DiscoveredSkills,
+) -> Vec<(String, Value)> {
+    explicit_skills(user_text, discovered).into_iter()
+        .filter_map(|skill| Some((skill.name.clone(), skill_item(skill).ok()?)))
+        .collect()
+}
+
+impl super::context::CodexContextState {
+    /// Read the complete applied batch independently of history pagination.
+    /// On a failed scoped read the same batch remains eligible for retry, even
+    /// when the message mirror has already caught up with the database.
+    pub(super) async fn inject_run_skills(
+        &mut self,
+        store: &crate::store::Store,
+        run: &crate::types::Run,
+        discovered: &DiscoveredSkills,
+    ) -> crate::error::Result<()> {
+        let messages: Vec<(i64, String)> = sqlx::query_as(
+            "SELECT seq,json_extract(item,'$.text') FROM messages
+             WHERE chat_id=? AND run_id IS ? AND seq>? AND seq<=?
+               AND json_valid(item) AND json_extract(item,'$.type')='user' ORDER BY seq",
+        )
+        .bind(&self.thread_id)
+        .bind(&run.id)
+        .bind(self.last_injected_user_seq)
+        .bind(self.synced_through_seq)
+        .fetch_all(&store.pool)
+        .await?;
+        let Some((last, _)) = messages.last() else {
+            return Ok(());
         };
-        let xml = format!(
-            "<skill>\n<name>{}</name>\n<path>{}</path>\n{}\n</skill>",
-            skill.name,
-            skill.discovery_path.display(),
-            contents.trim_end()
-        );
-        out.push((
-            skill.name.clone(),
-            json!({
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": xml}],
-            }),
-        ));
+        let mut seen = HashSet::new();
+        let mut items = Vec::new();
+        for (_, text) in &messages {
+            for skill in explicit_skills(text, discovered) {
+                if seen.insert(&skill.path_to_skills_md) {
+                    items.push(skill_item(skill)?);
+                }
+            }
+        }
+        self.items.extend(items);
+        self.last_injected_user_seq = *last;
+        Ok(())
     }
-    out
 }
 
 fn is_mention_char(b: u8) -> bool {
@@ -873,6 +923,63 @@ fn parse_mentions(text: &str) -> (Vec<(String, String)>, Vec<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn applied_steers_load_each_skill_once_and_retry_failed_batches() -> anyhow::Result<()> {
+        use crate::codex_mode::context::CodexContextState;
+        use crate::types::Input;
+
+        let (root, store, run) = crate::store::desktop_steer_fixture().await?;
+        let project = dunce::canonicalize(root.path())?.join("project");
+        let skills = project.join(".subwake/skills");
+        for name in ["alpha", "beta"] {
+            let folder = skills.join(name);
+            std::fs::create_dir_all(&folder)?;
+            std::fs::write(
+                folder.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: fixture\n---\n{name} body"),
+            )?;
+        }
+        let cfg = CodexConfig {
+            project_root: Some(project.clone()),
+            project_trusted: true,
+            subwake_home: root.path().join("empty"),
+            ..Default::default()
+        };
+        let discovered = discover_skills(Some(&project), &cfg, &[]);
+        assert_eq!(discovered.skills.len(), 2);
+        for (key, text) in [
+            ("first", "$alpha"),
+            ("second", "$beta"),
+            ("duplicate", "$beta"),
+            ("last", "also include the tests"),
+        ] {
+            store.steer(&run.id, key, Input {
+                text: text.into(), files: vec![], injected_prefix: None,
+            }).await?;
+        }
+        store.apply_inputs(&run).await?;
+        let page = store.message_range_asc(&run.chat_id, 0, i64::MAX, 64).await?;
+        let mut ctx = CodexContextState::new(run.chat_id.clone(), String::new());
+        ctx.sync_from_store_messages(&page, &HashMap::new(), "fixture", Default::default());
+        let before = ctx.items.clone();
+        let file = skills.join("beta/SKILL.md");
+        let contents = std::fs::read(&file)?;
+        std::fs::write(&file, [0xff])?;
+        assert!(ctx.inject_run_skills(&store, &run, &discovered).await.is_err());
+        assert_eq!(ctx.last_injected_user_seq, 0);
+        assert_eq!(ctx.items, before);
+        std::fs::write(&file, contents)?;
+        for _ in 0..2 {
+            ctx.inject_run_skills(&store, &run, &discovered).await?;
+        }
+        assert_eq!(ctx.last_injected_user_seq, page.last().unwrap().seq);
+        let injected = &ctx.items[before.len()..];
+        assert_eq!(injected.len(), 2);
+        assert!(injected[0]["content"][0]["text"].as_str().unwrap().contains("alpha body"));
+        assert!(injected[1]["content"][0]["text"].as_str().unwrap().contains("beta body"));
+        Ok(())
+    }
 
     #[test]
     fn project_skill_paths_and_reloads_are_bounded_by_the_selected_root() -> anyhow::Result<()> {

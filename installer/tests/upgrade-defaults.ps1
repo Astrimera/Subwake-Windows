@@ -82,9 +82,37 @@ try {
     if ($ProofDirectory) {
         $save.Invoke($wizard, [object[]]@([string](Join-Path $ProofDirectory 'restored.png')))
     }
+    $next = $wizard.Window.FindName('BtnInstall')
+    $choice = $wizard.Window.FindName('ChkCodex')
+    $next.RaiseEvent([System.Windows.RoutedEventArgs]::new([System.Windows.Controls.Button]::ClickEvent))
+    Assert-SetupValue $wizard.Window.FindName('PageCodex').Visibility 'Visible' 'consent page'
+    Assert-SetupValue $choice.IsChecked $false 'no grant on upgrade'
+    if ($ProofDirectory) {
+        $save.Invoke($wizard, [object[]]@([string](Join-Path $ProofDirectory 'consent.png')))
+    }
+    $choice.IsChecked = $true
+    $wizard.Window.FindName('BtnConsentBack').RaiseEvent([System.Windows.RoutedEventArgs]::new([System.Windows.Controls.Button]::ClickEvent))
+    $next.RaiseEvent([System.Windows.RoutedEventArgs]::new([System.Windows.Controls.Button]::ClickEvent))
+    Assert-SetupValue $choice.IsChecked $true 'back and next preserve selection'
     $wizard.Window.Close()
     $wizard = $null
     Assert-SetupValue ((Get-FileHash -LiteralPath $config,$profile,$db).Hash -join ',') $before 'cancel preserves files'
+    $writer = $assembly.GetType('InstallEngine', $true).GetMethod('WriteInstallAndCoordinatorConfigs', [Reflection.BindingFlags]'Static,NonPublic')
+    $writer.Invoke($null, [object[]]@([string]$folder,[string]$data,'Current name','zh-CN',[long]300,[long]250))
+    $silent = @('--silent', '--install-dir', $folder)
+    Assert-SetupValue (Read-SetupOptions $silent).CodexConsentAt 250 'same installation remembers grant'
+    Assert-SetupValue (Read-SetupOptions ($silent + @('--data-dir', $alternate))).CodexConsentAt 0 'data path change'
+    $saved = Get-Content -LiteralPath $config -Raw | ConvertFrom-Json
+    $saved.codex_consent_at = 301
+    [IO.File]::WriteAllText($config, ($saved | ConvertTo-Json), $encoding)
+    Assert-SetupValue (Read-SetupOptions $silent).CodexConsentAt 0 'invalid grant timestamp'
+    $saved.codex_consent_at = 250
+    $saved.codex_consent = 'unknown-version'
+    [IO.File]::WriteAllText($config, ($saved | ConvertTo-Json), $encoding)
+    Assert-SetupValue (Read-SetupOptions $silent).CodexConsentAt 0 'unknown grant version'
+    $writer.Invoke($null, [object[]]@([string]$folder,[string]$data,'Current name','zh-CN',[long]400,[long]0))
+    Assert-SetupValue (Read-SetupOptions $silent).CodexConsentAt 0 'opt out'
+    Write-Output 'PASS voluntary session routing, upgrade, cancellation, path change and opt out'
     Write-Output 'PASS setup parsing, custom directory selection, language, name, database detection, restore, overrides and cancel'
 } finally {
     if ($null -ne $wizard) { $wizard.Window.Close() }

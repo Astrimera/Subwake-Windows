@@ -10,6 +10,7 @@ import type {
   NativeThread,
   SessionSummary,
   StatusTone,
+  V1AcpWorker,
 } from "../types/protocol";
 
 // Translate only known Subwake messages. Preserve upstream and custom provider details verbatim.
@@ -148,6 +149,7 @@ export interface ProjectGroup {
 export interface SidebarGroups {
   global: SessionSummary | null;
   pinned: SessionSummary[];
+  cli: SessionSummary[];
   projects: ProjectGroup[];
   loose: SessionSummary[];
 }
@@ -156,34 +158,38 @@ export function groupSessions(
   sessions: SessionSummary[],
   registeredProjects: LocalProject[],
   looseRoots: string[],
-  query: string
+  query: string,
+  cliWorkers?: ReadonlyMap<string, V1AcpWorker>,
+  projectActivityById?: Record<string, { managerSessionId?: string | null }>
 ): SidebarGroups {
   const q = query.trim().toLowerCase();
   const looseKeys = new Set(looseRoots.map(normalizePath).filter(Boolean));
   let globalSession: SessionSummary | null = null;
-  const regular: SessionSummary[] = [];
+  const regular = new Map<string, SessionSummary>();
 
   for (const s of sessions) {
     if (s.scope === "global") {
       globalSession = s;
-    } else {
-      regular.push(s);
+    } else if (!regular.get(s.id)?.pinned) {
+      regular.set(s.id, s);
     }
   }
 
-  regular.sort((a, b) => (b.updated || b.created) - (a.updated || a.created));
-
-  const filtered = q
-    ? regular.filter((s) => (s.title + " " + s.cwd).toLowerCase().includes(q))
-    : regular;
-
   const pinned: SessionSummary[] = [];
+  const cli: SessionSummary[] = [];
   const loose: SessionSummary[] = [];
   const nonPinnedProjectChats: SessionSummary[] = [];
 
-  for (const s of filtered) {
+  const sorted = [...regular.values()].sort((a, b) => (b.updated || b.created) - (a.updated || a.created));
+  for (const s of sorted) {
+    if (q) {
+      const worker = s.acp_worker_id ? cliWorkers?.get(s.acp_worker_id) : undefined;
+      if (![s.title, s.cwd, worker?.name, worker?.kind].join(" ").toLowerCase().includes(q)) continue;
+    }
     if (s.pinned) {
       pinned.push(s);
+    } else if (s.acp_worker_id && !(s.project_id && projectActivityById?.[s.project_id]?.managerSessionId === s.id)) {
+      cli.push(s);
     } else if ((!s.project_id && (s.chat_kind === "standalone" || !s.cwd?.trim())) ||
       looseKeys.has(normalizePath(s.cwd))) {
       // V1 standalone chats have no project root. A shared empty "dir:" group
@@ -265,7 +271,7 @@ export function groupSessions(
     return a.label.localeCompare(b.label);
   });
 
-  return { global: globalSession, pinned, projects, loose };
+  return { global: globalSession, pinned, cli, projects, loose };
 }
 
 export function mergeCoordinatorState(

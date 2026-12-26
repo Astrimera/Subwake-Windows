@@ -1,4 +1,5 @@
 use super::{
+    Dispatch,
     overlay::CursorOverlay,
     trajectory::{self, Bounds, PathOptions},
     windows::Window,
@@ -27,6 +28,7 @@ pub(super) struct PointerCtx<'a> {
     pub target_rect: Option<(i32, i32, i32, i32)>,
     pub humanize: bool,
     pub overlay: Option<&'a CursorOverlay>,
+    pub dispatch: &'a Dispatch<'a>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -86,11 +88,12 @@ fn compute_angle(from: (i32, i32), to: (i32, i32)) -> Option<f64> {
     (dx.hypot(dy) > 4.0).then(|| dy.atan2(dx))
 }
 
-fn sleep_until_deadline(t0: Instant, scheduled_ms: u64) {
+fn sleep_until_deadline(t0: Instant, scheduled_ms: u64, dispatch: &Dispatch<'_>) -> Result<()> {
     let elapsed_ms = t0.elapsed().as_millis() as u64;
     if scheduled_ms > elapsed_ms + 1 {
-        std::thread::sleep(Duration::from_millis(scheduled_ms - elapsed_ms));
+        dispatch.wait(Duration::from_millis(scheduled_ms - elapsed_ms))?;
     }
+    Ok(())
 }
 
 struct ThreadDpiGuard {
@@ -232,17 +235,21 @@ fn build_key_lparam(key: VIRTUAL_KEY, is_up: bool, alt_down: bool) -> LPARAM {
 /// Waits `settle_ms` before restoring the user's previous cursor position and
 /// foreground window so async `SendInput` events are fully dequeued by the target
 /// window (especially Chromium/Electron/WinUI) instead of leaking or dropping.
-pub(super) struct FocusGuard {
+pub(super) struct FocusGuard<'a> {
+    dispatch: &'a Dispatch<'a>,
     prev_fg: HWND,
     prev_cursor: Option<POINT>,
     active: bool,
     settle_ms: u64,
 }
 
-impl FocusGuard {
-    pub(super) fn capture_with_settle(enabled: bool, target: HWND, settle_ms: u64) -> Self {
+impl<'a> FocusGuard<'a> {
+    pub(super) fn capture_with_settle(
+        enabled: bool, target: HWND, settle_ms: u64, dispatch: &'a Dispatch<'a>,
+    ) -> Self {
         if !enabled {
             return Self {
+                dispatch,
                 prev_fg: HWND::default(),
                 prev_cursor: None,
                 active: false,
@@ -258,6 +265,7 @@ impl FocusGuard {
             None
         };
         Self {
+            dispatch,
             prev_fg,
             prev_cursor,
             active,
@@ -266,10 +274,12 @@ impl FocusGuard {
     }
 }
 
-impl Drop for FocusGuard {
+impl Drop for FocusGuard<'_> {
     fn drop(&mut self) {
-        if (self.active || self.prev_cursor.is_some()) && self.settle_ms > 0 {
-            std::thread::sleep(Duration::from_millis(self.settle_ms));
+        // Once paused the user owns focus and the cursor. Only key/button releases
+        // may still be sent by the inner guards.
+        if !self.active || self.dispatch.wait(Duration::from_millis(self.settle_ms)).is_err() {
+            return;
         }
         if let Some(pt) = self.prev_cursor {
             unsafe {
@@ -483,15 +493,53 @@ pub(super) fn resolve_keyboard_target(window: &Window, preferred: Option<HWND>) 
 // Tier-2 Universal Zero-Focus Background Input (PostMessageW, NO cursor/focus)
 // ============================================================================
 
+/// Only arm after a successful down message. Releases must still run when the
+/// policy check fails, including after a partial chord or a failed drag.
+struct PostedReleases<F: FnMut(WPARAM, LPARAM) -> Result<()>> {
+    held: Vec<(WPARAM, LPARAM)>,
+    post: F,
+}
+
+impl<F: FnMut(WPARAM, LPARAM) -> Result<()>> PostedReleases<F> {
+    fn release(&mut self) -> Result<()> {
+        while let Some(&(wp, lp)) = self.held.last() {
+            (self.post)(wp, lp)?;
+            self.held.pop();
+        }
+        Ok(())
+    }
+}
+
+impl<F: FnMut(WPARAM, LPARAM) -> Result<()>> Drop for PostedReleases<F> {
+    fn drop(&mut self) {
+        for (wp, lp) in self.held.drain(..).rev() {
+            let _ = (self.post)(wp, lp);
+        }
+    }
+}
+
+fn posted_releases(
+    target: HWND,
+    up: u32,
+) -> PostedReleases<impl FnMut(WPARAM, LPARAM) -> Result<()>> {
+    PostedReleases {
+        held: Vec::new(),
+        post: move |wp, lp| {
+            unsafe { PostMessageW(Some(target), up, wp, lp)? };
+            Ok(())
+        },
+    }
+}
+
 fn bg_move_along_path(
     window: &Window,
     target: HWND,
     from: (i32, i32),
     to: (i32, i32),
-    drag_mode: bool,
-    wparam_flags: usize,
+    mut drag_release: Option<&mut LPARAM>,
     ctx: &PointerCtx<'_>,
 ) -> Result<(i32, i32)> {
+    let drag_mode = drag_release.is_some();
     let bounds = window_bounds(window);
     let path = trajectory::build_human_mouse_path(PathOptions {
         from,
@@ -510,13 +558,12 @@ fn bg_move_along_path(
     let total = path.len();
     for (i, pt) in path.iter().enumerate() {
         let client_pt = physical_to_client(target, (pt.x, pt.y));
-        unsafe {
-            PostMessageW(
-                Some(target),
-                WM_MOUSEMOVE,
-                WPARAM(wparam_flags),
-                make_lparam(client_pt.x, client_pt.y),
-            )?;
+        let lp = make_lparam(client_pt.x, client_pt.y);
+        let flags = if drag_mode { MK_LBUTTON_U } else { 0 };
+        ctx.dispatch.check()?;
+        unsafe { PostMessageW(Some(target), WM_MOUSEMOVE, WPARAM(flags), lp)? };
+        if let Some(release) = drag_release.as_deref_mut() {
+            *release = lp;
         }
         if let Some(overlay) = ctx.overlay
             && (i == 0 || i + 3 >= total || last_overlay.elapsed() >= Duration::from_millis(12))
@@ -526,7 +573,7 @@ fn bg_move_along_path(
         }
         if pt.delay_ms > 0 {
             scheduled_ms += pt.delay_ms;
-            sleep_until_deadline(t0, scheduled_ms);
+            sleep_until_deadline(t0, scheduled_ms, ctx.dispatch)?;
         }
     }
     let last = path.last().map(|p| (p.x, p.y)).unwrap_or(to);
@@ -542,7 +589,7 @@ pub(super) fn bg_hover(
     ensure_injectable(window)?;
     let (target, _, _) = resolve_point_target(window.hwnd, preferred, screen_pt);
     let from = ctx.from.unwrap_or_else(|| default_bg_start(window, screen_pt));
-    let end_pt = bg_move_along_path(window, target, from, screen_pt, false, 0, ctx)?;
+    let end_pt = bg_move_along_path(window, target, from, screen_pt, None, ctx)?;
     Ok(PointerOutcome {
         hwnd: target,
         end_pt,
@@ -561,7 +608,7 @@ pub(super) fn bg_click(
     ensure_injectable(window)?;
     let (target, _, _) = resolve_point_target(window.hwnd, preferred, screen_pt);
     let from = ctx.from.unwrap_or_else(|| default_bg_start(window, screen_pt));
-    let mut cur_pt = bg_move_along_path(window, target, from, screen_pt, false, 0, ctx)?;
+    let mut cur_pt = bg_move_along_path(window, target, from, screen_pt, None, ctx)?;
 
     let (down_msg, up_msg, dbl_msg, mk_flag) = match button {
         Button::Left => (WM_LBUTTONDOWN, WM_LBUTTONUP, WM_LBUTTONDBLCLK, MK_LBUTTON_U),
@@ -592,8 +639,9 @@ pub(super) fn bg_click(
     };
 
     if timings.pre_click_ms > 0 {
-        std::thread::sleep(Duration::from_millis(timings.pre_click_ms));
+        ctx.dispatch.wait(Duration::from_millis(timings.pre_click_ms))?;
     }
+    let mut releases = posted_releases(target, up_msg);
     unsafe {
         for (i, press) in timings.presses.iter().enumerate() {
             let down_c = physical_to_client(target, cur_pt);
@@ -602,7 +650,10 @@ pub(super) fn bg_click(
             } else {
                 down_msg
             };
-            PostMessageW(Some(target), msg, WPARAM(mk_flag), make_lparam(down_c.x, down_c.y))?;
+            let down_lp = make_lparam(down_c.x, down_c.y);
+            ctx.dispatch.check()?;
+            PostMessageW(Some(target), msg, WPARAM(mk_flag), down_lp)?;
+            releases.held.push((WPARAM(0), down_lp));
 
             let mut release_pt = cur_pt;
             if ctx.humanize
@@ -614,28 +665,25 @@ pub(super) fn bg_click(
                 )
             {
                 let first_half = (press.hold_ms * 55 / 100).max(12);
-                std::thread::sleep(Duration::from_millis(first_half));
+                ctx.dispatch.wait(Duration::from_millis(first_half))?;
                 let slip_c = physical_to_client(target, slipped);
-                let _ = PostMessageW(
-                    Some(target),
-                    WM_MOUSEMOVE,
-                    WPARAM(mk_flag),
-                    make_lparam(slip_c.x, slip_c.y),
-                );
+                ctx.dispatch.check()?;
+                let slip_lp = make_lparam(slip_c.x, slip_c.y);
+                PostMessageW(Some(target), WM_MOUSEMOVE, WPARAM(mk_flag), slip_lp)?;
+                releases.held[0].1 = slip_lp;
                 if let Some(overlay) = ctx.overlay {
                     overlay.show_at(slipped.0, slipped.1);
                 }
                 release_pt = slipped;
-                std::thread::sleep(Duration::from_millis(press.hold_ms.saturating_sub(first_half).max(10)));
+                ctx.dispatch.wait(Duration::from_millis(press.hold_ms.saturating_sub(first_half).max(10)))?;
             } else {
-                std::thread::sleep(Duration::from_millis(press.hold_ms));
+                ctx.dispatch.wait(Duration::from_millis(press.hold_ms))?;
             }
 
-            let up_c = physical_to_client(target, release_pt);
-            PostMessageW(Some(target), up_msg, WPARAM(0), make_lparam(up_c.x, up_c.y))?;
+            releases.release()?;
             cur_pt = release_pt;
             if press.after_ms > 0 {
-                std::thread::sleep(Duration::from_millis(press.after_ms));
+                ctx.dispatch.wait(Duration::from_millis(press.after_ms))?;
             }
         }
     }
@@ -657,28 +705,25 @@ pub(super) fn bg_drag(
     let approach_from = ctx
         .from
         .unwrap_or_else(|| default_bg_start(window, from_screen));
-    let _ = bg_move_along_path(window, target, approach_from, from_screen, false, 0, ctx)?;
+    let _ = bg_move_along_path(window, target, approach_from, from_screen, None, ctx)?;
     if ctx.humanize {
-        std::thread::sleep(Duration::from_millis(trajectory::sample_drag_pause_ms(
+        ctx.dispatch.wait(Duration::from_millis(trajectory::sample_drag_pause_ms(
             48.0, 22.0, 115.0, None,
-        )));
+        )))?;
     } else {
-        std::thread::sleep(Duration::from_millis(10));
+        ctx.dispatch.wait(Duration::from_millis(10))?;
     }
 
     let start_c = physical_to_client(target, from_screen);
-    unsafe {
-        PostMessageW(
-            Some(target),
-            WM_LBUTTONDOWN,
-            WPARAM(MK_LBUTTON_U),
-            make_lparam(start_c.x, start_c.y),
-        )?;
-    }
+    let mut releases = posted_releases(target, WM_LBUTTONUP);
+    let start_lp = make_lparam(start_c.x, start_c.y);
+    ctx.dispatch.check()?;
+    unsafe { PostMessageW(Some(target), WM_LBUTTONDOWN, WPARAM(MK_LBUTTON_U), start_lp)? };
+    releases.held.push((WPARAM(0), start_lp));
     if ctx.humanize {
-        std::thread::sleep(Duration::from_millis(trajectory::sample_drag_pause_ms(
+        ctx.dispatch.wait(Duration::from_millis(trajectory::sample_drag_pause_ms(
             78.0, 40.0, 150.0, None,
-        )));
+        )))?;
     }
 
     let drag_ctx = PointerCtx {
@@ -687,28 +732,25 @@ pub(super) fn bg_drag(
         target_rect: None,
         humanize: ctx.humanize,
         overlay: ctx.overlay,
+        dispatch: ctx.dispatch,
     };
     let end_pt = bg_move_along_path(
         window,
         target,
         from_screen,
         to_screen,
-        true,
-        MK_LBUTTON_U,
+        Some(&mut releases.held[0].1),
         &drag_ctx,
     )?;
 
     if ctx.humanize {
-        std::thread::sleep(Duration::from_millis(trajectory::sample_drag_pause_ms(
+        ctx.dispatch.wait(Duration::from_millis(trajectory::sample_drag_pause_ms(
             62.0, 28.0, 130.0, None,
-        )));
+        )))?;
     } else {
-        std::thread::sleep(Duration::from_millis(12));
+        ctx.dispatch.wait(Duration::from_millis(12))?;
     }
-    let end_c = physical_to_client(target, end_pt);
-    unsafe {
-        PostMessageW(Some(target), WM_LBUTTONUP, WPARAM(0), make_lparam(end_c.x, end_c.y))?;
-    }
+    releases.release()?;
     Ok(PointerOutcome {
         hwnd: target,
         end_pt,
@@ -732,7 +774,7 @@ pub(super) fn bg_scroll(
     );
     let (target, _, _) = resolve_point_target(window.hwnd, None, screen_pt);
     let from = ctx.from.unwrap_or_else(|| default_bg_start(window, screen_pt));
-    let end_pt = bg_move_along_path(window, target, from, screen_pt, false, 0, ctx)?;
+    let end_pt = bg_move_along_path(window, target, from, screen_pt, None, ctx)?;
     // Win32 spec: WM_MOUSEWHEEL / WM_MOUSEHWHEEL lParam uses SCREEN coordinates in target's DPI space.
     let log_pt = physical_to_window_screen(target, end_pt);
     let lp = make_lparam(log_pt.x, log_pt.y);
@@ -742,9 +784,11 @@ pub(super) fn bg_scroll(
     unsafe {
         for chunk in chunks {
             if chunk.delta_y != 0 {
+                ctx.dispatch.check()?;
                 PostMessageW(Some(target), WM_MOUSEWHEEL, make_wheel_wparam(-chunk.delta_y), lp)?;
             }
             if chunk.delta_x != 0 {
+                ctx.dispatch.check()?;
                 PostMessageW(
                     Some(target),
                     WM_MOUSEHWHEEL,
@@ -754,7 +798,7 @@ pub(super) fn bg_scroll(
             }
             if chunk.delay_ms > 0 {
                 scheduled_ms += chunk.delay_ms;
-                sleep_until_deadline(t0, scheduled_ms);
+                sleep_until_deadline(t0, scheduled_ms, ctx.dispatch)?;
             }
         }
     }
@@ -769,6 +813,7 @@ pub(super) fn bg_type_text(
     window: &Window,
     preferred: Option<HWND>,
     text: &str,
+    dispatch: &Dispatch<'_>,
 ) -> Result<HWND> {
     ensure_injectable(window)?;
     ensure!(
@@ -778,42 +823,25 @@ pub(super) fn bg_type_text(
     let target = resolve_keyboard_target(window, preferred);
     let normalized = text.replace("\r\n", "\n");
     let mut posted = 0usize;
+    let mut releases = posted_releases(target, WM_KEYUP);
     unsafe {
         for unit in normalized.encode_utf16() {
-            if unit == b'\n' as u16 {
-                // Send WM_KEYDOWN/WM_KEYUP without a duplicate manual WM_CHAR (TranslateMessage
-                // already synthesizes WM_CHAR from WM_KEYDOWN in Win32/Qt/Chromium message loops).
-                PostMessageW(
-                    Some(target),
-                    WM_KEYDOWN,
-                    WPARAM(VK_RETURN.0 as usize),
-                    build_key_lparam(VK_RETURN, false, false),
-                )?;
-                PostMessageW(
-                    Some(target),
-                    WM_KEYUP,
-                    WPARAM(VK_RETURN.0 as usize),
-                    build_key_lparam(VK_RETURN, true, false),
-                )?;
-            } else if unit == b'\t' as u16 {
-                PostMessageW(
-                    Some(target),
-                    WM_KEYDOWN,
-                    WPARAM(VK_TAB.0 as usize),
-                    build_key_lparam(VK_TAB, false, false),
-                )?;
-                PostMessageW(
-                    Some(target),
-                    WM_KEYUP,
-                    WPARAM(VK_TAB.0 as usize),
-                    build_key_lparam(VK_TAB, true, false),
-                )?;
+            if posted % 32 == 0 {
+                dispatch.check()?;
+            }
+            if unit == b'\n' as u16 || unit == b'\t' as u16 {
+                // TranslateMessage already synthesizes WM_CHAR for these keys.
+                let key = if unit == b'\n' as u16 { VK_RETURN } else { VK_TAB };
+                let wp = WPARAM(key.0 as usize);
+                PostMessageW(Some(target), WM_KEYDOWN, wp, build_key_lparam(key, false, false))?;
+                releases.held.push((wp, build_key_lparam(key, true, false)));
+                releases.release()?;
             } else {
                 PostMessageW(Some(target), WM_CHAR, WPARAM(unit as usize), LPARAM(1))?;
             }
             posted += 1;
             if posted % 32 == 0 {
-                std::thread::sleep(Duration::from_millis(6));
+                dispatch.wait(Duration::from_millis(6))?;
             }
         }
     }
@@ -824,6 +852,7 @@ pub(super) fn bg_press_key(
     window: &Window,
     preferred: Option<HWND>,
     chord: &str,
+    dispatch: &Dispatch<'_>,
 ) -> Result<HWND> {
     ensure_injectable(window)?;
     let names: Vec<_> = chord.split('+').map(str::trim).collect();
@@ -847,25 +876,15 @@ pub(super) fn bg_press_key(
     let down_msg = if has_alt { WM_SYSKEYDOWN } else { WM_KEYDOWN };
     let up_msg = if has_alt { WM_SYSKEYUP } else { WM_KEYUP };
 
-    unsafe {
-        for key in &keys {
-            PostMessageW(
-                Some(target),
-                down_msg,
-                WPARAM(key.0 as usize),
-                build_key_lparam(*key, false, has_alt),
-            )?;
-        }
-        std::thread::sleep(Duration::from_millis(12));
-        for key in keys.iter().rev() {
-            PostMessageW(
-                Some(target),
-                up_msg,
-                WPARAM(key.0 as usize),
-                build_key_lparam(*key, true, has_alt),
-            )?;
-        }
+    let mut releases = posted_releases(target, up_msg);
+    for key in keys {
+        let wp = WPARAM(key.0 as usize);
+        dispatch.check()?;
+        unsafe { PostMessageW(Some(target), down_msg, wp, build_key_lparam(key, false, has_alt))? };
+        releases.held.push((wp, build_key_lparam(key, true, has_alt)));
     }
+    dispatch.wait(Duration::from_millis(12))?;
+    releases.release()?;
     Ok(target)
 }
 
@@ -911,11 +930,17 @@ impl KeyReleaseGuard {
     fn new() -> Self {
         Self { held: Vec::new() }
     }
-    fn push_all(&mut self, keys: &[VIRTUAL_KEY]) {
-        self.held.extend_from_slice(keys);
+    fn press(&mut self, dispatch: &Dispatch<'_>, window: &Window, keys: &[VIRTUAL_KEY]) -> Result<()> {
+        let events: Vec<_> = keys.iter().map(|k| key_event(*k, false)).collect();
+        send_tracked(dispatch, window, &events, |count| {
+            self.held.extend_from_slice(&keys[..count]);
+        })
     }
-    fn remove_all(&mut self, keys: &[VIRTUAL_KEY]) {
-        self.held.retain(|k| !keys.contains(k));
+    fn release(&mut self, dispatch: &Dispatch<'_>, window: &Window, keys: &[VIRTUAL_KEY]) -> Result<()> {
+        let events: Vec<_> = keys.iter().rev().map(|k| key_event(*k, true)).collect();
+        send_tracked(dispatch, window, &events, |count| {
+            self.held.truncate(self.held.len() - count);
+        })
     }
 }
 
@@ -930,7 +955,8 @@ impl Drop for KeyReleaseGuard {
     }
 }
 
-pub(super) fn activate(window: &Window) -> Result<()> {
+pub(super) fn activate(window: &Window, dispatch: &Dispatch<'_>) -> Result<()> {
+    dispatch.check()?;
     unsafe {
         if window.minimized || IsIconic(window.hwnd).as_bool() {
             let _ = ShowWindowAsync(window.hwnd, SW_RESTORE);
@@ -938,13 +964,15 @@ pub(super) fn activate(window: &Window) -> Result<()> {
                 if !IsIconic(window.hwnd).as_bool() {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                dispatch.wait(Duration::from_millis(20))?;
             }
         }
         if owns(window.hwnd, GetForegroundWindow()) {
             return Ok(());
         }
+        dispatch.check()?;
         if !SetForegroundWindow(window.hwnd).as_bool() {
+            dispatch.check()?;
             let foreground_thread = GetWindowThreadProcessId(GetForegroundWindow(), None);
             let current = GetCurrentThreadId();
             let attached = foreground_thread != 0
@@ -960,7 +988,7 @@ pub(super) fn activate(window: &Window) -> Result<()> {
             if owns(window.hwnd, GetForegroundWindow()) {
                 return Ok(());
             }
-            std::thread::sleep(Duration::from_millis(20));
+            dispatch.wait(Duration::from_millis(20))?;
         }
     }
     bail!("Windows did not activate the selected window")
@@ -1039,12 +1067,24 @@ fn keyboard(key: VIRTUAL_KEY, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     }
 }
 
-fn send(window: &Window, events: &[INPUT]) -> Result<()> {
+fn send(dispatch: &Dispatch<'_>, window: &Window, events: &[INPUT]) -> Result<()> {
+    send_tracked(dispatch, window, events, |_| {})
+}
+
+fn send_tracked(
+    dispatch: &Dispatch<'_>,
+    window: &Window,
+    events: &[INPUT],
+    delivered: impl FnOnce(usize),
+) -> Result<()> {
+    dispatch.check()?;
     ensure!(
         owns(window.hwnd, unsafe { GetForegroundWindow() }),
         "the selected window lost focus; observe it again"
     );
     let applied = unsafe { SendInput(events, std::mem::size_of::<INPUT>() as i32) } as usize;
+    // A partial SendInput can leave a prefix of keys held. Track it before returning an error.
+    delivered(applied);
     ensure!(
         applied == events.len(),
         "Windows delivered {applied} of {} input events",
@@ -1104,7 +1144,7 @@ fn fg_move_along_path(
         if i > 0 {
             verify_user_did_not_move_cursor(last_sent)?;
         }
-        send(window, &[virtual_desktop_move(pt.x, pt.y)?])?;
+        send(ctx.dispatch, window, &[virtual_desktop_move(pt.x, pt.y)?])?;
         last_sent = (pt.x, pt.y);
         if let Some(overlay) = ctx.overlay
             && (i == 0 || i + 3 >= total || last_overlay.elapsed() >= Duration::from_millis(12))
@@ -1114,7 +1154,7 @@ fn fg_move_along_path(
         }
         if pt.delay_ms > 0 {
             scheduled_ms += pt.delay_ms;
-            sleep_until_deadline(t0, scheduled_ms);
+            sleep_until_deadline(t0, scheduled_ms, ctx.dispatch)?;
         }
     }
     Ok(path.last().map(|p| (p.x, p.y)).unwrap_or(to))
@@ -1128,8 +1168,8 @@ pub(super) fn hover(
 ) -> Result<PointerOutcome> {
     ensure_injectable(window)?;
     // Tooltips and hover menus typically require ~100ms dwell before focus returns.
-    let _guard = FocusGuard::capture_with_settle(restore_focus, window.hwnd, 120);
-    activate(window)?;
+    let _guard = FocusGuard::capture_with_settle(restore_focus, window.hwnd, 120, ctx.dispatch);
+    activate(window, ctx.dispatch)?;
     let _ = at(window, point)?;
     let from = current_cursor_pos()
         .or(ctx.from)
@@ -1151,8 +1191,8 @@ pub(super) fn click(
     ctx: &PointerCtx<'_>,
 ) -> Result<PointerOutcome> {
     ensure_injectable(window)?;
-    let _guard = FocusGuard::capture_with_settle(restore_focus, window.hwnd, 55);
-    activate(window)?;
+    let _guard = FocusGuard::capture_with_settle(restore_focus, window.hwnd, 55, ctx.dispatch);
+    activate(window, ctx.dispatch)?;
     let _ = at(window, point)?;
     let from = current_cursor_pos()
         .or(ctx.from)
@@ -1184,14 +1224,14 @@ pub(super) fn click(
         }
     };
     if timings.pre_click_ms > 0 {
-        std::thread::sleep(Duration::from_millis(timings.pre_click_ms));
+        ctx.dispatch.wait(Duration::from_millis(timings.pre_click_ms))?;
     }
     for press in &timings.presses {
         // Re-verify target hit-test AND user mouse position immediately before pressing,
         // and send move + down atomically so the press can never land on another window.
         verify_user_did_not_move_cursor(cur_pt)?;
         let move_ev = at(window, cur_pt)?;
-        send(window, &[move_ev, pointer(down, 0, 0, 0)])?;
+        send(ctx.dispatch, window, &[move_ev, pointer(down, 0, 0, 0)])?;
         let mut release_guard = ButtonReleaseGuard::arm(up);
         if ctx.humanize
             && let Some(slipped) = safe_slip_point(
@@ -1202,20 +1242,20 @@ pub(super) fn click(
             )
         {
             let first_half = (press.hold_ms * 55 / 100).max(12);
-            std::thread::sleep(Duration::from_millis(first_half));
+            ctx.dispatch.wait(Duration::from_millis(first_half))?;
             if let Ok(slip_ev) = virtual_desktop_move(slipped.0, slipped.1) {
-                let _ = send(window, &[slip_ev]);
+                let _ = send(ctx.dispatch, window, &[slip_ev]);
                 if let Some(overlay) = ctx.overlay {
                     overlay.show_at(slipped.0, slipped.1);
                 }
                 cur_pt = slipped;
             }
-            std::thread::sleep(Duration::from_millis(press.hold_ms.saturating_sub(first_half).max(10)));
+            ctx.dispatch.wait(Duration::from_millis(press.hold_ms.saturating_sub(first_half).max(10)))?;
         } else {
-            std::thread::sleep(Duration::from_millis(press.hold_ms));
+            ctx.dispatch.wait(Duration::from_millis(press.hold_ms))?;
         }
         // Always release the button unconditionally (via raw SendInput if focus changed on press).
-        if send(window, &[pointer(up, 0, 0, 0)]).is_ok() {
+        if send(ctx.dispatch, window, &[pointer(up, 0, 0, 0)]).is_ok() {
             release_guard.disarm();
         } else {
             drop(release_guard);
@@ -1226,7 +1266,7 @@ pub(super) fn click(
             break;
         }
         if press.after_ms > 0 {
-            std::thread::sleep(Duration::from_millis(press.after_ms));
+            ctx.dispatch.wait(Duration::from_millis(press.after_ms))?;
         }
     }
     Ok(PointerOutcome {
@@ -1244,8 +1284,8 @@ pub(super) fn drag(
     ctx: &PointerCtx<'_>,
 ) -> Result<PointerOutcome> {
     ensure_injectable(window)?;
-    let _guard = FocusGuard::capture_with_settle(restore_focus, window.hwnd, 55);
-    activate(window)?;
+    let _guard = FocusGuard::capture_with_settle(restore_focus, window.hwnd, 55, ctx.dispatch);
+    activate(window, ctx.dispatch)?;
     let _ = at(window, from)?;
     let _ = at(window, to)?;
     let approach_from = current_cursor_pos()
@@ -1253,18 +1293,18 @@ pub(super) fn drag(
         .unwrap_or_else(|| default_bg_start(window, from));
     let _ = fg_move_along_path(window, approach_from, from, false, ctx)?;
     if ctx.humanize {
-        std::thread::sleep(Duration::from_millis(trajectory::sample_drag_pause_ms(
+        ctx.dispatch.wait(Duration::from_millis(trajectory::sample_drag_pause_ms(
             48.0, 22.0, 115.0, None,
-        )));
+        )))?;
     }
     verify_user_did_not_move_cursor(from)?;
     let start_move = at(window, from)?;
-    send(window, &[start_move, pointer(MOUSEEVENTF_LEFTDOWN, 0, 0, 0)])?;
+    send(ctx.dispatch, window, &[start_move, pointer(MOUSEEVENTF_LEFTDOWN, 0, 0, 0)])?;
     let mut release_guard = ButtonReleaseGuard::arm(MOUSEEVENTF_LEFTUP);
     if ctx.humanize {
-        std::thread::sleep(Duration::from_millis(trajectory::sample_drag_pause_ms(
+        ctx.dispatch.wait(Duration::from_millis(trajectory::sample_drag_pause_ms(
             78.0, 40.0, 150.0, None,
-        )));
+        )))?;
     }
     let drag_ctx = PointerCtx {
         from: Some(from),
@@ -1272,16 +1312,17 @@ pub(super) fn drag(
         target_rect: None,
         humanize: ctx.humanize,
         overlay: ctx.overlay,
+        dispatch: ctx.dispatch,
     };
     let end_pt = fg_move_along_path(window, from, to, true, &drag_ctx)?;
     if ctx.humanize {
-        std::thread::sleep(Duration::from_millis(trajectory::sample_drag_pause_ms(
+        ctx.dispatch.wait(Duration::from_millis(trajectory::sample_drag_pause_ms(
             62.0, 28.0, 130.0, None,
-        )));
+        )))?;
     } else {
-        std::thread::sleep(Duration::from_millis(10));
+        ctx.dispatch.wait(Duration::from_millis(10))?;
     }
-    if send(window, &[pointer(MOUSEEVENTF_LEFTUP, 0, 0, 0)]).is_ok() {
+    if send(ctx.dispatch, window, &[pointer(MOUSEEVENTF_LEFTUP, 0, 0, 0)]).is_ok() {
         release_guard.disarm();
     } else {
         drop(release_guard);
@@ -1306,8 +1347,8 @@ pub(super) fn scroll(
         (-50..=50).contains(&x) && (-50..=50).contains(&y) && (x != 0 || y != 0),
         "scroll delta must be within 50 wheel steps"
     );
-    let _guard = FocusGuard::capture_with_settle(restore_focus, window.hwnd, 55);
-    activate(window)?;
+    let _guard = FocusGuard::capture_with_settle(restore_focus, window.hwnd, 55, ctx.dispatch);
+    activate(window, ctx.dispatch)?;
     let _ = at(window, point)?;
     let from = current_cursor_pos()
         .or(ctx.from)
@@ -1328,11 +1369,11 @@ pub(super) fn scroll(
             events.push(pointer(MOUSEEVENTF_HWHEEL, (chunk.delta_x * 120) as u32, 0, 0));
         }
         if events.len() > 1 {
-            send(window, &events)?;
+            send(ctx.dispatch, window, &events)?;
         }
         if chunk.delay_ms > 0 {
             scheduled_ms += chunk.delay_ms;
-            sleep_until_deadline(t0, scheduled_ms);
+            sleep_until_deadline(t0, scheduled_ms, ctx.dispatch)?;
         }
     }
     Ok(PointerOutcome {
@@ -1342,14 +1383,14 @@ pub(super) fn scroll(
     })
 }
 
-pub(super) fn type_text(window: &Window, text: &str, restore_focus: bool) -> Result<()> {
+pub(super) fn type_text(window: &Window, text: &str, restore_focus: bool, dispatch: &Dispatch<'_>) -> Result<()> {
     ensure_injectable(window)?;
     ensure!(
         !text.is_empty() && text.len() <= 16 * 1024 && !text.contains('\0'),
         "type 1–16384 bytes of text"
     );
-    let _guard = FocusGuard::capture_with_settle(restore_focus, window.hwnd, 65);
-    activate(window)?;
+    let _guard = FocusGuard::capture_with_settle(restore_focus, window.hwnd, 65, dispatch);
+    activate(window, dispatch)?;
     let normalized = text.replace("\r\n", "\n").replace('\n', "\r");
     let units: Vec<u16> = normalized.encode_utf16().collect();
     let zero = VIRTUAL_KEY(0);
@@ -1361,9 +1402,14 @@ pub(super) fn type_text(window: &Window, text: &str, restore_focus: bool) -> Res
                 keyboard(zero, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP),
             ]);
         }
-        send(window, &events)?;
+        send_tracked(dispatch, window, &events, |count| {
+            // The UTF-16 buffer contains alternating down/up pairs.
+            if count % 2 != 0 {
+                unsafe { SendInput(&events[count..=count], std::mem::size_of::<INPUT>() as i32) };
+            }
+        })?;
         if idx + 1 < units.len().div_ceil(32) {
-            std::thread::sleep(Duration::from_millis(8));
+            dispatch.wait(Duration::from_millis(8))?;
         }
     }
     Ok(())
@@ -1376,7 +1422,7 @@ fn is_modifier_vk(vk: VIRTUAL_KEY) -> bool {
     )
 }
 
-pub(super) fn press_key(window: &Window, chord: &str, restore_focus: bool) -> Result<()> {
+pub(super) fn press_key(window: &Window, chord: &str, restore_focus: bool, dispatch: &Dispatch<'_>) -> Result<()> {
     ensure_injectable(window)?;
     let names: Vec<_> = chord.split('+').map(str::trim).collect();
     ensure!(
@@ -1394,8 +1440,8 @@ pub(super) fn press_key(window: &Window, chord: &str, restore_focus: bool) -> Re
             keys.push(key);
         }
     }
-    let _guard = FocusGuard::capture_with_settle(restore_focus, window.hwnd, 65);
-    activate(window)?;
+    let _guard = FocusGuard::capture_with_settle(restore_focus, window.hwnd, 65, dispatch);
+    activate(window, dispatch)?;
 
     // Phase modifier keys down before main keys so Chromium/Electron/WinUI
     // reliably observe GetKeyState(modifier) < 0 when handling the shortcut.
@@ -1409,32 +1455,18 @@ pub(super) fn press_key(window: &Window, chord: &str, restore_focus: bool) -> Re
         .collect();
     let mut key_guard = KeyReleaseGuard::new();
     if !modifiers.is_empty() && !primaries.is_empty() {
-        let mod_down: Vec<_> = modifiers.iter().map(|k| key_event(*k, false)).collect();
-        send(window, &mod_down)?;
-        key_guard.push_all(&modifiers);
-        std::thread::sleep(Duration::from_millis(12));
-        let pri_down: Vec<_> = primaries.iter().map(|k| key_event(*k, false)).collect();
-        send(window, &pri_down)?;
-        key_guard.push_all(&primaries);
-        std::thread::sleep(Duration::from_millis(16));
-        let pri_up: Vec<_> = primaries.iter().rev().map(|k| key_event(*k, true)).collect();
-        if send(window, &pri_up).is_ok() {
-            key_guard.remove_all(&primaries);
-            std::thread::sleep(Duration::from_millis(12));
-            let mod_up: Vec<_> = modifiers.iter().rev().map(|k| key_event(*k, true)).collect();
-            if send(window, &mod_up).is_ok() {
-                key_guard.remove_all(&modifiers);
-            }
+        key_guard.press(dispatch, window, &modifiers)?;
+        dispatch.wait(Duration::from_millis(12))?;
+        key_guard.press(dispatch, window, &primaries)?;
+        dispatch.wait(Duration::from_millis(16))?;
+        if key_guard.release(dispatch, window, &primaries).is_ok() {
+            dispatch.wait(Duration::from_millis(12))?;
+            let _ = key_guard.release(dispatch, window, &modifiers);
         }
     } else {
-        let down: Vec<_> = keys.iter().map(|k| key_event(*k, false)).collect();
-        send(window, &down)?;
-        key_guard.push_all(&keys);
-        std::thread::sleep(Duration::from_millis(12));
-        let up: Vec<_> = keys.iter().rev().map(|k| key_event(*k, true)).collect();
-        if send(window, &up).is_ok() {
-            key_guard.remove_all(&keys);
-        }
+        key_guard.press(dispatch, window, &keys)?;
+        dispatch.wait(Duration::from_millis(12))?;
+        let _ = key_guard.release(dispatch, window, &keys);
     }
     drop(key_guard);
     Ok(())
@@ -1523,6 +1555,25 @@ fn virtual_key(raw_name: &str) -> Option<(VIRTUAL_KEY, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interrupted_background_input_releases_only_held_messages_in_reverse_order() {
+        let mut sent = Vec::new();
+        {
+            let mut guard = PostedReleases {
+                held: vec![(WPARAM(1), LPARAM(10))],
+                post: |wp: WPARAM, lp: LPARAM| {
+                    sent.push((wp.0, lp.0));
+                    Ok(())
+                },
+            };
+            guard.release().unwrap();
+            guard.held.push((WPARAM(2), LPARAM(20)));
+            guard.held.push((WPARAM(3), LPARAM(30)));
+            // Early return while two inputs are still held.
+        }
+        assert_eq!(sent, [(1, 10), (3, 30), (2, 20)]);
+    }
 
     #[test]
     fn chord_has_modifier_detects_ctrl_alt_win_and_shift_chords() {

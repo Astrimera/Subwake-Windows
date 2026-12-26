@@ -2,7 +2,7 @@
 //! resolved through Subwake's own provider registry or applied to other chats.
 use super::{
     AcpWorker, CliTurnOptions,
-    adapters::{EffectiveProtocol, effective_protocol},
+    adapters::{EffectiveProtocol, check_cli_model, effective_protocol, supports_cli_model},
     desktop::native,
 };
 use crate::error::{Fault, Result};
@@ -26,7 +26,6 @@ fn levels(kind: &str) -> &'static [&'static str] {
             "high",
             "xhigh",
             "max",
-            "ultra",
             "persistent",
         ],
         "claude" | "claude-desktop" | "antigravity" | "antigravity-desktop" => {
@@ -37,13 +36,16 @@ fn levels(kind: &str) -> &'static [&'static str] {
     }
 }
 pub(crate) fn validate(kind: &str, model: Option<&str>, effort: Option<&str>) -> Result<()> {
+    if !super::desktop::is_kind(kind) {
+        check_cli_model(kind, model)?;
+    }
     if model.is_some_and(|s| !valid_model(s)) {
         return Err(Fault::invalid("外部模型标识无效。"));
     }
     if kind == "antigravity-desktop" && model.is_some_and(|s| !s.starts_with("MODEL_")) {
         return Err(Fault::invalid("请选择 Antigravity 返回的桌面模型。"));
     }
-    if effort.is_some_and(|e| !levels(kind).contains(&e)) {
+    if effort.is_some_and(|e| !levels(kind).contains(&e) && !(matches!(kind, "codex" | "chatgpt-desktop") && e == "ultra")) {
         return Err(Fault::invalid("该外部代理不支持指定的推理强度。"));
     }
     Ok(())
@@ -51,7 +53,7 @@ pub(crate) fn validate(kind: &str, model: Option<&str>, effort: Option<&str>) ->
 
 pub(super) fn cli_args(worker: &AcpWorker, opts: &CliTurnOptions) -> Result<Vec<String>> {
     let mut args = worker.parsed_args();
-    let effort = opts.effort_override.as_deref();
+    let effort = opts.effort_override.as_deref().map(|e| if worker.kind == "codex" && e == "ultra" { "max" } else { e });
     let model = opts.model_override.as_deref();
     validate(&worker.kind, model, effort)?;
     // Keep unrelated user flags (especially permissions) intact.
@@ -140,10 +142,12 @@ pub(crate) fn codex_rows(v: &Value) -> Vec<Value> {
    if m["hidden"]==true || m["visibility"]=="hide" {return None;}
    let id=m["slug"].as_str().or_else(||m["id"].as_str()).or_else(||m["model"].as_str()).filter(|s|valid_model(s))?;
    let choices=m["supportedReasoningEfforts"].as_array().or_else(||m["supported_reasoning_levels"].as_array());
+   let canonical = |e| if e == "ultra" { "max" } else { e };
+   let mut seen = std::collections::HashSet::new();
    let efforts:Vec<_>=choices.into_iter().flatten().filter_map(|v|v["reasoningEffort"].as_str().or_else(||v["effort"].as_str()).or_else(||v.as_str()))
-     .filter(|s|levels("codex").contains(s)).collect();
+     .map(canonical).filter(|s|levels("codex").contains(s) && seen.insert(*s)).collect();
    Some(json!({"id":id,"label":m["displayName"].as_str().or_else(||m["display_name"].as_str()).unwrap_or(id),
-    "efforts":efforts,"default_effort":m["defaultReasoningEffort"].as_str().or_else(||m["default_reasoning_level"].as_str())}))
+    "efforts":efforts,"default_effort":m["defaultReasoningEffort"].as_str().or_else(||m["default_reasoning_level"].as_str()).map(canonical)}))
  }).take(256).collect()
 }
 pub(crate) async fn catalog(worker: &AcpWorker) -> Result<Value> {
@@ -155,27 +159,8 @@ pub(crate) async fn catalog(worker: &AcpWorker) -> Result<Value> {
             native::is_app(kind, &worker.command) || native::is_target(&worker.command)
         }
         EffectiveProtocol::Acp => false,
-        _ => matches!(
-            kind,
-            "codex"
-                | "claude"
-                | "antigravity"
-                | "gemini"
-                | "opencode"
-                | "qwen"
-                | "aider"
-                | "kilo"
-                | "copilot"
-                | "droid"
-                | "pi"
-                | "goose"
-                | "kimi"
-                | "cursor"
-                | "amp"
-                | "cline"
-                | "vibe"
-                | "auggie"
-        ),
+        EffectiveProtocol::Cli => supports_cli_model(kind)
+            && !matches!(kind, "iflow" | "crush" | "roocode" | "openhands"),
     };
     let mut items = if !supported {
         vec![]
@@ -206,12 +191,39 @@ pub(crate) async fn catalog(worker: &AcpWorker) -> Result<Value> {
     }
     Ok(
         json!({"items":items,"source":source,"supported":supported,"custom":supported && kind!="antigravity-desktop",
-  "efforts":if supported && kind!="antigravity-desktop" {levels(kind)}else{&[][..]},"default_model":worker.model}),
+  "efforts":if supported && kind!="antigravity-desktop" {levels(kind)}else{&[][..]},"default_model":worker.model.as_deref().filter(|_| supported)}),
     )
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn amp_rejects_overrides_and_allows_clearing_legacy_default() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = crate::store::Store::open(dunce::canonicalize(tmp.path())?).await?;
+        let worker = store.save_acp_worker(serde_json::from_value(json!({
+            "kind":"amp","name":"Fixture","command":"offline","protocol":"cli"
+        }))?).await?;
+        assert!(validate("amp", Some("selected"), None).is_err());
+        assert!(validate("amp", None, None).is_ok());
+        assert!(validate("claude", Some("sonnet"), None).is_ok());
+        assert!(store.update_acp_worker(&worker.id,
+            serde_json::from_value(json!({"model":"selected"}))?).await.is_err());
+        sqlx::query("UPDATE acp_workers SET model='legacy' WHERE id=?")
+            .bind(&worker.id).execute(&store.pool).await?;
+        let legacy = store.acp_worker(&worker.id).await?;
+        let menu = catalog(&legacy).await?;
+        assert_eq!(menu["supported"], false);
+        assert_eq!(menu["custom"], false);
+        assert!(menu["default_model"].is_null());
+        assert_eq!(menu["items"], json!([]));
+        let cleared = store.update_acp_worker(&worker.id,
+            serde_json::from_value(json!({"model":""}))?).await?;
+        assert!(cleared.model.is_none());
+        Ok(())
+    }
+
     #[test]
     fn separate_menus() {
         let rows = codex_rows(

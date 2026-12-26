@@ -43,7 +43,7 @@ async fn persistent_wait_survives_restart_and_steering_restores_a_single_turn() 
             .await?;
         let model=backend.post("/models",json!({"spec":{
             "model":"gpt-6.3-astra","name":"Astra","wire":"responses","url":format!("{}/v1",server.url),
-            "efforts":["high","persistent"],"persistent_instructions":"UNIQUE_TEST_MARKER","context_tokens":272000
+            "persistent_mode":"local","efforts":["high","persistent"],"persistent_instructions":"UNIQUE_TEST_MARKER","context_tokens":272000
         }})).await?;
         let settings = |level: &str| json!({"agent_mode":mode,"model_id":id(&model),"effort":level,"task_precision":"proactive"});
         let chat = backend

@@ -6,6 +6,25 @@ const os = require("node:os");
 const path = require("node:path");
 const { Transfers } = require("../transfers.cjs");
 
+test("native history walks backward without rounding 64-bit message IDs", async () => {
+  const calls = [];
+  const service = {
+    addKernelMsgListener() {},
+    async getMsgsIncludeSelf(peer, cursor, count, reverse) {
+      calls.push([peer.peerUid, cursor, count, reverse]);
+      return calls.length > 2 ? { result: 1 } : { msgList: [{ msgId: "9007199254740993123" }] };
+    },
+  };
+  const transfers = new Transfers({
+    listeners: [], resolveUin: async () => "u_test", session: { getMsgService: () => service },
+  });
+  const first = await transfers.history({ uin: "100001", count: 40 });
+  await transfers.history({ uin: "100001", count: 40, cursor: first.messages[0].msgId });
+  assert.deepEqual(calls, [["u_test", "0", 40, false], ["u_test", "9007199254740993123", 40, false]]);
+  await assert.rejects(transfers.history({ cursor: "bad" }), /invalid_history_cursor/);
+  await assert.rejects(transfers.history({ uin: "100001" }), /native_history_unavailable/);
+});
+
 test("native attachments ignore legacy byte limits and verify completed downloads", async (t) => {
   const temp = await fsp.mkdtemp(path.join(os.tmpdir(), "subwake-transfer-"));
   t.after(() => fsp.rm(temp, { recursive: true, force: true }));

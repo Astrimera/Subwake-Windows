@@ -1071,6 +1071,13 @@
   border-top: 1px solid var(--border-hairline);
 }
 
+.cy-model-modalities {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 20px;
+}
+.cy-model-modalities .cy-checkbox-row { margin: 0; min-width: 0; }
 .cy-effort-fieldset {
   margin: 0;
   padding: 0;

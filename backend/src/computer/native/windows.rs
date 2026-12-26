@@ -1,4 +1,4 @@
-use super::{Identity, virtual_desktop};
+use super::{Dispatch, Identity, virtual_desktop};
 use ::windows::{
     Win32::{
         Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, RECT, WPARAM},
@@ -184,10 +184,11 @@ pub(super) fn get(id: &str) -> Result<Window> {
 
 /// Silently restore a minimized window behind all other windows so DWM produces live frames
 /// without stealing foreground focus or popping over the user's current workspace.
-pub(super) fn ensure_renderable_in_background(window: &Window) -> Result<Window> {
+pub(super) fn ensure_renderable_in_background(window: &Window, dispatch: &Dispatch<'_>) -> Result<Window> {
     if !window.minimized {
         return get(&window.id);
     }
+    dispatch.check()?;
     unsafe {
         let _ = ShowWindowAsync(window.hwnd, SW_SHOWNOACTIVATE);
         let _ = SetWindowPos(
@@ -202,12 +203,13 @@ pub(super) fn ensure_renderable_in_background(window: &Window) -> Result<Window>
     }
     let deadline = Instant::now() + Duration::from_millis(320);
     while Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(35));
+        dispatch.wait(Duration::from_millis(35))?;
         if let Ok(fresh) = get(&window.id)
             && !fresh.minimized
             && fresh.bounds.width > 0
             && fresh.bounds.height > 0
         {
+            dispatch.check()?;
             // Keep it tucked cleanly behind the user's active window.
             unsafe {
                 let _ = SetWindowPos(
@@ -235,7 +237,9 @@ pub(super) fn manage(
     height: Option<i32>,
     desktop_id: Option<&str>,
     allow_activate: bool,
+    dispatch: &Dispatch<'_>,
 ) -> Result<&'static str> {
+    dispatch.check()?;
     match operation.trim().to_ascii_lowercase().as_str() {
         "minimize" => unsafe {
             let _ = ShowWindowAsync(window.hwnd, SW_SHOWMINNOACTIVE);
@@ -245,7 +249,7 @@ pub(super) fn manage(
             let prev_fg = GetForegroundWindow();
             let _ = ShowWindowAsync(window.hwnd, SW_MAXIMIZE);
             if !allow_activate && !prev_fg.0.is_null() && prev_fg != window.hwnd {
-                std::thread::sleep(Duration::from_millis(45));
+                dispatch.wait(Duration::from_millis(45))?;
                 let _ = SetWindowPos(
                     window.hwnd,
                     Some(HWND_BOTTOM),
@@ -323,7 +327,7 @@ pub(super) fn manage(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .context("supply desktop_id (virtual desktop GUID) for move_to_desktop")?;
-            virtual_desktop::move_window_to_desktop(window.hwnd, target)?;
+            virtual_desktop::move_window_to_desktop(window.hwnd, target, dispatch)?;
             Ok("window_move_desktop")
         }
         _ => bail!("unknown window operation; use minimize, maximize, restore, move, resize, move_to_desktop, or close"),

@@ -973,92 +973,13 @@ impl CodexMcpManager {
         self.tools = normalized;
     }
 
-    /// Execute `list_mcp_resources` matching `core/src/tools/handlers/mcp_resource/list_mcp_resources.rs`.
+    /// Execute `list_mcp_resources`.
     pub async fn list_resources(
         &self,
         server: Option<&str>,
         cursor: Option<&str>,
     ) -> Result<Value> {
-        if cursor.is_some() && server.is_none() {
-            return Err(Fault::invalid(
-                "cursor can only be used when a server is specified",
-            ));
-        }
-        if let Some(name) = server {
-            let handle = self
-                .servers
-                .get(name)
-                .ok_or_else(|| Fault::missing("MCP server"))?
-                .clone();
-            let params = match cursor {
-                Some(c) => json!({"cursor": c}),
-                None => json!({}),
-            };
-            let res = handle
-                .lock()
-                .await
-                .request("resources/list", params, 30.0)
-                .await?;
-            let resources: Vec<Value> = res["resources"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|mut item| {
-                    if let Some(obj) = item.as_object_mut() {
-                        obj.insert("server".into(), json!(name));
-                    }
-                    item
-                })
-                .collect();
-            let mut out = json!({"server": name, "resources": resources});
-            if let Some(next) = res["nextCursor"].as_str().filter(|s| !s.is_empty()) {
-                out["nextCursor"] = json!(next);
-            }
-            return Ok(out);
-        }
-
-        let mut all = Vec::new();
-        for (name, handle) in &self.servers {
-            let mut next_cursor: Option<String> = None;
-            let mut collected = 0usize;
-            for _ in 0..MAX_RESOURCE_PAGES {
-                let params = match &next_cursor {
-                    Some(c) => json!({"cursor": c}),
-                    None => json!({}),
-                };
-                let Ok(res) = handle
-                    .lock()
-                    .await
-                    .request("resources/list", params, 30.0)
-                    .await
-                else {
-                    break;
-                };
-                for mut item in res["resources"].as_array().cloned().unwrap_or_default() {
-                    if collected >= MAX_RESOURCES_PER_SERVER {
-                        break;
-                    }
-                    if let Some(obj) = item.as_object_mut() {
-                        obj.insert("server".into(), json!(name));
-                    }
-                    all.push(item);
-                    collected += 1;
-                }
-                next_cursor = res["nextCursor"]
-                    .as_str()
-                    .filter(|s| !s.is_empty() && s.len() <= 64 * 1024)
-                    .map(str::to_owned);
-                if next_cursor.is_none() || collected >= MAX_RESOURCES_PER_SERVER {
-                    break;
-                }
-            }
-        }
-        let mut out = json!({"resources": all});
-        if !self.deferred_servers.is_empty() {
-            out["deferredServers"] = json!(self.deferred_servers);
-        }
-        Ok(out)
+        self.list_resource_pages("resources/list", "resources", server, cursor).await
     }
 
     /// Execute `list_mcp_resource_templates`.
@@ -1067,39 +988,28 @@ impl CodexMcpManager {
         server: Option<&str>,
         cursor: Option<&str>,
     ) -> Result<Value> {
+        self.list_resource_pages("resources/templates/list", "resourceTemplates", server, cursor).await
+    }
+
+    async fn list_resource_pages(
+        &self,
+        method: &str,
+        field: &str,
+        server: Option<&str>,
+        cursor: Option<&str>,
+    ) -> Result<Value> {
         if cursor.is_some() && server.is_none() {
             return Err(Fault::invalid(
                 "cursor can only be used when a server is specified",
             ));
         }
+        // A named server always returns exactly one page and its original cursor.
         if let Some(name) = server {
-            let handle = self
-                .servers
-                .get(name)
-                .ok_or_else(|| Fault::missing("MCP server"))?
-                .clone();
-            let params = match cursor {
-                Some(c) => json!({"cursor": c}),
-                None => json!({}),
-            };
-            let res = handle
-                .lock()
-                .await
-                .request("resources/templates/list", params, 30.0)
-                .await?;
-            let templates: Vec<Value> = res["resourceTemplates"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-                .into_iter()
-                .map(|mut item| {
-                    if let Some(obj) = item.as_object_mut() {
-                        obj.insert("server".into(), json!(name));
-                    }
-                    item
-                })
-                .collect();
-            let mut out = json!({"server": name, "resourceTemplates": templates});
+            let handle = self.servers.get(name).ok_or_else(|| Fault::missing("MCP server"))?;
+            let params = cursor.map_or_else(|| json!({}), |c| json!({"cursor": c}));
+            let mut res = handle.lock().await.request(method, params, 30.0).await?;
+            let mut out = json!({"server": name});
+            out[field] = Value::Array(resource_items(&mut res, field, name).collect());
             if let Some(next) = res["nextCursor"].as_str().filter(|s| !s.is_empty()) {
                 out["nextCursor"] = json!(next);
             }
@@ -1107,27 +1017,20 @@ impl CodexMcpManager {
         }
 
         let mut all = Vec::new();
+        let mut pagination = Vec::new();
         for (name, handle) in &self.servers {
-            let Ok(res) = handle
-                .lock()
-                .await
-                .request("resources/templates/list", json!({}), 30.0)
-                .await
-            else {
-                continue;
-            };
-            for mut item in res["resourceTemplates"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default()
-            {
-                if let Some(obj) = item.as_object_mut() {
-                    obj.insert("server".into(), json!(name));
-                }
-                all.push(item);
+            let hint = collect_resource_pages(name, field, &mut all, |params| async move {
+                handle.lock().await.request(method, params, 30.0).await
+            }).await;
+            if let Some(hint) = hint {
+                pagination.push(hint);
             }
         }
-        let mut out = json!({"resourceTemplates": all});
+        let mut out = json!({});
+        out[field] = Value::Array(all);
+        if !pagination.is_empty() {
+            out["pagination"] = Value::Array(pagination);
+        }
         if !self.deferred_servers.is_empty() {
             out["deferredServers"] = json!(self.deferred_servers);
         }
@@ -1574,6 +1477,66 @@ impl CodexMcpManager {
 const MAX_CATALOG_SERVERS: usize = 32;
 const MAX_SERVER_TOOLS: usize = 512;
 const MAX_SERVER_CATALOG_BYTES: usize = 1024 * 1024;
+
+fn resource_items<'a>(
+    response: &mut Value,
+    field: &str,
+    server: &'a str,
+) -> impl Iterator<Item = Value> + use<'a> {
+    let items = response
+        .get_mut(field)
+        .and_then(Value::as_array_mut)
+        .map(std::mem::take)
+        .unwrap_or_default();
+    items.into_iter().map(move |mut item| {
+        if let Some(obj) = item.as_object_mut() {
+            obj.insert("server".into(), json!(server));
+        }
+        item
+    })
+}
+
+/// Each server has its own cursor chain and budget. A partial result includes
+/// enough information to continue via a named-server request.
+async fn collect_resource_pages<F>(
+    server: &str,
+    field: &str,
+    all: &mut Vec<Value>,
+    mut request: impl FnMut(Value) -> F,
+) -> Option<Value>
+where
+    F: std::future::Future<Output = Result<Value>>,
+{
+    let mut seen = HashSet::new();
+    let mut remaining = MAX_RESOURCES_PER_SERVER;
+    let mut cursor: Option<String> = None;
+    for page in 1..=MAX_RESOURCE_PAGES {
+        let params = cursor.as_ref().map_or_else(|| json!({}), |c| json!({"cursor": c}));
+        let Ok(mut res) = request(params).await else {
+            return Some(json!({"server":server, "reason":"request_failed", "nextCursor":cursor}));
+        };
+        let count = res[field].as_array().map_or(0, Vec::len);
+        all.extend(resource_items(&mut res, field, server).take(remaining));
+        if count > remaining {
+            // Resume on this page, not the next, or its uncollected tail would be lost.
+            return Some(json!({"server":server, "reason":"item_limit", "nextCursor":cursor, "skip":remaining}));
+        }
+        remaining -= count;
+        let next = res["nextCursor"].as_str().filter(|s| !s.is_empty())?;
+        if next.len() > 64 * 1024 {
+            return Some(json!({"server":server, "reason":"cursor_too_long"}));
+        }
+        if !seen.insert(next.to_owned()) {
+            return Some(json!({"server":server, "reason":"repeated_cursor"}));
+        }
+        if remaining == 0 || page == MAX_RESOURCE_PAGES {
+            let reason = if remaining == 0 { "item_limit" } else { "page_limit" };
+            return Some(json!({"server":server, "reason":reason, "nextCursor":next}));
+        }
+        cursor = Some(next.to_owned());
+    }
+    None
+}
 
 fn connection_fingerprint(cfg: &CodexMcpServerConfig, cwd: Option<&Path>) -> String {
     crate::types::digest(&serde_json::to_vec(&(cfg, cwd)).expect("serializable MCP configuration"))
@@ -2188,6 +2151,71 @@ fn prune_schema_compositions(val: &mut Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn template_aggregation_follows_each_servers_cursor_independently() {
+        let mut all = Vec::new();
+        for server in ["a", "b"] {
+            let mut calls = Vec::new();
+            let hint = collect_resource_pages(server, "resourceTemplates", &mut all, |params| {
+                let response = match params["cursor"].as_str() {
+                    None => json!({"resourceTemplates":[{"name":"first"}], "nextCursor":"two"}),
+                    Some("two") => json!({"resourceTemplates":[], "nextCursor":"three"}),
+                    Some("three") => json!({"resourceTemplates":[{"server":"wrong","name":"last"}]}),
+                    _ => panic!("unexpected cursor"),
+                };
+                calls.push(params);
+                std::future::ready(Ok(response))
+            }).await;
+            assert!(hint.is_none());
+            assert_eq!(calls, [json!({}), json!({"cursor":"two"}), json!({"cursor":"three"})]);
+        }
+        assert_eq!(all, [
+            json!({"server":"a","name":"first"}), json!({"server":"a","name":"last"}),
+            json!({"server":"b","name":"first"}), json!({"server":"b","name":"last"}),
+        ]);
+        let mgr = CodexMcpManager::default();
+        assert!(mgr.list_resource_templates(None, Some("two")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn template_aggregation_reports_limits_and_stalled_pagination() {
+        let mut all = Vec::new();
+        let hint = collect_resource_pages("a", "resourceTemplates", &mut all, |params| {
+            let page = if params["cursor"] == "two" {
+                json!({"resourceTemplates":[{},{}], "nextCursor":"three"})
+            } else {
+                json!({"resourceTemplates":vec![json!({}); MAX_RESOURCES_PER_SERVER - 1], "nextCursor":"two"})
+            };
+            std::future::ready(Ok(page))
+        }).await.unwrap();
+        assert_eq!(all.len(), MAX_RESOURCES_PER_SERVER);
+        assert_eq!(hint, json!({"server":"a","reason":"item_limit","nextCursor":"two","skip":1}));
+
+        let mut pages = 0;
+        let hint = collect_resource_pages("b", "resourceTemplates", &mut all, |_| {
+            pages += 1;
+            std::future::ready(Ok(json!({"resourceTemplates":[{}], "nextCursor":pages.to_string()})))
+        }).await.unwrap();
+        assert_eq!(pages, MAX_RESOURCE_PAGES);
+        assert_eq!(all.len(), MAX_RESOURCES_PER_SERVER + MAX_RESOURCE_PAGES);
+        assert_eq!(hint["reason"], "page_limit");
+        assert_eq!(hint["nextCursor"], MAX_RESOURCE_PAGES.to_string());
+
+        let hint = collect_resource_pages("c", "resourceTemplates", &mut all, |_| {
+            std::future::ready(Ok(json!({"resourceTemplates":[], "nextCursor":"same"})))
+        }).await.unwrap();
+        assert_eq!(hint["reason"], "repeated_cursor");
+        let hint = collect_resource_pages("d", "resourceTemplates", &mut all, |params| {
+            std::future::ready(if params["cursor"] == "retry" {
+                Err(Fault::invalid("fixture"))
+            } else {
+                Ok(json!({"resourceTemplates":[{"name":"kept"}], "nextCursor":"retry"}))
+            })
+        }).await.unwrap();
+        assert_eq!(hint, json!({"server":"d","reason":"request_failed","nextCursor":"retry"}));
+        assert_eq!(all.last().unwrap()["name"], "kept");
+    }
 
     #[test]
     fn tool_catalog_serialization_stops_at_the_remaining_budget() {

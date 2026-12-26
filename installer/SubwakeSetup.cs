@@ -28,6 +28,9 @@ internal sealed class InstallOptions
     public bool LaunchAtStartup;
     public bool LaunchAfterInstall;
     public bool Silent;
+    // A silent install cannot grant permission. In-place upgrades may retain
+    // an existing, versioned decision for this exact installation and data root.
+    public long CodexConsentAt;
     public string PreviousDataDir;
     public bool DataExplicit, NameExplicit, LanguageExplicit, StartupExplicit, DesktopExplicit, StartMenuExplicit;
     public string ExternalPayloadPath;
@@ -183,6 +186,19 @@ internal static class SubwakeSetupProgram
             && long.TryParse(Convert.ToString(raw), out value) ? value : 0;
     }
 
+    internal const string CodexConsentVersion = "codex-compat-v1";
+
+    private static long ReadCodexConsent(Dictionary<string, object> config, string root)
+    {
+        object stamp;
+        if (ConfigValue(config, "codex_consent") != CodexConsentVersion ||
+            !SameFolder(ConfigValue(config, "install_dir"), root) ||
+            !config.TryGetValue("codex_consent_at", out stamp) ||
+            !(stamp is long || stamp is int)) return 0;
+        long at = Convert.ToInt64(stamp);
+        return at > 0 && at <= ConfiguredAt(config) && at <= CurrentUnixMilliseconds() ? at : 0;
+    }
+
     private static string SavedName(Dictionary<string, object> config)
     {
         string name, error;
@@ -230,11 +246,12 @@ internal static class SubwakeSetupProgram
             using (RegistryKey run = Registry.CurrentUser.OpenSubKey(RunRegKey))
             {
                 string command = run == null ? null : run.GetValue(AppName) as string;
-                startup = !string.IsNullOrWhiteSpace(command);
+                startup = SubwakeUninstallFiles.OwnsStartup(command, root);
             }
             return new InstallOptions
             {
                 InstallDir = root,
+                CodexConsentAt = ReadCodexConsent(config, root),
                 DataDir = data,
                 CoordinatorName = name,
                 Language = language,
@@ -253,6 +270,7 @@ internal static class SubwakeSetupProgram
         options.InstallDir = saved.InstallDir;
         options.PreviousDataDir = saved.DataDir;
         if (!options.DataExplicit) options.DataDir = saved.DataDir;
+        options.CodexConsentAt = SameFolder(options.DataDir, saved.DataDir) ? saved.CodexConsentAt : 0;
         if (!options.NameExplicit && !string.IsNullOrWhiteSpace(saved.CoordinatorName))
             options.CoordinatorName = saved.CoordinatorName;
         if (!options.LanguageExplicit && !string.IsNullOrWhiteSpace(saved.Language))
@@ -585,14 +603,15 @@ internal static class InstallEngine
 
         progress(90, SubwakeI18n.F("StageWriteConfigFmt", cleanedName));
         long configuredAt = SubwakeSetupProgram.CurrentUnixMilliseconds();
-        WriteInstallAndCoordinatorConfigs(installDir, dataDir, cleanedName, opts.Language, configuredAt);
+        WriteInstallAndCoordinatorConfigs(installDir, dataDir, cleanedName, opts.Language, configuredAt,
+            SubwakeSetupProgram.SameFolder(opts.PreviousDataDir, dataDir) || !opts.Silent ? opts.CodexConsentAt : 0);
         TrySyncRunningBackendProfile(dataDir, cleanedName);
 
         progress(96, SubwakeI18n.T("StageCreateShortcuts"));
         CreateShortcuts(opts, installDir, cleanedName,
             Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
             Environment.GetFolderPath(Environment.SpecialFolder.Programs));
-        ApplyStartupPreference(opts, installDir);
+        ApplyStartupPreference(opts, installDir, Registry.CurrentUser);
         RegisterWindowsUninstaller(Registry.CurrentUser, installDir, cleanedName, totalExtractedBytes);
         progress(100, SubwakeI18n.T("StageComplete"));
     }
@@ -732,7 +751,8 @@ internal static class InstallEngine
         string dataDir,
         string coordinatorName,
         string languageCode,
-        long configuredAt)
+        long configuredAt,
+        long codexConsentAt)
     {
         var serializer = new JavaScriptSerializer();
 
@@ -747,6 +767,11 @@ internal static class InstallEngine
             { "install_dir", installDir },
             { "data_dir", dataDir }
         };
+        if (codexConsentAt > 0 && codexConsentAt <= configuredAt)
+        {
+            installConfig["codex_consent"] = SubwakeSetupProgram.CodexConsentVersion;
+            installConfig["codex_consent_at"] = codexConsentAt;
+        }
         SubwakeStorage.WriteText(Path.Combine(installDir, "install-config.json"), serializer.Serialize(installConfig));
 
         var coordinatorProfile = new Dictionary<string, object>
@@ -916,16 +941,18 @@ internal static class InstallEngine
         }
     }
 
-    private static void ApplyStartupPreference(InstallOptions opts, string installDir)
+    private static void ApplyStartupPreference(InstallOptions opts, string installDir, RegistryKey user)
     {
-        using (RegistryKey key = Registry.CurrentUser.CreateSubKey(SubwakeSetupProgram.RunRegKey))
+        using (RegistryKey key = user.CreateSubKey(SubwakeSetupProgram.RunRegKey))
         {
             if (key == null) return;
-            if (opts.LaunchAtStartup)
+            object current = key.GetValue("Subwake");
+            bool owned = SubwakeUninstallFiles.OwnsStartup(current as string, installDir);
+            if (opts.LaunchAtStartup && (current == null || owned || opts.StartupExplicit))
             {
                 key.SetValue("Subwake", "\"" + System.IO.Path.Combine(installDir, "Subwake.exe") + "\"", RegistryValueKind.String);
             }
-            else if (key.GetValue("Subwake") != null)
+            else if (!opts.LaunchAtStartup && owned)
             {
                 key.DeleteValue("Subwake", false);
             }
@@ -984,6 +1011,12 @@ internal sealed class SetupWizardWindow
 
     private Grid _shellGrid;
     private UIElement _pageWelcome;
+    private UIElement _pageCodex;
+    private CheckBox _chkCodex;
+    private string _consentInstallDir;
+    private string _consentDataDir;
+    private Button _btnConsentInstall;
+    private Button _btnConsentBack;
     private UIElement _pageInstalling;
     private UIElement _pageDone;
 
@@ -1054,6 +1087,10 @@ internal sealed class SetupWizardWindow
     {
         _shellGrid = (Grid)Window.FindName("ShellGrid");
         _pageWelcome = (UIElement)Window.FindName("PageWelcome");
+        _pageCodex = (UIElement)Window.FindName("PageCodex");
+        _chkCodex = (CheckBox)Window.FindName("ChkCodex");
+        _btnConsentInstall = (Button)Window.FindName("BtnConsentInstall");
+        _btnConsentBack = (Button)Window.FindName("BtnConsentBack");
         _pageInstalling = (UIElement)Window.FindName("PageInstalling");
         _pageDone = (UIElement)Window.FindName("PageDone");
 
@@ -1158,6 +1195,8 @@ internal sealed class SetupWizardWindow
 
         _btnToggleAdvanced.Click += delegate { SetAdvancedOpen(!_advancedOpen); };
         _btnInstall.Click += OnInstallClick;
+        _btnConsentBack.Click += delegate { ShowScreen(1); _btnInstall.Focus(); };
+        _btnConsentInstall.Click += delegate { ConfirmAndInstall(); };
 
         _btnLaunchNow.Click += delegate
         {
@@ -1295,7 +1334,12 @@ internal sealed class SetupWizardWindow
 
         _txtWelcomeSubtitle.Text = SubwakeI18n.T("WelcomeSubtitle");
         _txtPlaceholder.Text = SubwakeI18n.T("NamePlaceholder");
-        _btnInstall.Content = SubwakeI18n.T("BtnInstall");
+        _btnInstall.Content = SubwakeI18n.T("BtnNext");
+        _btnConsentInstall.Content = SubwakeI18n.T("BtnInstall");
+        _btnConsentBack.Content = SubwakeI18n.T("BtnBack");
+        _chkCodex.Content = SubwakeI18n.T("CodexAllow");
+        foreach (string part in new string[] { "CodexTitle", "CodexDetail", "CodexChoice" })
+            ((TextBlock)Window.FindName("Txt" + part)).Text = SubwakeI18n.T(part);
         _txtAdvancedToggleLabel.Text = _advancedOpen
             ? SubwakeI18n.T("ToggleAdvancedClose")
             : SubwakeI18n.T("ToggleAdvancedOpen");
@@ -1435,6 +1479,11 @@ internal sealed class SetupWizardWindow
         }
         else
         {
+            if (!_options.StartupExplicit && _chkStartup.IsChecked == _options.LaunchAtStartup)
+            {
+                _options.LaunchAtStartup = false;
+                _chkStartup.IsChecked = false;
+            }
             _options.InstallDir = picked;
             _txtInstallDir.Text = picked;
             _txtInstallDir.ToolTip = picked;
@@ -1505,6 +1554,7 @@ internal sealed class SetupWizardWindow
     {
         SetLanguageMenuOpen(false);
         _pageWelcome.Visibility = screen == 1 ? Visibility.Visible : Visibility.Collapsed;
+        _pageCodex.Visibility = screen == 4 ? Visibility.Visible : Visibility.Collapsed;
         _pageInstalling.Visibility = screen == 2 ? Visibility.Visible : Visibility.Collapsed;
         _pageDone.Visibility = screen == 3 ? Visibility.Visible : Visibility.Collapsed;
         if (_langArea != null)
@@ -1555,10 +1605,30 @@ internal sealed class SetupWizardWindow
         _options.Language = SubwakeI18n.CurrentCode;
         _options.CreateDesktopShortcut = _chkDesktop.IsChecked == true;
         _options.CreateStartMenuShortcut = _chkStartMenu.IsChecked == true;
+        if (_chkStartup.IsChecked != _options.LaunchAtStartup) _options.StartupExplicit = true;
         _options.LaunchAtStartup = _chkStartup.IsChecked == true;
 
+        if (!SubwakeSetupProgram.SameFolder(_consentInstallDir, _options.InstallDir) ||
+            !SubwakeSetupProgram.SameFolder(_consentDataDir, _options.DataDir))
+        {
+            var prior = SubwakeSetupProgram.ReadInstallation(_options.InstallDir);
+            _options.CodexConsentAt = prior != null && SubwakeSetupProgram.SameFolder(prior.DataDir, _options.DataDir)
+                ? prior.CodexConsentAt : 0;
+            _chkCodex.IsChecked = _options.CodexConsentAt > 0;
+            _consentInstallDir = _options.InstallDir;
+            _consentDataDir = _options.DataDir;
+        }
+        ShowScreen(4);
+        _chkCodex.Focus();
+    }
+
+    private void ConfirmAndInstall()
+    {
+        if (_installing || _pageCodex.Visibility != Visibility.Visible) return;
+        _options.CodexConsentAt = _chkCodex.IsChecked == true
+            ? (_options.CodexConsentAt > 0 ? _options.CodexConsentAt : SubwakeSetupProgram.CurrentUnixMilliseconds()) : 0;
         _installing = true;
-        _txtInstallSubtitle.Text = SubwakeI18n.F("InstallingSubtitleFmt", cleaned);
+        _txtInstallSubtitle.Text = SubwakeI18n.F("InstallingSubtitleFmt", _options.CoordinatorName);
         UpdateProgressVisual(0, SubwakeI18n.T("StagePrepare"));
         ShowScreen(2);
 
@@ -1643,6 +1713,9 @@ internal sealed class SetupWizardWindow
         // 4. Expanded custom options drawer
         SetAdvancedOpen(true);
         SaveWindowPng(System.IO.Path.Combine(outputDir, "v2-step1-expanded.png"));
+
+        ShowScreen(4);
+        SaveWindowPng(System.IO.Path.Combine(outputDir, "v2-step1-consent.png"));
 
         // 5. Serene installing state
         _options.CoordinatorName = sampleName;
@@ -2051,6 +2124,30 @@ internal sealed class SetupWizardWindow
               </StackPanel>
             </Border>
           </StackPanel>
+        </Grid>
+
+        <Grid x:Name=""PageCodex"" Visibility=""Collapsed"" Grid.Row=""1"" Margin=""42,12,42,22"">
+          <Grid.RowDefinitions>
+            <RowDefinition Height=""Auto""/>
+            <RowDefinition Height=""*""/>
+            <RowDefinition Height=""Auto""/>
+            <RowDefinition Height=""Auto""/>
+          </Grid.RowDefinitions>
+          <TextBlock x:Name=""TxtCodexTitle"" FontSize=""21"" FontWeight=""SemiBold"" Foreground=""#0F172A"" TextWrapping=""Wrap""/>
+          <ScrollViewer Grid.Row=""1"" Margin=""0,13,0,14"" VerticalScrollBarVisibility=""Auto"">
+            <StackPanel>
+              <TextBlock x:Name=""TxtCodexDetail"" FontSize=""13"" LineHeight=""20"" Foreground=""#334155"" TextWrapping=""Wrap""/>
+              <TextBlock x:Name=""TxtCodexChoice"" Margin=""0,10,0,0"" FontSize=""12.5"" LineHeight=""19"" Foreground=""#475569"" TextWrapping=""Wrap""/>
+            </StackPanel>
+          </ScrollViewer>
+          <Border Grid.Row=""2"" Background=""#F8FAFC"" BorderBrush=""#E2E8F0"" BorderThickness=""1"" Padding=""13,12"" CornerRadius=""10"">
+            <CheckBox x:Name=""ChkCodex"" IsChecked=""False"" FontWeight=""SemiBold"" FontSize=""13"" Style=""{StaticResource CleanCheck}""/>
+          </Border>
+          <Grid Grid.Row=""3"" Margin=""0,20,0,0"">
+            <Grid.ColumnDefinitions><ColumnDefinition Width=""Auto""/><ColumnDefinition Width=""*""/></Grid.ColumnDefinitions>
+            <Button x:Name=""BtnConsentBack"" Style=""{StaticResource LinkBtn}"" Margin=""0,0,20,0"" Padding=""12,0""/>
+            <Button x:Name=""BtnConsentInstall"" Grid.Column=""1"" Style=""{StaticResource PrimaryCtaBtn}""/>
+          </Grid>
         </Grid>
 
         <!-- ==================== SCREEN 2: SERENE INSTALLING ==================== -->

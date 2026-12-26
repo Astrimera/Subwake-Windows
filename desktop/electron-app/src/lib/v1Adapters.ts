@@ -1,3 +1,4 @@
+import { defaultAudio, effectivePrices, isAstra63 } from "./modelDefaults";
 import {
   DEFAULT_MODEL_INTENSITY,
   DEFAULT_TASK_PRECISION,
@@ -473,18 +474,19 @@ export function mapV1ModelsToConnections(
     url: m.spec.url,
     protocol: m.spec.wire,
     context_window: m.spec.context_tokens,
-    input_price: m.spec.input_price ?? null,
-    output_price: m.spec.output_price ?? null,
+    input_price: effectivePrices(m.spec).input_price ?? null,
+    output_price: effectivePrices(m.spec).output_price ?? null,
     efforts: filterModelEffortsByCapabilities(m, capabilitiesByModel?.[m.id]),
     vision: Boolean(m.spec.image_input),
   }));
 
   return {
     chatgpt: chatgptAuth?.connected === true,
+    chatgptPlanLimited: chatgptAuth?.account?.limited === true,
     openai: false,
     ready: probeCounts.verified > 0,
     probeCounts,
-    loginPending: chatgptAuth?.status === "pending",
+    loginPending: !!chatgptAuth?.pending_login,
     models: publicModels,
     preferenceModels: models.map((m) => ({
       id: m.id,
@@ -525,12 +527,15 @@ export function mapV1ModelsToNativeList(
       displayName: m.spec.name,
       providerName: m.spec.auth === "chatgpt" ? undefined : m.providerName || apiProviderName(m.spec.url),
       contextTokens: m.spec.context_tokens,
+      audioInput: m.spec.audio_input ?? defaultAudio(m.spec.model),
+      videoInput: m.spec.video_input ?? isAstra63(m.spec.model),
       imageInput: capabilitiesByModel?.[m.id]?.overrides?.vision ??
         (m.spec.image_input || capabilitiesByModel?.[m.id]?.checks?.vision?.status === "verified"),
       auth: m.spec.auth ?? "api",
       serviceTiers: m.spec.service_tiers || [],
       supportedReasoningEfforts: efforts.map((e) => ({ reasoningEffort: e })),
-      defaultReasoningEffort: efforts[0] ?? null,
+      defaultReasoningEffort: m.spec.default_reasoning_level && efforts.includes(m.spec.default_reasoning_level)
+        ? m.spec.default_reasoning_level : efforts.find((level) => level !== "persistent") ?? null,
     };
   });
 }
@@ -913,8 +918,9 @@ export function mergeV1InputsMonotonic(
 
   for (const inp of incoming) {
     const prev = existingBySeq.get(inp.seq);
-    if (prev && typeof prev.message_seq === "number" && typeof inp.message_seq !== "number") {
-      // Never regress an already-applied receipt back to pending
+    if (prev && ((typeof prev.message_seq === "number" && typeof inp.message_seq !== "number") ||
+        (prev.state === "closed" && inp.state === "pending"))) {
+      // A late page cannot reopen a settled receipt.
       merged.set(inp.seq, prev);
     } else {
       merged.set(inp.seq, inp);

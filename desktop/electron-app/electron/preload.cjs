@@ -5,6 +5,26 @@ const { contextBridge, ipcRenderer, webUtils } = require("electron");
 // A sandboxed preload can’t import local modules.
 const supportedLocales = new Set(["zh-CN", "zh-TW", "en-US", "ja-JP", "es-ES", "fr-FR", "de-DE"]);
 
+// Page load can finish before React subscribes. Release the main process's
+// ordered queue only when both kinds of navigation have a live listener.
+let navigationReady = false;
+function syncNavigationReady() {
+  const ready = ipcRenderer.listenerCount("subwake:menu-command") > 0 &&
+    ipcRenderer.listenerCount("subwake:notification-click") > 0;
+  if (ready === navigationReady) return;
+  navigationReady = ready;
+  ipcRenderer.send("subwake:navigation-ready", ready);
+}
+
+function subscribeNavigation(channel, handler) {
+  ipcRenderer.on(channel, handler);
+  syncNavigationReady();
+  return () => {
+    ipcRenderer.removeListener(channel, handler);
+    syncNavigationReady();
+  };
+}
+
 const subwakeBridge = Object.freeze({
   request(routePath, body, options) {
     const cleanOptions =
@@ -153,11 +173,7 @@ const subwakeBridge = Object.freeze({
         listener(command);
       }
     };
-    ipcRenderer.on("subwake:menu-command", handler);
-    ipcRenderer.send("subwake:menu-ready");
-    return () => {
-      ipcRenderer.removeListener("subwake:menu-command", handler);
-    };
+    return subscribeNavigation("subwake:menu-command", handler);
   },
 
   ensureBackend() {
@@ -279,6 +295,7 @@ const subwakeBridge = Object.freeze({
       title: typeof payload.title === "string" ? payload.title : "",
       body: typeof payload.body === "string" ? payload.body : "",
       deliverySeq: Number.isSafeInteger(payload.deliverySeq) ? payload.deliverySeq : undefined,
+      terminalRunId: typeof payload.terminalRunId === "string" ? payload.terminalRunId : undefined,
       locale: supportedLocales.has(locale) ? locale : undefined,
       tag: typeof payload.tag === "string" ? payload.tag : undefined,
       sessionId:
@@ -309,10 +326,7 @@ const subwakeBridge = Object.freeze({
         });
       }
     };
-    ipcRenderer.on("subwake:notification-click", handler);
-    return () => {
-      ipcRenderer.removeListener("subwake:notification-click", handler);
-    };
+    return subscribeNavigation("subwake:notification-click", handler);
   },
 
   gitStatus(cwd) {
@@ -463,17 +477,6 @@ const subwakeBridge = Object.freeze({
 
   listAccounts() {
     return ipcRenderer.invoke("subwake:accounts-list");
-  },
-
-  addChatgptAccount(label) {
-    return ipcRenderer.invoke(
-      "subwake:accounts-add-chatgpt",
-      typeof label === "string" ? label : undefined
-    );
-  },
-
-  cancelChatgptAccountAdd() {
-    return ipcRenderer.invoke("subwake:accounts-cancel-chatgpt");
   },
 
   addApiAccount(input) {
@@ -708,8 +711,8 @@ const subwakeBridge = Object.freeze({
     );
   },
 
-  v1StartChatgptLogin() {
-    return ipcRenderer.invoke("subwake:v1-chatgpt-login-start");
+  v1StartChatgptLogin(options) {
+    return ipcRenderer.invoke("subwake:v1-chatgpt-login-start", options);
   },
 
   pickSingleFile(options) {

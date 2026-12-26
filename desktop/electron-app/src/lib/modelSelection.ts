@@ -16,7 +16,7 @@ export interface ChatModelDefault {
 // An explicit model_id still wins, without overwriting this inherited choice.
 export function chatModelDefault(
   settings: V1ChatSettings, top: boolean, roles: V1Role[],
-  orchestration?: V1OrchestrationSettings | null
+  orchestration?: V1OrchestrationSettings | null, defaultId?: string | null
 ): ChatModelDefault {
   const role = settings.role_id ? roles.find((item) => item.id === settings.role_id) : null;
   const lead = top && orchestration?.enabled ? orchestration.roles.lead : null;
@@ -29,7 +29,7 @@ export function chatModelDefault(
   const portable = role?.effort ? { roleEffort: role.effort } : {};
   if (lead?.model_id) return { id: lead.model_id, source: "lead", effort: lead.effort, ...portable };
   if (settings.role_id && (!role || role.model_hint)) return { source: "role", unresolved: true, ...portable };
-  return { source: "catalog", ...portable };
+  return { source: "catalog", ...(defaultId ? { id: defaultId } : {}), ...portable };
 }
 
 export function inheritedModelEffort(

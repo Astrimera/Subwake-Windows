@@ -22,7 +22,11 @@ npm --prefix desktop/electron-app run build
 .\Subwake.exe
 ```
 
-In Subwake, open **Settings → Models & API**. Sign in with your ChatGPT subscription, import a local Codex sign-in, or connect a Responses or Chat Completions API provider.
+In Subwake, open **Settings → Models & API**. Choose **Sign in with ChatGPT** and allow ChatGPT plan usage in your browser, or connect your own Responses or Chat Completions API provider.
+
+Subwake uses [OpenAI’s direct sign-in flow for local open-source apps](https://developers.openai.com/siwc/token-sharing-open-source). After upgrading, sign in again for each previous subscription profile. Existing chats, projects, model settings and custom API connections stay on the device. Use the account list to switch profiles. Subwake never switches accounts automatically when a plan reaches its limit.
+
+The selected account determines which models and speed tiers are available. [Manage your plan usage in ChatGPT](https://chatgpt.com/settings/usage), then resume the profile in Subwake. [Preview limits](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations) apply to subscription requests. Persistent mode on supported Astra models uses Subwake’s local scheduling. Audio and video require a compatible custom API provider.
 
 ## Windows update releases
 

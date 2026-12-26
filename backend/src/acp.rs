@@ -133,6 +133,7 @@ pub struct DetectedCliAgent {
     pub supports_stream_json: bool,
     pub supports_resume: bool,
     pub supports_read_only: bool,
+    pub supports_model: bool,
     pub install_hint: String,
     pub desktop_channels: Vec<desktop::DesktopChannel>,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -161,6 +162,7 @@ pub fn detect_local_cli_agents() -> Vec<DetectedCliAgent> {
                 supports_stream_json: entry.supports_stream_json,
                 supports_resume: entry.supports_resume,
                 supports_read_only: entry.supports_read_only,
+                supports_model: adapters::supports_cli_model(entry.kind),
                 install_hint: entry.install_hint.into(),
                 desktop_channels: Vec::new(),
                 desktop_config: String::new(),
@@ -204,6 +206,7 @@ fn desktop_catalog(
                 supports_stream_json: false,
                 supports_resume: false,
                 supports_read_only: false,
+                supports_model: false,
                 install_hint: format!(
                     "Open a local session in {name}, then choose Connect directly in Subwake."
                 ),
@@ -441,6 +444,9 @@ fn check_worker_protocol(
             "desktop workers do not accept arguments, environment variables or a model override",
         ));
     }
+    if protocol != "desktop" {
+        adapters::check_cli_model(kind, model)?;
+    }
     Ok(())
 }
 
@@ -500,11 +506,16 @@ impl Store {
     }
 
     pub async fn acp_workers(&self) -> Result<Vec<AcpWorker>> {
-        Ok(
-            sqlx::query_as("SELECT * FROM acp_workers ORDER BY updated_at DESC, id")
-                .fetch_all(&self.pool)
-                .await?,
+        let mut rows = sqlx::query_as::<_, AcpWorker>(
+            "SELECT * FROM acp_workers ORDER BY updated_at DESC, id",
         )
+        .fetch_all(&self.pool)
+        .await?;
+        // The original stored capability only considered the kind, not ACP.
+        for worker in &mut rows {
+            worker.read_only_supported = adapters::supports_read_only(&worker.kind, &worker.protocol);
+        }
+        Ok(rows)
     }
 
     pub(crate) async fn desktop_workers(&self) -> Result<Vec<AcpWorker>> {
@@ -689,9 +700,7 @@ impl Store {
             })
             .transpose()?;
         let clean_env = sanitize_env_map(&input.env)?;
-        let read_only_supported = adapters::catalog_entry(kind)
-            .map(|e| e.supports_read_only)
-            .unwrap_or(false);
+        let read_only_supported = adapters::supports_read_only(kind, protocol);
         let ts = now();
         let mut tx = self.write().await?;
         // Two windows may finish discovery at the same time. Only automatic
@@ -815,9 +824,7 @@ impl Store {
             None => existing.env_json.clone(),
         };
         let enabled = patch.enabled.unwrap_or(existing.enabled);
-        let read_only_supported = adapters::catalog_entry(&kind)
-            .map(|e| e.supports_read_only)
-            .unwrap_or(false);
+        let read_only_supported = adapters::supports_read_only(&kind, &protocol);
         let ts = now();
         let mut tx = self.write().await?;
         if rebind {

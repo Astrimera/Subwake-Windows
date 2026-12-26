@@ -6,6 +6,8 @@ use crate::error::{Fault, Result};
 mod fork_files;
 mod legacy_forks;
 mod rewind_files;
+#[cfg(test)]
+mod rewind_tests;
 pub(super) use legacy_forks::repair_legacy_forks;
 
 use crate::files::diff::{FileDiff, TurnDiffSummary, unified_file_diff};
@@ -61,6 +63,30 @@ pub struct RewindRequest {
 impl RewindRequest {
     pub(crate) fn rewinds_conversation(&self) -> bool {
         matches!(self.mode, RewindMode::Conversation | RewindMode::Both)
+    }
+
+    async fn validate_target(&self, db: &mut sqlx::SqliteConnection, chat_id: &str) -> Result<()> {
+        // Zero is the explicit beginning of the chat. Positive message IDs
+        // are global and can have gaps, so a high-water mark is insufficient.
+        if self.target_message_seq == 0 {
+            return Ok(());
+        }
+        // A file-only checkpoint can outlive its message after a history edit.
+        // It must never authorize a conversation rewind.
+        let valid: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE chat_id=?1 AND seq=?2)
+             OR (?3 AND EXISTS(SELECT 1 FROM file_snapshots
+                 WHERE chat_id=?1 AND after_message_seq=?2))",
+        )
+        .bind(chat_id)
+        .bind(self.target_message_seq)
+        .bind(self.mode == RewindMode::Files)
+        .fetch_one(db)
+        .await?;
+        if self.target_message_seq < 0 || !valid {
+            return Err(Fault::invalid("invalid rewind target for this chat"));
+        }
+        Ok(())
     }
 }
 
@@ -184,6 +210,7 @@ impl Store {
                     "total_added": summary.total_added,
                     "total_removed": summary.total_removed,
                     "files": summary.files.iter().map(|f| json!({
+                        "workspace_root": f.workspace_root,
                         "path": f.path,
                         "status": f.status,
                         "lines_added": f.lines_added,
@@ -214,18 +241,18 @@ impl Store {
 
     fn build_turn_diff(&self, run_id: &str, rows: Vec<FileSnapshotRow>) -> Result<TurnDiffSummary> {
         const PREVIEW_BUDGET: usize = 2 * 1024 * 1024;
-        let mut by_path: BTreeMap<String, (Option<String>, Option<String>)> = BTreeMap::new();
+        let mut by_path = BTreeMap::new();
         for row in rows {
-            by_path
-                .entry(row.rel_path)
-                .and_modify(|(_, latest_after)| *latest_after = row.after_sha256.clone())
-                .or_insert((row.before_sha256, row.after_sha256));
+            let (_, latest_after) = by_path
+                .entry((row.workspace_root, row.rel_path))
+                .or_insert((row.before_sha256, None));
+            *latest_after = row.after_sha256;
         }
         let mut files: Vec<FileDiff> = Vec::new();
         let mut total_added = 0usize;
         let mut total_removed = 0usize;
         let mut combined = String::new();
-        for (path, (before_sha, after_sha)) in by_path {
+        for ((root, path), (before_sha, after_sha)) in by_path {
             if before_sha == after_sha {
                 continue;
             }
@@ -238,6 +265,7 @@ impl Store {
                 .map(|s| self.read_snapshot_blob(s))
                 .transpose()?;
             let mut diff = unified_file_diff(&path, before_bytes.as_deref(), after_bytes.as_deref());
+            diff.workspace_root = Some(root);
             if combined.len() + diff.unified_diff.len() > PREVIEW_BUDGET {
                 diff.unified_diff = "... (turn diff truncated)\n".into();
             }
@@ -278,6 +306,9 @@ impl Store {
             let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM file_snapshots WHERE chat_id=? AND after_message_seq>=?)")
                 .bind(chat_id).bind(req.target_message_seq).fetch_one(&self.pool).await?;
             if exists {
+                // Acquiring an agent's worktree can provision it on disk.
+                req.validate_target(&mut *self.pool.acquire().await?, chat_id)
+                    .await?;
                 Some(self.workspace_with_lease(&chat).await?)
             } else {
                 None
@@ -287,6 +318,7 @@ impl Store {
         };
         // Worktree cleanup and provisioning acquire the worktree lease before the SQLite writer.
         let mut tx = self.write().await?;
+        req.validate_target(&mut tx, chat_id).await?;
         let active_runs: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM runs r JOIN chats c ON c.id=r.chat_id
              WHERE (c.id=? OR (? AND c.project_id=?)) AND r.state NOT IN ('succeeded','failed','cancelled')",
@@ -342,9 +374,12 @@ impl Store {
 
         let mut deleted_messages = 0u64;
         if req.rewinds_conversation() {
-            // Clear inputs/tasks pointers referencing deleted messages first so FKs stay valid.
+            // Unapplied receipts sort immediately after accepted_after, even
+            // when the cut is the last live message. Keep retry identities.
             sqlx::query(
-                "UPDATE inputs SET message_seq=NULL,rewound=1 WHERE message_seq IN (SELECT seq FROM messages WHERE chat_id=? AND seq>?)",
+                "UPDATE inputs SET message_seq=NULL,rewound=1
+                 WHERE run_id IN (SELECT id FROM runs WHERE chat_id=?1) AND rewound=0
+                   AND (message_seq>?2 OR (message_seq IS NULL AND accepted_after>=?2))",
             )
             .bind(chat_id)
             .bind(req.target_message_seq)
@@ -367,6 +402,7 @@ impl Store {
                 .bind(chat_id)
                 .execute(&mut *tx)
                 .await?;
+            super::plans::invalidate_rewound_plan(&mut tx, chat_id).await?;
             if deleted_messages > 0 {
                 super::work_memory::invalidate_missing_sources(&mut tx).await?;
                 if chat.kind != "top" {
@@ -375,7 +411,6 @@ impl Store {
             }
             if chat.kind == "top" {
                 if deleted_messages > 0 {
-                    super::plans::invalidate_rewound_plan(&mut tx, chat_id).await?;
                     super::commitments::invalidate_missing_sources(&mut tx).await?;
                 }
                 // A merged episode may start before the cut and end after it.
@@ -412,10 +447,19 @@ impl Store {
                 }
             }
             // A conversation rewind is a separate destructive operation. Don't
-            // let older undo entries reintroduce messages beyond its cut.
-            sqlx::query("DELETE FROM chat_deletions WHERE chat_id=? AND id IN (
-                    SELECT batch FROM deleted_messages WHERE seq>?)")
-                .bind(chat_id).bind(req.target_message_seq).execute(&mut *tx).await?;
+            // let undo reintroduce messages or closed receipts beyond its cut.
+            sqlx::query(
+                "DELETE FROM chat_deletions WHERE chat_id=?1 AND (
+                    EXISTS (SELECT 1 FROM deleted_messages
+                            WHERE batch=chat_deletions.id AND seq>?2)
+                    OR EXISTS (SELECT 1 FROM deleted_inputs d JOIN inputs i ON i.seq=d.seq
+                               WHERE d.batch=chat_deletions.id AND d.message_seq IS NULL
+                                 AND i.accepted_after>=?2))",
+            )
+            .bind(chat_id)
+            .bind(req.target_message_seq)
+            .execute(&mut *tx)
+            .await?;
             super::history::reset_cli_history(&mut tx, chat_id).await?;
             sqlx::query("UPDATE chats SET read_seq=MIN(read_seq, ?), history_revision=history_revision+1, updated_at=? WHERE id=?")
                 .bind(req.target_message_seq)
@@ -465,7 +509,74 @@ impl Store {
         copy_history: bool,
     ) -> Result<Chat> {
         let mut tx = self.write().await?;
-        let source = require_chat(&mut tx, source_chat_id).await?;
+        let (forked, files) = self
+            .stage_fork(&mut tx, source_chat_id, req, worker, copy_history)
+            .await?;
+        self.commit(tx).await?;
+        files.commit();
+        if copy_history {
+            self.chat(&forked.id).await
+        } else {
+            Ok(forked)
+        }
+    }
+
+    /// The internal call row is the unique dispatch key. Store its receipt in
+    /// the same transaction as the child, before the normal post-tool hook.
+    pub(crate) async fn spawn_codex_agent(
+        &self,
+        parent: &Run,
+        call_id: &str,
+        title: String,
+        worker: (crate::types::ChatSettings, super::Submission),
+        copy_history: bool,
+        mut response: Value,
+    ) -> Result<String> {
+        let mut tx = self.write().await?;
+        let prior: Option<String> = sqlx::query_scalar(
+            "SELECT json_extract(c.output,'$.output') FROM calls c JOIN runs r ON r.id=c.run_id
+             WHERE c.id=? AND c.run_id=? AND r.chat_id=? AND r.state='running'
+               AND r.cancel_requested=0 AND c.state='running' AND json_extract(c.call,'$.name')='spawn_agent'",
+        )
+        .bind(call_id)
+        .bind(&parent.id)
+        .bind(&parent.chat_id)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or_else(|| Fault::conflict("spawn_agent call is no longer running"))?;
+        if let Some(text) = prior {
+            return Ok(text);
+        }
+        let req = ForkRequest { title: Some(title), ..Default::default() };
+        let (forked, files) = self
+            .stage_fork(&mut tx, &parent.chat_id, req, Some(worker), copy_history)
+            .await?;
+        response["agent_id"] = json!(forked.id);
+        super::secret_history::redact_output("spawn_agent", &mut response);
+        let text = response.to_string();
+        let receipt = json!({"ok":true, "output":text, "__codex_wire_type":"function_call_output"});
+        let updated = sqlx::query("UPDATE calls SET output=? WHERE id=? AND output IS NULL")
+            .bind(receipt.to_string())
+            .bind(call_id)
+            .execute(&mut *tx)
+            .await?;
+        if updated.rows_affected() != 1 {
+            return Err(Fault::conflict("spawn_agent receipt changed"));
+        }
+        self.commit(tx).await?;
+        files.commit();
+        Ok(text)
+    }
+
+    async fn stage_fork(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        source_chat_id: &str,
+        req: ForkRequest,
+        worker: Option<(crate::types::ChatSettings, super::Submission)>,
+        copy_history: bool,
+    ) -> Result<(Chat, fork_files::ForkFiles)> {
+        let source = require_chat(tx, source_chat_id).await?;
         if req
             .expected_history_revision
             .is_some_and(|revision| revision != source.history_revision)
@@ -502,13 +613,13 @@ impl Store {
             super::ChatMode::Workspace
         };
         if let Some(settings) = &worker_settings {
-            super::requests::validate_chat_settings(&mut tx, settings).await?;
+            super::requests::validate_chat_settings(tx, settings).await?;
         }
         let parent = worker_settings
             .as_ref()
             .map(|_| (&source, crate::agents::DelegationTarget::Worker));
         let forked = insert_chat(
-            &mut tx,
+            tx,
             super::NewChat {
                 title: Some(title),
                 project_id: source.project_id.clone(),
@@ -519,16 +630,15 @@ impl Store {
         )
         .await?;
 
+        let mut files = fork_files::ForkFiles::default();
         if !copy_history {
             if let Some(request) = submission {
-                let child = super::requests::insert_submission(&mut tx, &forked, None, false, request).await?;
-                super::usage_budget::link_fork(&mut tx, &child, source_chat_id).await?;
+                let child = super::requests::insert_submission(tx, &forked, None, false, request).await?;
+                super::usage_budget::link_fork(tx, &child, source_chat_id).await?;
             }
-            self.commit(tx).await?;
-            return Ok(forked);
+            return Ok((forked, files));
         }
 
-        let mut files = fork_files::ForkFiles::default();
         // Bound the in-memory copy even for a long transcript. The source remains
         // in one write transaction so a concurrent range edit cannot mix versions.
         let mut cursor = 0;
@@ -542,7 +652,7 @@ impl Store {
             .bind(source_chat_id)
             .bind(cursor)
             .bind(cutoff)
-            .fetch_all(&mut *tx)
+            .fetch_all(&mut **tx)
             .await?;
             let last_page = messages.len() < 64;
             for mut msg in messages {
@@ -569,9 +679,9 @@ impl Store {
                     }
                 }
                 files
-                    .copy_for_message(self, &mut tx, source_chat_id, &forked.id, &mut msg.item)
+                    .copy_for_message(self, tx, source_chat_id, &forked.id, &mut msg.item)
                     .await?;
-                super::events::insert_message(&mut tx, &forked.id, None, &msg.item, msg.created_at)
+                super::events::insert_message(tx, &forked.id, None, &msg.item, msg.created_at)
                     .await?;
             }
             if last_page || cursor == cutoff {
@@ -582,7 +692,7 @@ impl Store {
             return Err(Fault::conflict("branch source history changed"));
         }
         event(
-            &mut tx,
+            tx,
             "chat.forked",
             Some(&forked.id),
             None,
@@ -591,11 +701,9 @@ impl Store {
         )
         .await?;
         if let Some(request) = submission {
-            let child = super::requests::insert_submission(&mut tx, &forked, None, false, request).await?;
-            super::usage_budget::link_fork(&mut tx, &child, source_chat_id).await?;
+            let child = super::requests::insert_submission(tx, &forked, None, false, request).await?;
+            super::usage_budget::link_fork(tx, &child, source_chat_id).await?;
         }
-        self.commit(tx).await?;
-        files.commit();
-        self.chat(&forked.id).await
+        Ok((forked, files))
     }
 }

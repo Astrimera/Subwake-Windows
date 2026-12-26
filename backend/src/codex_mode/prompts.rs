@@ -52,7 +52,7 @@ fn lf(s: &str) -> String {
 /// Select and render Codex base instructions for `model_slug`, prioritizing:
 /// 1. Explicit `.subwake/config.toml` `base_instructions`
 /// 2. Server-delivered `model_messages.instructions_template` / `base_instructions`
-///    cached from `/backend-api/codex/models`
+///    cached from `/v1/models`
 /// 3. Bundled fallback prompt (`gpt-5.2-codex_prompt.md` or upgraded `prompt.md`).
 pub fn render_base_instructions(model_slug: &str, cfg: &CodexConfig) -> String {
     render_base_instructions_for_model(model_slug, None, cfg)

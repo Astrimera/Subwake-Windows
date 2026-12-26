@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { usePaneResize } from "../lib/usePaneResize";
+import { activeModal } from "../lib/dialogFocus";
 import { useI18n } from "../i18n";
 import { cn } from "../lib/format";
 import { desktopBridge, hasDesktopBridge } from "../lib/ipc";
@@ -168,8 +169,7 @@ export const BrowserPanel = React.memo(function BrowserPanel({
       if (event.defaultPrevented || event.isComposing || event.keyCode === 229 ||
         !(event.ctrlKey || event.metaKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== "l") return;
       const address = omniboxRef.current;
-      if (!address?.checkVisibility() || address.closest("[inert]") ||
-        document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+      if (!address?.checkVisibility() || address.closest("[inert]") || activeModal()) return;
       event.preventDefault();
       address.focus({ preventScroll: true });
       address.select();
@@ -206,7 +206,34 @@ export const BrowserPanel = React.memo(function BrowserPanel({
   }, [stageSize.width, stageSize.height, logicalWidth, logicalHeight]);
 
   const showStartPage = isBlankTab(activeTab);
-  const effectiveOccluded = occluded || resMenuOpen;
+  // Native WebContentsView is always above the renderer, regardless of z-index.
+  // Include independently mounted portals (worker editor, dialogs in pages, etc.).
+  const [modalVisible, setModalVisible] = useState(false);
+  useLayoutEffect(() => {
+    if (!active) return;
+    const selector = '[aria-modal="true"], dialog[open]';
+    const sync = () => {
+      setModalVisible(Array.from(document.querySelectorAll<HTMLElement>(selector)).some(
+        (dialog) => !dialog.closest('[hidden], [inert], [aria-hidden="true"]')
+          && dialog.getClientRects().length > 0 && getComputedStyle(dialog).visibility !== "hidden"
+      ));
+    };
+    const containsDialog = (node: Node) => node instanceof Element &&
+      (node.matches(selector) || !!node.querySelector(selector));
+    const observer = new MutationObserver((records) => {
+      // Avoid a layout read on every streamed chat token.
+      if (records.some((r) => r.type === "attributes"
+          ? r.attributeName === "aria-modal" || r.attributeName === "open" || containsDialog(r.target)
+          : Array.from(r.addedNodes).some(containsDialog) || Array.from(r.removedNodes).some(containsDialog))) sync();
+    });
+    observer.observe(document.body, {
+      subtree: true, childList: true, attributes: true,
+      attributeFilter: ["aria-modal", "open", "hidden", "inert", "aria-hidden"],
+    });
+    sync();
+    return () => observer.disconnect();
+  }, [active]);
+  const effectiveOccluded = occluded || resMenuOpen || modalVisible;
   const shouldShowNativeView = active && !effectiveOccluded && !showStartPage;
   useLayoutEffect(() => {
     omniboxRef.current?.blur();
@@ -446,13 +473,16 @@ export const BrowserPanel = React.memo(function BrowserPanel({
           ))}
         </nav>
       )}
-      <div className="cy-browser-tabstrip">
-        {mode === "dock" && groupId !== undefined && (
-          <span className="cy-browser-dock-group" title={groupName(groupId)}>
-            {groupId ? <IconFolder size={14} /> : <IconGlobe size={14} />}
-            <span className="cy-browser-group-title">{groupName(groupId)}</span>
+      {mode === "dock" && (
+        <header className="cy-browser-dock-caption">
+          <span className="cy-browser-dock-group" title={groupId === undefined ? t("nav.browser") : groupName(groupId)}>
+            {groupId ? <IconFolder size={15} /> : <IconGlobe size={15} />}
+            <span className="cy-browser-group-title">{groupId === undefined ? t("nav.browser") : groupName(groupId)}</span>
+            {tabs.length > 0 && <span className="cy-browser-group-count">{tabs.length}</span>}
           </span>
-        )}
+        </header>
+      )}
+      <div className="cy-browser-tabstrip">
         <div className="cy-browser-tabs-scroll" role="tablist" ref={tabStrip}
           onKeyDown={stepBrowserStrip} onWheel={scrollBrowserStrip}>
           {tabs.length === 0 ? (

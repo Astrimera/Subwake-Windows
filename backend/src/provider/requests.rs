@@ -1,10 +1,21 @@
 use super::{
     ContextFile, Definition, RegistryReply,
-    registry::{Wire, normalize_chatgpt_service_tier},
+    registry::{ModelSpec, Wire, normalize_chatgpt_service_tier},
 };
 use crate::types::Item;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+
+/// Keep the two Chat Completions adapters in sync. The stream flag already
+/// reflects this model's capability overrides.
+pub(crate) fn chat_options(body: &mut Value, model: &ModelSpec, effort: Option<&str>) {
+    if body["stream"] == true {
+        body["stream_options"] = json!({"include_usage": true});
+    }
+    if let Some(level) = effort.or(model.default_reasoning_level.as_deref()) {
+        body["reasoning_effort"] = json!(model.canonical_effort(level));
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 pub fn request(
@@ -60,7 +71,7 @@ pub fn request(
         }
         let effective_effort = effort.or(model.default_reasoning_level.as_deref());
         if let Some(level) = effective_effort {
-            let mut reasoning = json!({"effort":crate::store::persistent::responses_effort(level)});
+            let mut reasoning = json!({"effort":crate::store::persistent::responses_effort(model.canonical_effort(level))});
             if (is_chatgpt || is_official_openai) && !matches!(level, "none" | "minimal") {
                 reasoning["summary"] = json!("auto");
             }
@@ -73,9 +84,7 @@ pub fn request(
         }
     } else {
         input.push(json!({"role":"system","content":instructions}));
-        if let Some(level) = effort {
-            body["reasoning_effort"] = json!(level);
-        }
+        chat_options(&mut body, model, effort);
     }
     let mut tool_images = Vec::new();
     // The byte/count plan is per immutable attachment, not per mention.
@@ -119,6 +128,8 @@ pub fn request(
                             if inlined.insert(id.as_str()) {
                                 images.push(image(data, is_responses));
                             }
+                        } else if let Some(part) = super::multimodal::reference(id, file) {
+                            if inlined.insert(id.as_str()) { images.push(part); }
                         } else if file.media_type.starts_with("image/") {
                             text.push_str(
                                 " [Image bytes omitted: model capability, format, or image budget]",
@@ -270,6 +281,7 @@ pub fn request(
     } else if is_chatgpt && is_responses {
         body["tools"] = json!([]);
     }
+    super::multimodal::finalize(model, effort.or(model.default_reasoning_level.as_deref()), &mut body);
     body
 }
 
@@ -391,6 +403,17 @@ fn append_tool_images(input: &mut Vec<Value>, images: &mut Vec<Value>, responses
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn non_streaming_chat_keeps_explicit_effort_and_omits_usage_options() {
+        let model = serde_json::from_value(json!({
+            "name":"test","model":"gpt-test","wire":"chat_completions",
+            "stream":false,"default_reasoning_level":"high"
+        })).unwrap();
+        let mut body = json!({"stream":false});
+        chat_options(&mut body, &model, Some("ultra"));
+        assert_eq!(body, json!({"stream":false,"reasoning_effort":"max"}));
+    }
 
     #[test]
     fn task_attachment_metadata_cannot_move_to_an_unrelated_tool() {

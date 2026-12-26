@@ -1,6 +1,61 @@
 use super::*;
 
 #[tokio::test]
+async fn rebind_revokes_private_receipts_at_edit_drain_and_submit() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = Store::open(dir.path().into()).await?;
+    let service = Arc::new(Service::new(
+        store.clone(), 1, CancellationToken::new(), "http://127.0.0.1:0",
+    )?);
+    let cfg = apply_patch(&store, QqBridgeConfigPatch {
+        enabled: Some(true),
+        ..Default::default()
+    }).await?;
+    let a = store.create_chat(crate::store::NewChat {
+        title: Some("A".into()), ..Default::default()
+    }).await?.id;
+    let b = store.create_chat(crate::store::NewChat {
+        title: Some("B".into()), ..Default::default()
+    }).await?.id;
+    let user = "100001";
+    let bind = |chat: &str, prev: Option<String>| ChatBindingUpsert {
+        qq_user: user.into(), chat_id:chat.into(), expected_chat_id:prev,
+        label:None, forward_approvals:None, sync_all_replies:None,
+    };
+    upsert_chat_binding(&store, bind(&a, None)).await?;
+    for mid in 1..=3 {
+        ingest_onebot_event(&service, &cfg, json!({
+            "post_type":"message","message_type":"private","user_id":user,
+            "message_id":mid,"message":if mid == 1 { "/help" } else { "test" }
+        })).await?;
+    }
+    // Simulate stale receipts from a release that did not revoke on rebind.
+    sqlx::query("UPDATE qq_bridge_chat_bindings SET chat_id=? WHERE qq_user=?")
+        .bind(&b).bind(user).execute(&store.pool).await?;
+    crate::qq_bridge::inbox::submit(
+        &store, "msg:100001:3", user, &b, "",
+        Input { text:"test".into(),files:vec![],injected_prefix:None },
+    ).await?;
+    assert!(drain_inbox(&service).await?);
+    upsert_chat_binding(&store, bind(&a, Some(b.clone()))).await?;
+    ingest_onebot_event(&service, &cfg, json!({
+        "post_type":"message","message_type":"private","user_id":user,
+        "message_id":4,"message":"test"
+    })).await?;
+    upsert_chat_binding(&store, bind(&b, Some(a.clone()))).await?;
+    upsert_chat_binding(&store, bind(&a, Some(b.clone()))).await?;
+    assert!(!drain_inbox(&service).await?);
+    let receipts = recent_incoming(&store, 10).await?;
+    assert_eq!(receipts.len(), 4);
+    assert!(receipts.iter().all(|r| r.status=="revoked" && r.target_chat_id.as_ref()==Some(&a)));
+    assert!(recent_outgoing(&store, 10).await?.is_empty());
+    let runs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM runs")
+        .fetch_one(&store.pool).await?;
+    assert_eq!(runs, 0);
+    Ok(())
+}
+
+#[tokio::test]
 async fn large_attachments_survive_spooling_and_receipt_without_inlining() -> anyhow::Result<()> {
     use std::io::{Read, Seek, SeekFrom, Write};
 

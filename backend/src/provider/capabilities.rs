@@ -1,7 +1,7 @@
 pub mod probe;
 pub mod selection;
 
-use super::registry::Model;
+use super::registry::{Model, Wire};
 use crate::{
     error::{Fault, Result},
     store::{Store, emit},
@@ -30,18 +30,35 @@ struct Probed {
     account: Option<String>,
     persistent_wire: Option<String>,
     checks: BTreeMap<String, Observation>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    adapted_responses: BTreeMap<String, Observation>,
 }
 
 #[derive(Default, Serialize)]
 pub struct Capabilities {
     pub overrides: BTreeMap<String, bool>,
     pub checks: BTreeMap<String, Observation>,
+    #[serde(skip)]
+    pub(crate) binding: String,
+    #[serde(skip)]
+    adapted_responses: Option<BTreeMap<String, Observation>>,
 }
 
 impl Capabilities {
-    pub fn rejection(&self, level: &str) -> Option<&Observation> {
+    pub(crate) fn tools_enabled(&self) -> bool {
+        self.overrides.get("tools") != Some(&false)
+    }
+
+    pub fn rejection(&self, wire: Wire, level: &str) -> Option<&Observation> {
         let key = format!("effort:{level}");
-        self.checks.get(&key).filter(|v| v.rejected && self.overrides.get(&key) != Some(&true))
+        // Astra Persistent always uses Responses, including manual probes.
+        // Other efforts may take either route depending on the attachments.
+        let checks = if wire == Wire::Responses && level != "persistent" {
+            self.adapted_responses.as_ref().unwrap_or(&self.checks)
+        } else {
+            &self.checks
+        };
+        checks.get(&key).filter(|v| v.rejected && self.overrides.get(&key) != Some(&true))
     }
 
     pub fn supports(&self, feature: &str) -> bool {
@@ -90,7 +107,7 @@ pub(super) fn fingerprint(model: &Model) -> Result<String> {
 
 async fn account(db: &mut SqliteConnection, model: &Model) -> Result<Option<String>> {
     if model.spec.auth.is_api() { return Ok(None); }
-    Ok(sqlx::query_scalar("SELECT id FROM chatgpt_accounts ORDER BY is_active DESC,updated_at DESC,id DESC LIMIT 1")
+    Ok(sqlx::query_scalar("SELECT id FROM chatgpt_plan_profiles WHERE is_active=1 AND status='connected' AND limited=0")
         .fetch_optional(db).await?)
 }
 
@@ -100,14 +117,15 @@ pub async fn read(db: &mut SqliteConnection, model: &Model) -> Result<Capabiliti
             .bind(&model.id)
             .fetch_optional(&mut *db)
             .await?;
+    let binding = fingerprint(model)?;
     let Some((probe, overrides)) = saved else {
-        return Ok(Capabilities::default());
+        return Ok(Capabilities { binding, ..Default::default() });
     };
     let mut probe: Probed = serde_json::from_str(&probe)?;
     // Older builds probed the public mode name as a raw Responses effort.
     // Keep unrelated observations and explicit overrides intact.
-    if model.spec.wire == super::Wire::Responses
-        && probe.persistent_wire.as_deref() != Some(crate::store::persistent::responses_effort("persistent"))
+    if (model.spec.wire == super::Wire::Responses || model.spec.is_astra63())
+        && probe.persistent_wire.as_deref() != Some(super::multimodal::persistent_wire(&model.spec))
     {
         probe.checks.remove("effort:persistent");
     }
@@ -117,12 +135,14 @@ pub async fn read(db: &mut SqliteConnection, model: &Model) -> Result<Capabiliti
             .strip_prefix("effort:")
             .is_none_or(|level| model.spec.efforts.iter().any(|allowed| allowed == level))
     });
+    if probe.binding != binding || probe.account != account(db, model).await? {
+        probe = Probed::default();
+    }
     Ok(Capabilities {
-        checks: if probe.binding == fingerprint(model)? && probe.account == account(db, model).await? {
-            probe.checks
-        } else {
-            BTreeMap::new()
-        },
+        binding,
+        checks: probe.checks,
+        adapted_responses: (model.spec.wire == Wire::ChatCompletions && model.spec.is_astra63())
+            .then_some(probe.adapted_responses),
         overrides,
     })
 }
@@ -181,6 +201,7 @@ impl Store {
     pub(crate) async fn record_probes(
         &self,
         selected: &super::RegistryReply,
+        configured_binding: &str,
         checks: BTreeMap<String, Observation>,
     ) -> Result<Capabilities> {
         let model = &selected.model;
@@ -188,20 +209,24 @@ impl Store {
         let current = super::registry::select_model(&mut tx, Some(&model.id), None).await?;
         let binding = fingerprint(&current)?;
         let account = account(&mut tx, &current).await?;
-        // The engine may have applied the user's streaming/vision overrides.
-        let mut effective = current.clone();
-        let previous = read(&mut tx, &current).await?;
-        effective.spec.stream = previous.overrides.get("streaming").copied().unwrap_or(effective.spec.stream);
-        effective.spec.image_input = previous.use_if_verified("vision", effective.spec.image_input);
-        if (fingerprint(model)? != binding && fingerprint(&effective)? != fingerprint(model)?)
+        // Compare the configuration captured before overrides and routing.
+        // The ephemeral Responses URL and wire need not match the saved Chat spec.
+        if binding != configured_binding
             || account.as_deref() != selected.chatgpt.as_ref().map(|a| a.row_id.as_str())
         {
             return Err(Fault::conflict(
                 "model connection changed during capability testing",
             ));
         }
-        let mut previous = previous.checks;
+        let previous = read(&mut tx, &current).await?;
+        let mut primary = previous.checks;
+        let mut adapted_responses = previous.adapted_responses.unwrap_or_default();
         for (key, observation) in checks {
+            let previous = if current.spec.wire != model.spec.wire && key != "effort:persistent" {
+                &mut adapted_responses
+            } else {
+                &mut primary
+            };
             // A timeout or authentication failure does not revise an explicit rejection.
             if observation.status == "failed" && !observation.rejected
                 && previous.get(&key).is_some_and(|o| o.rejected) { continue; }
@@ -210,8 +235,9 @@ impl Store {
         let probed = Probed {
             binding,
             account,
-            persistent_wire: Some(crate::store::persistent::responses_effort("persistent").into()),
-            checks: previous,
+            persistent_wire: Some(super::multimodal::persistent_wire(&current.spec).into()),
+            checks: primary,
+            adapted_responses,
         };
         sqlx::query(
             "INSERT INTO model_capabilities(model_id,probed,overrides) VALUES(?,?,'{}')

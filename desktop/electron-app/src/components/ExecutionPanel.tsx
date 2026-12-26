@@ -9,7 +9,7 @@ import { IconCheck, IconRefresh, IconTerminal, IconUndo } from "./Icons";
 
 function message(error: unknown, t: I18nContextValue["t"]) {
   const raw = error instanceof Error ? error.message : String(error);
-  if (/checkpoints changed/.test(raw)) return t("inspector.versionsChanged");
+  if (/checkpoints changed|invalid rewind target/.test(raw)) return t("inspector.versionsChanged");
   if (/active runs in this chat/.test(raw)) return t("inspector.restoreActive");
   if (/snapshot workspace changed/.test(raw)) return t("inspector.workspaceMoved");
   const conflict = raw.match(/(?:file has subsequent edits|another edit intervened between checkpoints for|file changed during rewind)\s*:?\s*(.+)$/);
@@ -33,12 +33,17 @@ function Changes({ run, revision }: { run: string; revision: number }) {
     onClick={() => setNonce(n => n + 1)}>{t("app.retry")}</button></p>;
   if (!diff) return <p role="status">{t("app.loading")}</p>;
   if (!diff.files.length) return <p className="cy-card-subtitle">{t("inspector.noNetChanges")}</p>;
+  return <FileChanges files={diff.files} />;
+}
+
+export function FileChanges({ files }: { files: RunDiff["files"] }) {
   return <div className="cy-exec-diffs">
-    {diff.files.map((file, i) => <details key={file.path} open={i === 0 && diff.files.length === 1}>
+    {files.map(file => <details key={JSON.stringify([file.workspace_root, file.path])} open={files.length === 1}>
       <summary>
         <span>{file.path}</span>{" "}
         <span className="cy-exec-added">+{file.lines_added}</span>{" "}
         <span className="cy-exec-removed">−{file.lines_removed}</span>
+        {file.workspace_root && <span className="cy-card-subtitle cy-mono">{file.workspace_root}</span>}
       </summary>
       <pre className="cy-mono" tabIndex={0}>{file.unified_diff.split("\n").map((line, n) =>
         <span key={n} className={line.startsWith("+") ? "cy-exec-added" : line.startsWith("-") ? "cy-exec-removed" : undefined}>

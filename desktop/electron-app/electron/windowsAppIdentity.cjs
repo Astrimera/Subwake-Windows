@@ -20,6 +20,41 @@ function resolveLauncher(execPath, sourceDir) {
   } catch { return null; }
 }
 
+// An older pinned Electron build could leave a second Start menu entry
+// with our AppUserModelID. Windows then uses "Electron" as the toast sender.
+// Only migrate the exact shortcut owned by this installation, never pins.
+async function repairNotificationShortcut(programs, app, shell, execPath, launcher) {
+  const old = path.join(programs, "Electron.lnk");
+  const correct = path.join(programs, APP_NAME + ".lnk");
+  const owned = (file, targets) => {
+    const info = shell.readShortcutLink(file);
+    return info.appUserModelId === APP_ID && !info.args?.trim() &&
+      targets.some(target => target.toLowerCase() === path.resolve(info.target).toLowerCase());
+  };
+  try {
+    const original = await fs.promises.lstat(old);
+    if (!original.isFile() || !owned(old, [execPath])) return;
+    try {
+      await fs.promises.copyFile(old, correct, fs.constants.COPYFILE_EXCL);
+    } catch (error) {
+      if (error.code !== "EEXIST" || !(await fs.promises.lstat(correct)).isFile() ||
+          !owned(correct, [execPath, launcher])) return;
+      const userData = app.getPath("userData");
+      if (!userData || !path.isAbsolute(userData)) return;
+      const backups = path.join(userData, "ShortcutBackups");
+      await fs.promises.mkdir(backups, { recursive: true });
+      await fs.promises.copyFile(old, path.join(backups, "Electron-" + Date.now() + ".lnk.bak"), fs.constants.COPYFILE_EXCL);
+    }
+    const now = await fs.promises.lstat(old);
+    if (now.isFile() && original.ino === now.ino && original.mtimeMs === now.mtimeMs &&
+        owned(old, [execPath]) && owned(correct, [execPath, launcher])) {
+      await fs.promises.unlink(old);
+    }
+  } catch {
+    // Missing or locked links must not block launch or other shortcut repairs.
+  }
+}
+
 async function configureInstalledWindow(win, {
   shell, app, execPath, iconPath, sourceDir, repair = true,
 }) {
@@ -46,6 +81,9 @@ async function configureInstalledWindow(win, {
       const dir = folder === "appData"
         ? path.join(base, "Microsoft", "Windows", "Start Menu", "Programs", APP_NAME)
         : base;
+      if (folder === "appData") {
+        await repairNotificationShortcut(path.dirname(dir), app, shell, execPath, launcher);
+      }
       const link = path.join(dir, `${APP_NAME}.lnk`);
       if (!(await fs.promises.stat(link)).isFile()) return;
       const current = shell.readShortcutLink(link);

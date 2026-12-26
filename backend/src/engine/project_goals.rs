@@ -18,8 +18,11 @@ impl Service {
         let chat = self.store.chat(&run.chat_id).await?;
         let selected = self
             .store
-            .resolve_model(&self.client, &run.model_id)
+            .resolve_run_model(&self.client, run)
             .await?;
+        if !self.store.model_profile(&selected.model).await?.tools_enabled() {
+            return Err(Fault::invalid("project goal decisions require a model with tools enabled"));
+        }
         let codex = self.is_codex_mode(&chat).await?;
         // Fixed length even for providers with a short prompt_cache_key limit.
         let key = crate::types::digest(&serde_json::to_vec(&(

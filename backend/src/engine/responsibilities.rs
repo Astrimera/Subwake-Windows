@@ -1,7 +1,7 @@
 use super::Service;
 use crate::error::{Fault, Result};
 use crate::store::probe_approval::ProbeAuthorization;
-use crate::store::responsibilities::{ProbeObservation, WorkTrigger};
+use crate::store::responsibilities::{DueBatch, ProbeObservation, WorkTrigger};
 use crate::types::{digest, now};
 use futures::{StreamExt, stream};
 use reqwest::{Client, Url, header};
@@ -13,27 +13,35 @@ use tokio::time::MissedTickBehavior;
 
 const MAX_PROBE_BODY_BYTES: usize = 512 * 1024;
 
-impl Service {
-    pub(super) async fn schedule_responsibilities(self: Arc<Self>) {
-        let mut timer = tokio::time::interval(Duration::from_secs(2));
+// Each batch owns a timer and waits for its previous poll. A slow probe
+// cannot delay reminders, overlap itself, or outlive scheduler shutdown.
+async fn poll_batches<F: Future<Output = Result<()>>>(
+    period: Duration,
+    poll: impl Fn(DueBatch) -> F,
+) {
+    let poll = &poll;
+    let repeat = |batch| async move {
+        let mut timer = tokio::time::interval(period);
         timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
         loop {
-            tokio::select! {
-                _ = self.shutdown.cancelled() => break,
-                _ = timer.tick() => {}
+            timer.tick().await;
+            if let Err(error) = poll(batch).await {
+                tracing::warn!(%error, ?batch, "could not poll Subwake responsibilities");
             }
-            tokio::select! {
-                _ = self.shutdown.cancelled() => break,
-                result = self.poll_responsibilities() => if let Err(error) = result {
-                    tracing::warn!(%error, "could not poll Subwake responsibilities");
-                }
-            }
+        }
+    };
+    tokio::join!(repeat(DueBatch::Scheduled), repeat(DueBatch::Probes));
+}
+
+impl Service {
+    pub(super) async fn schedule_responsibilities(self: Arc<Self>) {
+        tokio::select! {
+            _ = self.shutdown.cancelled() => {}
+            _ = poll_batches(Duration::from_secs(2), |batch| self.poll_responsibilities(batch)) => {}
         }
     }
 
-    async fn poll_responsibilities(&self) -> Result<()> {
-        let ts = now();
-
+    async fn poll_reminders(&self, ts: i64) -> Result<()> {
         if let Err(err) = self.store.poll_project_goals(ts).await {
             tracing::warn!(%err, "could not process project goals");
         }
@@ -59,8 +67,15 @@ impl Service {
             }
         }
 
-        // 3. Evaluate due responsibilities (with low-cost external probes before waking LLM).
-        let due = self.store.due_responsibilities(ts).await?;
+        Ok(())
+    }
+
+    async fn poll_responsibilities(&self, batch: DueBatch) -> Result<()> {
+        let ts = now();
+        if matches!(batch, DueBatch::Scheduled) {
+            self.poll_reminders(ts).await?;
+        }
+        let due = self.store.due_responsibility_batch(ts, Some(batch)).await?;
         stream::iter(due)
             .for_each_concurrent(4, |item| async move {
                 let observation = match &item.plan.trigger {
@@ -262,6 +277,39 @@ mod tests {
     use super::*;
     use axum::{Json, Router, extract::OriginalUri, http::HeaderMap, routing::get};
     use serde_json::json;
+
+    #[tokio::test]
+    async fn blocked_probe_does_not_delay_reminder_ticks_or_start_another_batch() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let scheduler = poll_batches(Duration::from_millis(5), |batch| {
+            tx.send(batch).unwrap();
+            async move {
+                if matches!(batch, DueBatch::Probes) {
+                    std::future::pending::<()>().await;
+                }
+                Ok(())
+            }
+        });
+        let observe = async {
+            let mut blocked = false;
+            let mut ticks = 0;
+            while ticks < 2 {
+                match rx.recv().await.unwrap() {
+                    DueBatch::Probes => {
+                        assert!(!blocked, "overlapping probe batches");
+                        blocked = true;
+                    }
+                    DueBatch::Scheduled if blocked => ticks += 1,
+                    DueBatch::Scheduled => {}
+                }
+            }
+        };
+        tokio::select! {
+            _ = scheduler => panic!("scheduler returned early"),
+            _ = observe => {}
+            _ = tokio::time::sleep(Duration::from_secs(2)) => panic!("reminder poll was blocked"),
+        }
+    }
 
     #[tokio::test]
     async fn command_probe_drains_both_streams_and_bounds_the_snapshot() -> anyhow::Result<()> {

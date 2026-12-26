@@ -227,8 +227,8 @@ window.result = (async () => {
   await click("button", "直接对话");
   await click("button", "发起任务");
   await wait(() => find("#cy-cli-launch-title"), "desktop launch form");
-  if (find("#cy-cli-launch-project") || find("[role=dialog]", "只读分析")) throw Error("CLI-only controls shown");
-  await click("[role=dialog] button[type=submit]");
+  if (find("#cy-cli-launch-project") || find("[role=dialog]")) throw Error("Launch should use a dedicated page without CLI-only controls");
+  await click(".cy-external-draft button[type=submit]");
   await click("button", "重新绑定");
   await wait(() => find("[role=dialog]", "即使选择同一通道"), "rebind warning");
   if (document.body.innerText.includes("peer:0-")) throw Error("Opaque identifiers leaked into the UI");

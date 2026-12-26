@@ -105,6 +105,7 @@ pub(crate) async fn emit(
 pub struct Store {
     pub(crate) pool: SqlitePool,
     pub root: PathBuf,
+    pub(crate) codex_compat: crate::provider::codex_compat::Compatibility,
     pub changed: Arc<Notify>,
     pub live_events: broadcast::Sender<EphemeralEvent>,
     pub(crate) qq_delivery_lock: Arc<Mutex<()>>,
@@ -140,11 +141,13 @@ impl Store {
         .await?;
         crate::coordinator_profile::initialize(&mut tx, &root).await?;
         permissions::initialize(&mut tx).await?;
+        commitments::recover_reminders(&mut tx).await?;
         tx.commit().await?;
         secret_backfill::reclaim_pages(&pool).await?;
         std::fs::create_dir_all(root.join("files")).map_err(Fault::internal)?;
         let (live_events, _) = broadcast::channel(1024);
         let store = Self {
+            codex_compat: crate::provider::codex_compat::Compatibility::installed(&root),
             pool,
             root,
             changed: Arc::new(Notify::new()),

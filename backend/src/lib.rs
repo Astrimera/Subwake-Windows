@@ -108,8 +108,7 @@ pub async fn serve(config: Config, shutdown: CancellationToken) -> Result<()> {
                 _ = sync_stop.cancelled() => break,
                 res = sync_store.sync_chatgpt_models(&sync_client) => match res {
                     Ok(val) => tracing::info!(
-                        synced = val["synced_count"].as_u64().unwrap_or(0),
-                        client_version = val["client_version"].as_str().unwrap_or_default(),
+                        synced = val["model_count"].as_u64().unwrap_or(0),
                         "Refreshed ChatGPT model catalog"
                     ),
                     Err(err) => tracing::debug!(%err, "Background ChatGPT catalog refresh skipped"),

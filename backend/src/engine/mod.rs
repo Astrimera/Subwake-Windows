@@ -8,8 +8,9 @@ mod responsibilities;
 pub(crate) mod restart;
 mod summary;
 mod tool_sessions;
-mod quota;
 mod turn;
+#[cfg(test)]
+mod agent_wait_tests;
 
 pub use crate::store::SummarySettings;
 
@@ -22,7 +23,7 @@ use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -42,13 +43,14 @@ pub struct Service {
     active: Mutex<HashMap<String, ActiveRun>>,
     suspended_tools: Mutex<HashMap<String, tool_sessions::LoadedTools>>,
     idle_tool_pool: Mutex<Vec<tool_sessions::PooledTools>>,
-    workers: usize,
+    lanes: [(RunLane, Arc<Semaphore>); 3],
 }
 
 struct ActiveRun {
     cancel: CancellationToken,
     preempt: Arc<tokio::sync::Notify>,
-    lane: RunLane,
+    // A parked wait still owns its run identity and cancellation token.
+    permit: Option<OwnedSemaphorePermit>,
 }
 
 impl Service {
@@ -74,7 +76,11 @@ impl Service {
             active: Mutex::new(HashMap::new()),
             suspended_tools: Mutex::new(HashMap::new()),
             idle_tool_pool: Mutex::new(Vec::new()),
-            workers,
+            lanes: [
+                (RunLane::Coordinator, Arc::new(Semaphore::new(1))),
+                (RunLane::Manager, Arc::new(Semaphore::new(workers.min(4)))),
+                (RunLane::Execution, Arc::new(Semaphore::new(workers))),
+            ],
         })
     }
 
@@ -97,7 +103,6 @@ impl Service {
                 }
             }
         });
-        let quota = tokio::spawn(self.clone().quota_refresh());
         let summaries = tokio::spawn(self.clone().summaries());
         let dream = tokio::spawn(self.clone().dream_loop());
         let responsibilities = tokio::spawn(self.clone().schedule_responsibilities());
@@ -146,7 +151,6 @@ impl Service {
         self.codex.shutdown_all().await;
         self.computer.shutdown().await;
         self.qq_bridge.shutdown().await;
-        quota.await?;
         summaries.await?;
         dream.await?;
         responsibilities.await?;
@@ -158,46 +162,74 @@ impl Service {
         if !self.store.prepare_dispatch().await? {
             return Ok(());
         }
-        let slots = [
-            (RunLane::Coordinator, 1),
-            (RunLane::Manager, self.workers.min(4)),
-            (RunLane::Execution, self.workers),
-        ];
-        let limit: usize = slots.iter().map(|(_, count)| count).sum();
-        while !self.shutdown.is_cancelled() && running.len() < limit {
-            let mut active = self.active.lock().await;
-            let available: Vec<_> = slots
-                .iter()
-                .filter(|(lane, limit)| {
-                    active.values().filter(|run| run.lane == *lane).count() < *limit
-                })
-                .map(|(lane, _)| *lane)
-                .collect();
-            if available.is_empty() {
-                break;
-            }
-            let Some(claimed) = self
-                .store
-                .claim(active.keys().map(String::as_str), &available)
-                .await?
-            else {
+        while !self.shutdown.is_cancelled() {
+            let Some((run, cancel, preempt)) = self.claim_next(running.len()).await? else {
                 break;
             };
-            let cancel = CancellationToken::new();
-            let preempt = Arc::new(tokio::sync::Notify::new());
-            active.insert(
-                claimed.run.id.clone(),
-                ActiveRun {
-                    cancel: cancel.clone(),
-                    preempt: preempt.clone(),
-                    lane: claimed.lane,
-                },
-            );
-            drop(active);
             let svc = self.clone();
-            running.spawn(async move { svc.drive(claimed.run, cancel, preempt).await });
+            running.spawn(async move { svc.drive(run, cancel, preempt).await });
         }
         Ok(())
+    }
+
+    async fn claim_next(
+        &self,
+        running: usize,
+    ) -> Result<Option<(Run, CancellationToken, Arc<tokio::sync::Notify>)>> {
+        let mut active = self.active.lock().await;
+        // Reap completed tasks between batches. Parked parents remain in
+        // both collections, so they never consume a lane's capacity.
+        if running > active.len() {
+            return Ok(None);
+        }
+        // Reserve before claiming: a waking parent can acquire a permit
+        // while the database is selecting a queued run.
+        let reserved: Vec<_> = self.lanes.iter().filter_map(|(lane, slots)| {
+            slots.clone().try_acquire_owned().ok().map(|permit| (*lane, permit))
+        }).collect();
+        let available: Vec<_> = reserved.iter().map(|(lane, _)| *lane).collect();
+        if available.is_empty() {
+            return Ok(None);
+        }
+        let Some(claimed) = self.store.claim(active.keys().map(String::as_str), &available).await? else {
+            return Ok(None);
+        };
+        let cancel = CancellationToken::new();
+        let preempt = Arc::new(tokio::sync::Notify::new());
+        let (_, permit) = reserved.into_iter().find(|(lane, _)| *lane == claimed.lane)
+            .expect("claim selects only a reserved lane");
+        active.insert(
+            claimed.run.id.clone(),
+            ActiveRun {
+                cancel: cancel.clone(),
+                preempt: preempt.clone(),
+                permit: Some(permit),
+            },
+        );
+        Ok(Some((claimed.run, cancel, preempt)))
+    }
+
+    /// Only for an exclusive tool that suspends the entire run. The enclosing
+    /// drive still handles cancellation and shutdown, including while the
+    /// parent is queued to reacquire its original lane.
+    pub(crate) async fn wait_without_slot<T>(
+        &self,
+        run_id: &str,
+        wait: impl std::future::Future<Output = T>,
+    ) -> T {
+        let permit = self.active.lock().await.get_mut(run_id).and_then(|run| run.permit.take());
+        let Some(permit) = permit else {
+            return wait.await;
+        };
+        let lane = permit.semaphore().clone();
+        drop(permit);
+        self.store.changed.notify_waiters();
+        let result = wait.await;
+        let permit = lane.acquire_owned().await.expect("scheduler lanes are never closed");
+        if let Some(run) = self.active.lock().await.get_mut(run_id) {
+            run.permit = Some(permit);
+        }
+        result
     }
 
     async fn drive(

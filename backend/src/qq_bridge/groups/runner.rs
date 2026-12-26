@@ -38,7 +38,8 @@ async fn claim(store: &Store) -> Result<Option<(Agent, Turn)>> {
         "SELECT q.seq FROM qq_group_turns q
         JOIN qq_group_agents a ON a.id=q.agent_id AND a.enabled=1
         JOIN qq_bridge_config c ON c.id=1 AND c.enabled=1 AND c.qq_account=a.account
-        WHERE q.state='queued' AND NOT EXISTS (SELECT 1 FROM qq_group_turns p
+        WHERE (q.state='queued' OR (q.state='failed' AND q.error='group_queue_full'))
+          AND NOT EXISTS (SELECT 1 FROM qq_group_turns p
             WHERE p.agent_id=q.agent_id AND p.state IN ('running','sending'))
         ORDER BY q.seq LIMIT 1",
     )
@@ -52,7 +53,8 @@ async fn claim(store: &Store) -> Result<Option<(Agent, Turn)>> {
         return Ok(None);
     }
     let Some(turn) = sqlx::query_as::<_, Turn>(
-        "UPDATE qq_group_turns SET state='running' WHERE seq=? AND state='queued' RETURNING *",
+        "UPDATE qq_group_turns SET state='running',error=NULL WHERE seq=?
+         AND (state='queued' OR (state='failed' AND error='group_queue_full')) RETURNING *",
     )
     .bind(seq)
     .fetch_optional(&mut *tx)
@@ -402,6 +404,59 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn full_queue_retries_once_in_order_and_refuses_excess_overflow() -> Result<()> {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().to_owned()).await?;
+        store.set_developer_mode(true).await?;
+        let cfg = apply_patch(
+            &store,
+            QqBridgeConfigPatch {
+                enabled: Some(true),
+                qq_account: Some("100001".into()),
+                ..Default::default()
+            },
+        ).await?;
+        let edit = serde_json::from_value(json!({
+            "group_id":"600001","account":"100001","enabled":true,"trigger_mode":"all"
+        }))?;
+        groups::upsert(&store, edit).await?;
+        let event = |mid: i64| json!({
+            "self_id":"100001","user_id":200002,"group_id":600001,
+            "message_id":mid,"message":"fixture"
+        });
+        let limit = groups::ACTIVE_LIMIT + groups::RETRY_LIMIT;
+        for mid in 1..=limit {
+            let expected = if mid <= groups::ACTIVE_LIMIT {
+                groups::Intake::Accepted
+            } else {
+                groups::Intake::Deferred
+            };
+            assert_eq!(groups::ingest(&store, &cfg, &event(mid)).await?, expected);
+        }
+        for mid in [1, limit] {
+            assert_eq!(groups::ingest(&store, &cfg, &event(mid)).await?, groups::Intake::Duplicate);
+        }
+        let overflow = groups::ingest(&store, &cfg, &event(limit + 1)).await.unwrap_err();
+        assert!(overflow.is_rate_limited());
+        let alerts: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM events WHERE kind='qq_bridge.changed'
+                AND json_extract(data,'$.reason')='group_queue_full'",
+        ).fetch_one(&store.pool).await?;
+        assert_eq!(alerts, groups::RETRY_LIMIT + 1);
+        recover(&store).await?;
+        for seq in 1..=limit {
+            let (_, turn) = claim(&store).await?.unwrap();
+            assert_eq!(turn.seq, seq);
+            assert!(turn.error.is_none());
+            sqlx::query("UPDATE qq_group_turns SET state='sent' WHERE seq=?")
+                .bind(seq).execute(&store.pool).await?;
+        }
+        assert!(claim(&store).await?.is_none());
+        assert_eq!(groups::ingest(&store, &cfg, &event(limit + 1)).await?, groups::Intake::Accepted);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn recovery_and_both_settings_routes_respect_revocation() -> Result<()> {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().to_owned()).await?;
@@ -429,7 +484,8 @@ mod tests {
         }
         let query = "SELECT state FROM qq_group_turns ORDER BY seq";
         let states = || sqlx::query_scalar::<_, String>(query).fetch_all(&store.pool);
-        assert_eq!(states().await?.len(), 12);
+        assert_eq!(states().await?.iter().filter(|s| *s == "queued").count(), 12);
+        assert_eq!(states().await?.len(), 15);
         let (agent, turn) = claim(&store).await?.unwrap();
         assert_eq!(agent.instructions, "Be the meeting recorder.");
         assert!(claim(&store).await?.is_none());
@@ -461,7 +517,7 @@ mod tests {
         .await?;
         assert_eq!(states().await?.last().unwrap(), "cancelled");
         groups::ingest(&store, &cfg, &event(18)).await?;
-        assert_eq!(states().await?.len(), 13);
+        assert_eq!(states().await?.len(), 16);
         Ok(())
     }
 }

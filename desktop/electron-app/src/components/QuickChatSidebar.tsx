@@ -48,6 +48,7 @@ export interface QuickChatSidebarProps {
   onLoadMore: () => void;
   onSelectSession: (id: string) => void;
   onNewQuickChat: (project?: LocalProject) => void;
+  newChatButtonRef?: React.Ref<HTMLButtonElement>;
   onToggleSidebar?: () => void;
   draftButton?: React.ReactNode;
   onOpenImportChats: () => void;
@@ -76,6 +77,7 @@ export const QuickChatSidebar = React.memo(function QuickChatSidebar({
   onLoadMore,
   onSelectSession,
   onNewQuickChat,
+  newChatButtonRef,
   onToggleSidebar,
   draftButton,
   onOpenImportChats,
@@ -471,7 +473,7 @@ export const QuickChatSidebar = React.memo(function QuickChatSidebar({
           <IconDownload size={17} />
         </button>
         {draftButton}
-        <button type="button" className="cy-icon-btn cy-sidebar-compose"
+        <button ref={newChatButtonRef} type="button" className="cy-icon-btn cy-sidebar-compose"
           title={t("v1.quickNew") + " (Ctrl+N)"} aria-label={t("v1.quickNew")}
           onClick={() => onNew(projectsById.get(projectFilter))}>
           <IconCompose size={18} />

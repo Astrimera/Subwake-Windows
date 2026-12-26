@@ -10,10 +10,7 @@ const MIN_FAILOVER_THRESHOLD_PCT = 50;
 const MAX_FAILOVER_THRESHOLD_PCT = 100;
 const DEFAULT_PREFERENCE_SLOTS = 5;
 const DEFAULT_MONITOR_INTERVAL_MS = 90 * 1000;
-const DEFAULT_CHATGPT_POLL_INTERVAL_MS = 2000;
-const DEFAULT_LOGIN_EXPIRY_MS = 10 * 60 * 1000;
 const MAX_ACCOUNTS = 200;
-const MAX_AUTH_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_LABEL_LEN = 120;
 const DEFAULT_REASONING_EFFORTS = Object.freeze([
   "minimal",
@@ -278,205 +275,6 @@ function detectProviderFromUrl(rawUrl, modelName = "") {
   return "custom";
 }
 
-function decodeJwtPayload(token) {
-  if (typeof token !== "string") return null;
-  const parts = token.trim().split(".");
-  if (parts.length < 2 || !parts[1]) return null;
-  try {
-    let b64 = parts[1].replace(/-/g, "+").replace(/_/g, "/");
-    const pad = b64.length % 4;
-    if (pad === 2) b64 += "==";
-    else if (pad === 3) b64 += "=";
-    else if (pad === 1) return null;
-    const decoded = Buffer.from(b64, "base64").toString("utf8");
-    const parsed = JSON.parse(decoded);
-    return isPlainObject(parsed) ? parsed : null;
-  } catch {
-    return null;
-  }
-}
-
-function readNestedOrFlatClaim(payload, namespaceKey, fieldKey) {
-  if (!isPlainObject(payload)) return null;
-  const nested = payload[namespaceKey];
-  if (isPlainObject(nested) && typeof nested[fieldKey] === "string") {
-    const cleaned = cleanString(nested[fieldKey], 256);
-    if (cleaned) return cleaned;
-  }
-  const flatKey = `${namespaceKey}.${fieldKey}`;
-  if (typeof payload[flatKey] === "string") {
-    const cleaned = cleanString(payload[flatKey], 256);
-    if (cleaned) return cleaned;
-  }
-  return null;
-}
-
-/**
- * Safely parse `~/.codex/auth.json` metadata and JWT claims without logging or exposing tokens.
- *
- * @param {string} rawJsonText
- * @returns {{
- *   valid: boolean;
- *   isChatgpt: boolean;
- *   accountId: string | null;
- *   email: string | null;
- *   planType: string | null;
- *   fingerprint: string | null;
- * }}
- */
-function parseJwtClaimsFromAuthJson(rawJsonText) {
-  if (typeof rawJsonText !== "string" || rawJsonText.trim().length === 0) {
-    return {
-      valid: false,
-      isChatgpt: false,
-      accountId: null,
-      email: null,
-      planType: null,
-      fingerprint: null,
-    };
-  }
-
-  const fingerprint = crypto
-    .createHash("sha256")
-    .update(rawJsonText, "utf8")
-    .digest("hex");
-
-  let parsed;
-  try {
-    parsed = JSON.parse(rawJsonText.replace(/^\uFEFF/, ""));
-  } catch {
-    return {
-      valid: false,
-      isChatgpt: false,
-      accountId: null,
-      email: null,
-      planType: null,
-      fingerprint,
-    };
-  }
-
-  if (!isPlainObject(parsed)) {
-    return {
-      valid: false,
-      isChatgpt: false,
-      accountId: null,
-      email: null,
-      planType: null,
-      fingerprint,
-    };
-  }
-
-  const tokens = isPlainObject(parsed.tokens) ? parsed.tokens : null;
-  const authMode =
-    typeof parsed.auth_mode === "string"
-      ? parsed.auth_mode.trim().toLowerCase()
-      : "";
-  const hasTokenStrings = Boolean(
-    tokens &&
-      ((typeof tokens.id_token === "string" && tokens.id_token.trim().length > 0) ||
-        (typeof tokens.access_token === "string" &&
-          tokens.access_token.trim().length > 0))
-  );
-  const isChatgpt =
-    authMode === "chatgpt" ||
-    authMode === "chatgptauthtokens" ||
-    hasTokenStrings;
-
-  const idPayload = tokens ? decodeJwtPayload(tokens.id_token) : null;
-  const accessPayload = tokens ? decodeJwtPayload(tokens.access_token) : null;
-
-  const accountId =
-    cleanString(tokens?.account_id, 256) ||
-    cleanString(tokens?.login_owner_id, 256) ||
-    readNestedOrFlatClaim(
-      idPayload,
-      "https://api.openai.com/auth",
-      "chatgpt_account_id"
-    ) ||
-    readNestedOrFlatClaim(
-      accessPayload,
-      "https://api.openai.com/auth",
-      "chatgpt_account_id"
-    ) ||
-    cleanString(idPayload?.chatgpt_account_id, 256) ||
-    cleanString(idPayload?.sub, 256) ||
-    cleanString(accessPayload?.sub, 256) ||
-    null;
-
-  const email =
-    cleanString(idPayload?.email, 256) ||
-    readNestedOrFlatClaim(idPayload, "https://api.openai.com/profile", "email") ||
-    cleanString(accessPayload?.email, 256) ||
-    readNestedOrFlatClaim(
-      accessPayload,
-      "https://api.openai.com/profile",
-      "email"
-    ) ||
-    null;
-
-  const planType =
-    readNestedOrFlatClaim(
-      idPayload,
-      "https://api.openai.com/auth",
-      "chatgpt_plan_type"
-    ) ||
-    readNestedOrFlatClaim(
-      accessPayload,
-      "https://api.openai.com/auth",
-      "chatgpt_plan_type"
-    ) ||
-    cleanString(idPayload?.chatgpt_plan_type, 64) ||
-    cleanString(idPayload?.plan_type, 64) ||
-    cleanString(accessPayload?.plan_type, 64) ||
-    null;
-
-  return {
-    valid: true,
-    isChatgpt,
-    accountId,
-    email,
-    planType,
-    fingerprint,
-  };
-}
-
-function encryptSecret(plainText, safeStorage) {
-  if (typeof plainText !== "string") return null;
-  if (
-    safeStorage &&
-    typeof safeStorage.isEncryptionAvailable === "function" &&
-    safeStorage.isEncryptionAvailable() &&
-    typeof safeStorage.encryptString === "function"
-  ) {
-    const encrypted = safeStorage.encryptString(plainText);
-    return `enc:${Buffer.from(encrypted).toString("base64")}`;
-  }
-  throw new Error("Secure credential storage is unavailable");
-}
-
-function decryptSecret(blob, safeStorage) {
-  if (typeof blob !== "string" || blob.length === 0) return null;
-  if (blob.startsWith("enc:")) {
-    if (!safeStorage || typeof safeStorage.decryptString !== "function") {
-      return null;
-    }
-    try {
-      const buf = Buffer.from(blob.slice(4), "base64");
-      return safeStorage.decryptString(buf);
-    } catch {
-      return null;
-    }
-  }
-  if (blob.startsWith("plain:")) {
-    try {
-      return Buffer.from(blob.slice(6), "base64").toString("utf8");
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
-
 async function atomicWriteText(filePath, content) {
   await fs.promises.mkdir(path.dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${crypto
@@ -492,131 +290,6 @@ async function atomicWriteText(filePath, content) {
     });
     await fs.promises.unlink(tmpPath).catch(() => {});
   }
-}
-
-/**
- * Determine whether a ChatGPT account's quota snapshot is currently exhausted.
- * Supports both epoch-seconds and epoch-milliseconds for `resetsAt`.
- *
- * @param {object | null | undefined} quota
- * @param {number} [thresholdPct=98]
- * @param {number} [nowMs=Date.now()]
- * @returns {boolean}
- */
-function isQuotaExhausted(
-  quota,
-  thresholdPct = DEFAULT_FAILOVER_THRESHOLD_PCT,
-  nowMs = Date.now()
-) {
-  if (!isPlainObject(quota)) return false;
-
-  const threshold = clampThreshold(thresholdPct);
-  const now =
-    typeof nowMs === "number" && Number.isFinite(nowMs) ? nowMs : Date.now();
-
-  const primaryPct =
-    typeof quota.primaryUsedPercent === "number" &&
-    Number.isFinite(quota.primaryUsedPercent)
-      ? quota.primaryUsedPercent
-      : null;
-  const secondaryPct =
-    typeof quota.secondaryUsedPercent === "number" &&
-    Number.isFinite(quota.secondaryUsedPercent)
-      ? quota.secondaryUsedPercent
-      : null;
-
-  const primaryResetMs = normalizeTimestampMs(quota.primaryResetsAt);
-  const secondaryResetMs = normalizeTimestampMs(quota.secondaryResetsAt);
-
-  const primaryOver = primaryPct !== null && primaryPct >= threshold;
-  const secondaryOver = secondaryPct !== null && secondaryPct >= threshold;
-
-  const primaryResetPassed = primaryResetMs !== null && primaryResetMs <= now;
-  const secondaryResetPassed =
-    secondaryResetMs !== null && secondaryResetMs <= now;
-
-  const primaryExhausted = primaryOver && !primaryResetPassed;
-  const secondaryExhausted = secondaryOver && !secondaryResetPassed;
-
-  if (primaryExhausted || secondaryExhausted) {
-    return true;
-  }
-
-  const flaggedLimited =
-    quota.ordinaryUsageAllowed === false || Boolean(quota.rateLimitReachedType);
-  if (!flaggedLimited) {
-    return false;
-  }
-
-  // If one or more windows were over threshold and ALL over-threshold windows
-  // have passed their reset timestamps, the rate-limit window has recovered.
-  if (primaryOver || secondaryOver) {
-    return false;
-  }
-
-  // Otherwise check whether the snapshot captured future reset deadlines that
-  // have all now elapsed since `updatedAt`.
-  const updatedAtMs = normalizeTimestampMs(quota.updatedAt);
-  if (updatedAtMs !== null) {
-    const deadlines = [primaryResetMs, secondaryResetMs].filter(
-      (ts) => ts !== null && ts > updatedAtMs
-    );
-    if (deadlines.length > 0 && deadlines.every((ts) => ts <= now)) {
-      return false;
-    }
-  }
-
-  return true;
-}
-
-/**
- * Select the highest-priority (top-to-bottom) enabled ChatGPT account that is
- * NOT exhausted and has stored credentials (or is currently active).
- *
- * @param {Array<object>} accounts
- * @param {string | null} activeId
- * @param {number} [thresholdPct=98]
- * @param {number} [nowMs=Date.now()]
- * @returns {object | null}
- */
-function selectFailoverChatgptAccount(
-  accounts,
-  activeId = null,
-  thresholdPct = DEFAULT_FAILOVER_THRESHOLD_PCT,
-  nowMs = Date.now()
-) {
-  if (!Array.isArray(accounts)) return null;
-
-  for (const account of accounts) {
-    if (!isPlainObject(account) || account.kind !== "chatgpt") continue;
-    if (account.enabled === false || account.status === "disabled") continue;
-
-    const isActive = Boolean(activeId && account.id === activeId);
-    const hasExplicitBlobProp = Object.prototype.hasOwnProperty.call(
-      account,
-      "encryptedAuthBlob"
-    );
-    const hasCredentials = hasExplicitBlobProp
-      ? Boolean(account.encryptedAuthBlob) || isActive
-      : account.status !== "needs_auth" || isActive;
-
-    if (!hasCredentials) continue;
-
-    if (account.quota) {
-      if (isQuotaExhausted(account.quota, thresholdPct, nowMs)) {
-        continue;
-      }
-      return account;
-    }
-
-    if (account.status === "limited") {
-      continue;
-    }
-
-    return account;
-  }
-
-  return null;
 }
 
 /**
@@ -731,94 +404,6 @@ function computePriorityPreferences(accounts, preferenceModels, options = {}) {
   return result;
 }
 
-function extractQuotaFromRateLimits(resp, nowMs) {
-  if (!isPlainObject(resp)) return null;
-  const snapshot = isPlainObject(resp.rateLimits) ? resp.rateLimits : resp;
-
-  const primaryWin = isPlainObject(snapshot.primary) ? snapshot.primary : null;
-  const secondaryWin = isPlainObject(snapshot.secondary)
-    ? snapshot.secondary
-    : null;
-
-  const primaryUsedPercent =
-    typeof primaryWin?.usedPercent === "number" &&
-    Number.isFinite(primaryWin.usedPercent)
-      ? primaryWin.usedPercent
-      : typeof snapshot.primaryUsedPercent === "number" &&
-          Number.isFinite(snapshot.primaryUsedPercent)
-        ? snapshot.primaryUsedPercent
-        : null;
-
-  const secondaryUsedPercent =
-    typeof secondaryWin?.usedPercent === "number" &&
-    Number.isFinite(secondaryWin.usedPercent)
-      ? secondaryWin.usedPercent
-      : typeof snapshot.secondaryUsedPercent === "number" &&
-          Number.isFinite(snapshot.secondaryUsedPercent)
-        ? snapshot.secondaryUsedPercent
-        : null;
-
-  const primaryResetsAt = normalizeTimestampMs(
-    primaryWin?.resetsAt ?? snapshot.primaryResetsAt ?? null
-  );
-  const secondaryResetsAt = normalizeTimestampMs(
-    secondaryWin?.resetsAt ?? snapshot.secondaryResetsAt ?? null
-  );
-
-  const rateLimitReachedType = cleanString(snapshot.rateLimitReachedType, 128);
-  const ordinaryUsageAllowed =
-    typeof resp.ordinaryUsageAllowed === "boolean"
-      ? resp.ordinaryUsageAllowed
-      : typeof snapshot.ordinaryUsageAllowed === "boolean"
-        ? snapshot.ordinaryUsageAllowed
-        : null;
-
-  const credits = isPlainObject(snapshot.credits) ? snapshot.credits : null;
-  const creditsBalance =
-    cleanString(credits?.balance, 64) ||
-    cleanString(snapshot.creditsBalance, 64) ||
-    null;
-  const creditsUnlimited = Boolean(
-    credits?.unlimited ?? snapshot.creditsUnlimited ?? false
-  );
-
-  const hasAnySignal =
-    primaryUsedPercent !== null ||
-    secondaryUsedPercent !== null ||
-    rateLimitReachedType !== null ||
-    ordinaryUsageAllowed !== null ||
-    creditsBalance !== null ||
-    creditsUnlimited;
-
-  if (!hasAnySignal) return null;
-
-  const updatedAt =
-    typeof snapshot.updatedAt === "number" && Number.isFinite(snapshot.updatedAt)
-      ? snapshot.updatedAt
-      : nowMs;
-
-  return {
-    primaryUsedPercent,
-    primaryResetsAt,
-    secondaryUsedPercent,
-    secondaryResetsAt,
-    rateLimitReachedType,
-    ordinaryUsageAllowed,
-    creditsBalance,
-    creditsUnlimited,
-    updatedAt,
-  };
-}
-
-function sanitizeQuota(raw) {
-  if (!isPlainObject(raw)) return null;
-  const updatedAt =
-    typeof raw.updatedAt === "number" && Number.isFinite(raw.updatedAt)
-      ? raw.updatedAt
-      : Date.now();
-  return extractQuotaFromRateLimits(raw, updatedAt);
-}
-
 function sanitizeAutoSwitchEvent(raw) {
   if (!isPlainObject(raw)) return null;
   const toAccountId = cleanString(raw.toAccountId, 160);
@@ -883,16 +468,8 @@ function sanitizeStoredAccount(raw, nowMs) {
       ? "ready"
       : "disabled";
 
-  const encryptedAuthBlob =
-    kind === "chatgpt" &&
-    typeof raw.encryptedAuthBlob === "string" &&
-    (raw.encryptedAuthBlob.startsWith("enc:") ||
-      raw.encryptedAuthBlob.startsWith("plain:"))
-      ? raw.encryptedAuthBlob
-      : null;
-
-  const authFingerprint =
-    kind === "chatgpt" ? cleanString(raw.authFingerprint, 128) : null;
+  // Obsolete desktop sign-ins are never usable credentials. Keep labels
+  // and ordering for older installations while the plan provider owns OAuth.
 
   return {
     id,
@@ -906,7 +483,7 @@ function sanitizeStoredAccount(raw, nowMs) {
     modelIds,
     enabled,
     status,
-    quota: kind === "chatgpt" ? sanitizeQuota(raw.quota) : null,
+    quota: null,
     lastUsedAt:
       typeof raw.lastUsedAt === "number" && Number.isFinite(raw.lastUsedAt)
         ? raw.lastUsedAt
@@ -915,8 +492,6 @@ function sanitizeStoredAccount(raw, nowMs) {
       typeof raw.createdAt === "number" && Number.isFinite(raw.createdAt)
         ? raw.createdAt
         : nowMs,
-    encryptedAuthBlob,
-    authFingerprint,
   };
 }
 
@@ -942,12 +517,6 @@ function toPublicAccount(account) {
   };
 }
 
-function formatPlanLabel(planType) {
-  if (typeof planType !== "string" || !planType.trim()) return "";
-  const cleaned = planType.trim();
-  return cleaned.charAt(0).toUpperCase() + cleaned.slice(1);
-}
-
 function deriveApiAccountLabel(provider, rawUrl, groupModels) {
   if (provider === "aws") {
     const looksQuick = groupModels.some((m) =>
@@ -970,48 +539,16 @@ function deriveApiAccountLabel(provider, rawUrl, groupModels) {
   return firstName || "Custom API";
 }
 
-function validateChatgptAuthUrl(rawAuthUrl, loginId) {
-  if (typeof loginId !== "string" || loginId.trim().length === 0) {
-    throw new Error("Missing ChatGPT login identifier");
-  }
-  if (typeof rawAuthUrl !== "string" || rawAuthUrl.trim().length === 0) {
-    throw new Error("Invalid ChatGPT authorization URL");
-  }
-  let parsed;
-  try {
-    parsed = new URL(rawAuthUrl);
-  } catch {
-    throw new Error("Invalid ChatGPT authorization URL");
-  }
-  if (
-    parsed.protocol !== "https:" ||
-    parsed.hostname !== "auth.openai.com" ||
-    parsed.port !== "" ||
-    parsed.username !== "" ||
-    parsed.password !== ""
-  ) {
-    throw new Error("Refused to open untrusted ChatGPT authorization URL");
-  }
-  return parsed;
-}
-
 class AccountsManager {
   /**
    * @param {{
    *   storagePath: string;
-   *   authFilePath: string;
-   *   safeStorage?: { isEncryptionAvailable?: () => boolean; encryptString?: (s: string) => Buffer; decryptString?: (b: Buffer) => string } | null;
    *   requestBackend?: (routePath: string, body?: unknown, opts?: object) => Promise<any>;
    *   syncConnectionsAndNative?: (state?: any, opts?: { forceRestartIfRunning?: boolean }) => Promise<any>;
-   *   readNativeAccount?: () => Promise<any>;
-   *   readNativeRateLimits?: () => Promise<any>;
-   *   openExternal?: (url: string) => Promise<any>;
    *   onUpdate?: (state: object) => void;
    *   onNotify?: (payload: object) => void;
    *   nowFn?: () => number;
    *   monitorIntervalMs?: number;
-   *   pollIntervalMs?: number;
-   *   loginExpiryMs?: number;
    *   isQuittingFn?: () => boolean;
    * }} options
    */
@@ -1019,29 +556,13 @@ class AccountsManager {
     if (!options || typeof options.storagePath !== "string" || !options.storagePath) {
       throw new Error("AccountsManager requires a valid storagePath");
     }
-    if (typeof options.authFilePath !== "string" || !options.authFilePath) {
-      throw new Error("AccountsManager requires a valid authFilePath");
-    }
-
     this._storagePath = options.storagePath;
-    this._authFilePath = options.authFilePath;
-    this._safeStorage = options.safeStorage || null;
     this._requestBackend =
       typeof options.requestBackend === "function" ? options.requestBackend : null;
     this._syncConnectionsAndNative =
       typeof options.syncConnectionsAndNative === "function"
         ? options.syncConnectionsAndNative
         : null;
-    this._readNativeAccount =
-      typeof options.readNativeAccount === "function"
-        ? options.readNativeAccount
-        : null;
-    this._readNativeRateLimits =
-      typeof options.readNativeRateLimits === "function"
-        ? options.readNativeRateLimits
-        : null;
-    this._openExternal =
-      typeof options.openExternal === "function" ? options.openExternal : null;
     this._onUpdate =
       typeof options.onUpdate === "function" ? options.onUpdate : null;
     this._onNotify =
@@ -1054,18 +575,6 @@ class AccountsManager {
       options.monitorIntervalMs > 0
         ? options.monitorIntervalMs
         : DEFAULT_MONITOR_INTERVAL_MS;
-    this._pollIntervalMs =
-      typeof options.pollIntervalMs === "number" &&
-      Number.isFinite(options.pollIntervalMs) &&
-      options.pollIntervalMs > 0
-        ? options.pollIntervalMs
-        : DEFAULT_CHATGPT_POLL_INTERVAL_MS;
-    this._loginExpiryMs =
-      typeof options.loginExpiryMs === "number" &&
-      Number.isFinite(options.loginExpiryMs) &&
-      options.loginExpiryMs > 0
-        ? options.loginExpiryMs
-        : DEFAULT_LOGIN_EXPIRY_MS;
     this._isQuittingFn =
       typeof options.isQuittingFn === "function"
         ? options.isQuittingFn
@@ -1075,8 +584,6 @@ class AccountsManager {
     this._hasSyncedOnce = false;
     this._opQueue = Promise.resolve();
     this._monitorTimer = null;
-    this._pendingChatgpt = null;
-    this._manualActiveChatgptId = null;
 
     this._state = this._createDefaultState();
   }
@@ -1124,7 +631,7 @@ class AccountsManager {
       autoManage: Boolean(this._state.autoManage),
       failoverThresholdPct: this._state.failoverThresholdPct,
       activeChatgptAccountId: this._state.activeChatgptAccountId ?? null,
-      pendingChatgptAdd: Boolean(this._pendingChatgpt),
+      pendingChatgptAdd: false,
       lastAutoSwitch: this._state.lastAutoSwitch
         ? { ...this._state.lastAutoSwitch }
         : null,
@@ -1135,6 +642,7 @@ class AccountsManager {
   async _loadFromDisk() {
     const nowMs = this._nowFn();
     let rawText = null;
+    let retireLegacy = false;
     try {
       rawText = await fs.promises.readFile(this._storagePath, "utf8");
     } catch {
@@ -1162,18 +670,16 @@ class AccountsManager {
         accounts.push(clean);
       }
 
-      const activeId = cleanString(parsed.activeChatgptAccountId, 160);
-      const activeValid =
-        activeId &&
-        accounts.some((a) => a.id === activeId && a.kind === "chatgpt")
-          ? activeId
-          : null;
+      retireLegacy = rawAccounts.some(a => a?.kind === "chatgpt" && a.encryptedAuthBlob != null);
+      for (const profile of accounts) {
+        if (profile.kind === "chatgpt") profile.status = profile.enabled ? "needs_auth" : "disabled";
+      }
 
       this._state = {
         version: SCHEMA_VERSION,
         autoManage: parsed.version >= 2 && parsed.autoManage === true,
         failoverThresholdPct: clampThreshold(parsed.failoverThresholdPct),
-        activeChatgptAccountId: activeValid,
+        activeChatgptAccountId: null,
         lastAutoSwitch: sanitizeAutoSwitchEvent(parsed.lastAutoSwitch),
         accounts,
       };
@@ -1181,18 +687,7 @@ class AccountsManager {
       this._state = this._createDefaultState();
     }
 
-    // Upgrade an older vault only after every legacy secret can be protected.
-    // On failure the original file remains available for a later migration.
-    let migrated = false;
-    for (const account of this._state.accounts) {
-      if (account.encryptedAuthBlob?.startsWith("plain:")) {
-        account.encryptedAuthBlob = encryptSecret(
-          decryptSecret(account.encryptedAuthBlob, this._safeStorage), this._safeStorage
-        );
-        migrated = true;
-      }
-    }
-    if (migrated) await this._save();
+    if (retireLegacy) await this._save();
     this._loaded = true;
   }
 
@@ -1240,18 +735,6 @@ class AccountsManager {
     return this.getPublicState();
   }
 
-  async _readAuthFileRaw() {
-    try {
-      const stat = await fs.promises.stat(this._authFilePath);
-      if (!stat.isFile() || stat.size === 0 || stat.size > MAX_AUTH_FILE_BYTES) {
-        return null;
-      }
-      return await fs.promises.readFile(this._authFilePath, "utf8");
-    } catch {
-      return null;
-    }
-  }
-
   async _fetchConnections() {
     if (!this._requestBackend) return null;
     try {
@@ -1263,137 +746,6 @@ class AccountsManager {
     } catch {
       return null;
     }
-  }
-
-  _findMatchingChatgptAccount({ accountId, email, fingerprint }) {
-    if (accountId) {
-      const byAcc = this._state.accounts.find(
-        (a) => a.kind === "chatgpt" && a.accountId && a.accountId === accountId
-      );
-      if (byAcc) return byAcc;
-    }
-    if (email) {
-      const lowerEmail = email.toLowerCase();
-      const byEmail = this._state.accounts.find(
-        (a) =>
-          a.kind === "chatgpt" &&
-          a.email &&
-          a.email.toLowerCase() === lowerEmail
-      );
-      if (byEmail) return byEmail;
-    }
-    if (fingerprint) {
-      const byFp = this._state.accounts.find(
-        (a) => a.kind === "chatgpt" && a.authFingerprint === fingerprint
-      );
-      if (byFp) return byFp;
-    }
-    return null;
-  }
-
-  async _snapshotCurrentAuthFile(nativeAccountInfo = null, explicitLabel = null, allowImport = false) {
-    const nowMs = this._nowFn();
-    const rawText = await this._readAuthFileRaw();
-    const claims = rawText
-      ? parseJwtClaimsFromAuthJson(rawText)
-      : {
-          valid: false,
-          isChatgpt: false,
-          accountId: null,
-          email: null,
-          planType: null,
-          fingerprint: null,
-        };
-
-    const nativeChatgpt =
-      isPlainObject(nativeAccountInfo?.account) &&
-      nativeAccountInfo.account.type === "chatgpt"
-        ? nativeAccountInfo.account
-        : null;
-
-    if (!claims.isChatgpt && !nativeChatgpt) {
-      return null;
-    }
-
-    const email =
-      claims.email || cleanString(nativeChatgpt?.email, 256) || null;
-    const planType =
-      claims.planType || cleanString(nativeChatgpt?.planType, 64) || null;
-    const accountId =
-      claims.accountId || cleanString(nativeAccountInfo?.userId, 256) || null;
-
-    let account = this._findMatchingChatgptAccount({
-      accountId,
-      email,
-      fingerprint: claims.fingerprint,
-    });
-
-    if (!account && !allowImport) return null;
-    if (!account && this._state.activeChatgptAccountId) {
-      const currentActive = this._state.accounts.find(
-        (a) =>
-          a.id === this._state.activeChatgptAccountId &&
-          a.kind === "chatgpt" &&
-          !a.accountId &&
-          !a.email
-      );
-      if (currentActive) {
-        account = currentActive;
-      }
-    }
-
-    const encryptedBlob =
-      rawText && claims.valid && claims.isChatgpt
-        ? encryptSecret(rawText, this._safeStorage)
-        : null;
-
-    if (account) {
-      if (email) account.email = email;
-      if (planType) account.planType = planType;
-      if (accountId) account.accountId = accountId;
-      if (explicitLabel) {
-        account.label = explicitLabel.slice(0, MAX_LABEL_LEN);
-      } else if (
-        email &&
-        (account.label === "ChatGPT" || account.label.startsWith("ChatGPT ("))
-      ) {
-        account.label = email;
-      }
-      if (encryptedBlob) {
-        account.encryptedAuthBlob = encryptedBlob;
-        account.authFingerprint = claims.fingerprint;
-      }
-      account.lastUsedAt = nowMs;
-    } else {
-      const planLabel = formatPlanLabel(planType);
-      const label =
-        cleanString(explicitLabel, MAX_LABEL_LEN) ||
-        email ||
-        (planLabel ? `ChatGPT (${planLabel})` : "ChatGPT");
-
-      account = {
-        id: generateId("acct-chatgpt"),
-        kind: "chatgpt",
-        provider: "chatgpt",
-        label,
-        email,
-        planType,
-        accountId,
-        baseUrl: null,
-        modelIds: [],
-        enabled: true,
-        status: "active",
-        quota: null,
-        lastUsedAt: nowMs,
-        createdAt: nowMs,
-        encryptedAuthBlob: encryptedBlob,
-        authFingerprint: claims.fingerprint,
-      };
-      this._state.accounts.push(account);
-    }
-
-    this._state.activeChatgptAccountId = account.id;
-    return account;
   }
 
   _syncApiAccountsFromConnections(connections, nowMs) {
@@ -1469,54 +821,11 @@ class AccountsManager {
         quota: null,
         lastUsedAt: null,
         createdAt: nowMs,
-        encryptedAuthBlob: null,
-        authFingerprint: null,
       });
     }
   }
 
-  _recoverExpiredQuota(account, nowMs) {
-    if (!account || account.kind !== "chatgpt" || !isPlainObject(account.quota)) {
-      return;
-    }
-    const threshold = this._state.failoverThresholdPct;
-    const quota = account.quota;
-    if (isQuotaExhausted(quota, threshold, nowMs)) {
-      return;
-    }
-
-    const primaryResetMs = normalizeTimestampMs(quota.primaryResetsAt);
-    const secondaryResetMs = normalizeTimestampMs(quota.secondaryResetsAt);
-    const primaryExpired = primaryResetMs !== null && primaryResetMs <= nowMs;
-    const secondaryExpired =
-      secondaryResetMs !== null && secondaryResetMs <= nowMs;
-
-    if (
-      primaryExpired &&
-      typeof quota.primaryUsedPercent === "number" &&
-      quota.primaryUsedPercent >= threshold
-    ) {
-      quota.primaryUsedPercent = 0;
-      quota.primaryResetsAt = null;
-    }
-    if (
-      secondaryExpired &&
-      typeof quota.secondaryUsedPercent === "number" &&
-      quota.secondaryUsedPercent >= threshold
-    ) {
-      quota.secondaryUsedPercent = 0;
-      quota.secondaryResetsAt = null;
-    }
-    if (quota.rateLimitReachedType) {
-      quota.rateLimitReachedType = null;
-    }
-    if (quota.ordinaryUsageAllowed === false) {
-      quota.ordinaryUsageAllowed = true;
-    }
-  }
-
   _recomputeStatuses(connections = null, nowMs = this._nowFn()) {
-    const threshold = this._state.failoverThresholdPct;
     const topPrefModelId =
       Array.isArray(connections?.modelPreferences) &&
       typeof connections.modelPreferences[0] === "string"
@@ -1524,29 +833,13 @@ class AccountsManager {
         : null;
 
     for (const account of this._state.accounts) {
-      if (account.kind === "chatgpt") {
-        this._recoverExpiredQuota(account, nowMs);
-      }
-
       if (!account.enabled) {
         account.status = "disabled";
         continue;
       }
 
       if (account.kind === "chatgpt") {
-        const isActive = account.id === this._state.activeChatgptAccountId;
-        const hasAuth =
-          Boolean(account.encryptedAuthBlob) ||
-          (isActive && Boolean(connections?.chatgpt));
-        if (!hasAuth) {
-          account.status = "needs_auth";
-          continue;
-        }
-        if (account.quota && isQuotaExhausted(account.quota, threshold, nowMs)) {
-          account.status = "limited";
-          continue;
-        }
-        account.status = isActive ? "active" : "ready";
+        account.status = "needs_auth";
       } else {
         if (!Array.isArray(account.modelIds) || account.modelIds.length === 0) {
           account.status = "needs_auth";
@@ -1558,79 +851,6 @@ class AccountsManager {
             : "ready";
       }
     }
-  }
-
-  async _swapChatgptAuthAndReload(targetAccount) {
-    if (!targetAccount || targetAccount.kind !== "chatgpt") {
-      throw new Error("Target account is not a ChatGPT account");
-    }
-    const decrypted = decryptSecret(
-      targetAccount.encryptedAuthBlob,
-      this._safeStorage
-    );
-    const claims = decrypted ? parseJwtClaimsFromAuthJson(decrypted) : null;
-    if (!decrypted || !claims || !claims.valid || !claims.isChatgpt) {
-      targetAccount.status = "needs_auth";
-      throw new Error(
-        `Stored credentials for ${targetAccount.label} are missing or could not be decrypted`
-      );
-    }
-
-    // Preserve any refreshed tokens from the currently active auth.json before overwriting
-    if (
-      this._state.activeChatgptAccountId &&
-      this._state.activeChatgptAccountId !== targetAccount.id
-    ) {
-      const currentRaw = await this._readAuthFileRaw();
-      if (currentRaw) {
-        const currentClaims = parseJwtClaimsFromAuthJson(currentRaw);
-        if (currentClaims.valid && currentClaims.isChatgpt) {
-          const prevActive = this._state.accounts.find(
-            (a) =>
-              a.id === this._state.activeChatgptAccountId &&
-              a.kind === "chatgpt"
-          );
-          if (prevActive) {
-            const matchesPrev =
-              (!prevActive.accountId ||
-                !currentClaims.accountId ||
-                prevActive.accountId === currentClaims.accountId) &&
-              (!prevActive.email ||
-                !currentClaims.email ||
-                prevActive.email.toLowerCase() ===
-                  currentClaims.email.toLowerCase());
-            if (matchesPrev) {
-              prevActive.encryptedAuthBlob = encryptSecret(
-                currentRaw,
-                this._safeStorage
-              );
-              prevActive.authFingerprint = currentClaims.fingerprint;
-            }
-          }
-        }
-      }
-    }
-
-    await atomicWriteText(this._authFilePath, decrypted);
-    this._state.activeChatgptAccountId = targetAccount.id;
-    targetAccount.lastUsedAt = this._nowFn();
-    targetAccount.authFingerprint = claims.fingerprint;
-
-    let freshConnections = await this._fetchConnections();
-    if (this._syncConnectionsAndNative) {
-      try {
-        const synced = await this._syncConnectionsAndNative(freshConnections, {
-          forceRestartIfRunning: true,
-        });
-        if (isPlainObject(synced)) {
-          freshConnections = synced;
-        }
-      } catch {
-        // Keep moving even if native client restart fails
-      }
-    }
-
-    return freshConnections;
   }
 
   async _pushModelPreferences(connections) {
@@ -1657,33 +877,10 @@ class AccountsManager {
 
   async _applyPriorityOrder(
     connectionsHint = null,
-    { syncChatgptActive = true, forcePostPrefs = true } = {}
+    { forcePostPrefs = true } = {}
   ) {
     const nowMs = this._nowFn();
     let connections = connectionsHint || (await this._fetchConnections());
-
-    this._recomputeStatuses(connections, nowMs);
-
-    if (syncChatgptActive) {
-      const topChatgpt = selectFailoverChatgptAccount(
-        this._state.accounts,
-        this._state.activeChatgptAccountId,
-        this._state.failoverThresholdPct,
-        nowMs
-      );
-      if (
-        topChatgpt &&
-        topChatgpt.id !== this._state.activeChatgptAccountId &&
-        topChatgpt.encryptedAuthBlob
-      ) {
-        const swappedConnections = await this._swapChatgptAuthAndReload(
-          topChatgpt
-        ).catch(() => null);
-        if (swappedConnections) {
-          connections = swappedConnections;
-        }
-      }
-    }
 
     this._recomputeStatuses(connections, nowMs);
 
@@ -1696,220 +893,16 @@ class AccountsManager {
   }
 
   async _syncFromRuntimeInternal({
-    checkFailover = false,
     forcePostPrefs = false,
-    importCurrent = false,
   } = {}) {
     await this._ensureLoaded();
     const nowMs = this._nowFn();
-    const threshold = this._state.failoverThresholdPct;
-
-    let nativeAccount = null;
-    if (this._readNativeAccount) {
-      try {
-        nativeAccount = await this._readNativeAccount();
-      } catch {
-        nativeAccount = null;
-      }
-    }
-
-    if (this._state.autoManage) {
-      await this._snapshotCurrentAuthFile(nativeAccount, null, importCurrent);
-    }
-
     let connections = await this._fetchConnections();
     if (connections) {
       this._syncApiAccountsFromConnections(connections, nowMs);
     }
 
-    if (this._readNativeRateLimits && this._state.activeChatgptAccountId) {
-      let rateLimitsResp = null;
-      try {
-        rateLimitsResp = await this._readNativeRateLimits();
-      } catch {
-        rateLimitsResp = null;
-      }
-      const quota = extractQuotaFromRateLimits(rateLimitsResp, nowMs);
-      if (quota) {
-        const activeAccount = this._state.accounts.find(
-          (a) =>
-            a.id === this._state.activeChatgptAccountId && a.kind === "chatgpt"
-        );
-        if (activeAccount) {
-          const respAcctId = cleanString(rateLimitsResp?.accountId, 256);
-          if (
-            !respAcctId ||
-            !activeAccount.accountId ||
-            respAcctId === activeAccount.accountId
-          ) {
-            activeAccount.quota = quota;
-          }
-        }
-      }
-    }
-
-    // Track previously-limited ChatGPT accounts before recomputing statuses so we detect recovery
-    const wasLimitedIds = new Set(
-      this._state.accounts
-        .filter((a) => a.kind === "chatgpt" && a.status === "limited")
-        .map((a) => a.id)
-    );
-
-    // Recompute statuses (also auto-recovers previously-limited accounts past resetsAt)
-    this._recomputeStatuses(connections, nowMs);
-
-    const recoveredIds = new Set(
-      this._state.accounts
-        .filter(
-          (a) =>
-            a.kind === "chatgpt" &&
-            wasLimitedIds.has(a.id) &&
-            a.status === "ready"
-        )
-        .map((a) => a.id)
-    );
-
-    let prefsPushed = false;
-
-    if (this._state.autoManage && checkFailover) {
-      const activeChatgpt =
-        this._state.accounts.find(
-          (a) =>
-            a.id === this._state.activeChatgptAccountId && a.kind === "chatgpt"
-        ) || null;
-
-      const activeExhausted = Boolean(
-        activeChatgpt &&
-          (activeChatgpt.status === "limited" ||
-            (activeChatgpt.quota &&
-              isQuotaExhausted(activeChatgpt.quota, threshold, nowMs)))
-      );
-
-      const bestChatgpt = selectFailoverChatgptAccount(
-        this._state.accounts,
-        this._state.activeChatgptAccountId,
-        threshold,
-        nowMs
-      );
-
-      const bestIdx = bestChatgpt
-        ? this._state.accounts.findIndex((a) => a.id === bestChatgpt.id)
-        : -1;
-      const activeIdx = activeChatgpt
-        ? this._state.accounts.findIndex((a) => a.id === activeChatgpt.id)
-        : -1;
-      const higherPriorityRecovered =
-        bestIdx !== -1 &&
-        activeIdx !== -1 &&
-        bestIdx < activeIdx &&
-        (recoveredIds.has(bestChatgpt.id) ||
-          (this._manualActiveChatgptId !== activeChatgpt.id &&
-            this._state.lastAutoSwitch?.fromAccountId === bestChatgpt.id));
-
-      if (
-        activeExhausted &&
-        bestChatgpt &&
-        bestChatgpt.id !== activeChatgpt?.id &&
-        bestChatgpt.encryptedAuthBlob
-      ) {
-        const fromId = activeChatgpt ? activeChatgpt.id : "";
-        const fromLabel = activeChatgpt ? activeChatgpt.label : "ChatGPT";
-        const swapped = await this._swapChatgptAuthAndReload(bestChatgpt).catch(
-          () => null
-        );
-        if (swapped) {
-          connections = swapped;
-        }
-        this._manualActiveChatgptId = null;
-        this._state.lastAutoSwitch = {
-          fromAccountId: fromId,
-          fromLabel,
-          toAccountId: bestChatgpt.id,
-          toLabel: bestChatgpt.label,
-          reason: "quota_exhausted",
-          at: nowMs,
-        };
-        this._notify({
-          title: "Subwake Account Switched",
-          body: `Switched from ${fromLabel} to ${bestChatgpt.label} because quota limit was reached.`,
-          page: "settings",
-        });
-        this._recomputeStatuses(connections, nowMs);
-        await this._pushModelPreferences(connections);
-        prefsPushed = true;
-      } else if (
-        !activeExhausted &&
-        higherPriorityRecovered &&
-        bestChatgpt &&
-        activeChatgpt &&
-        bestChatgpt.id !== activeChatgpt.id &&
-        bestChatgpt.encryptedAuthBlob
-      ) {
-        // A higher-priority ChatGPT account recovered from rate limit
-        const fromId = activeChatgpt.id;
-        const fromLabel = activeChatgpt.label;
-        const swapped = await this._swapChatgptAuthAndReload(bestChatgpt).catch(
-          () => null
-        );
-        if (swapped) {
-          connections = swapped;
-        }
-        this._manualActiveChatgptId = null;
-        this._state.lastAutoSwitch = {
-          fromAccountId: fromId,
-          fromLabel,
-          toAccountId: bestChatgpt.id,
-          toLabel: bestChatgpt.label,
-          reason: "priority_recovered",
-          at: nowMs,
-        };
-        this._notify({
-          title: "Subwake Account Restored",
-          body: `Restored higher-priority account ${bestChatgpt.label}.`,
-          page: "settings",
-        });
-        this._recomputeStatuses(connections, nowMs);
-        await this._pushModelPreferences(connections);
-        prefsPushed = true;
-      } else if (activeExhausted && !bestChatgpt && connections) {
-        // All ChatGPT accounts exhausted: push updated preferences so API accounts take priority
-        await this._pushModelPreferences(connections);
-        prefsPushed = true;
-        const topApi = this._state.accounts.find(
-          (a) =>
-            a.kind === "api" &&
-            a.enabled &&
-            Array.isArray(a.modelIds) &&
-            a.modelIds.length > 0
-        );
-        if (
-          topApi &&
-          activeChatgpt &&
-          !(
-            this._state.lastAutoSwitch &&
-            this._state.lastAutoSwitch.fromAccountId === activeChatgpt.id &&
-            this._state.lastAutoSwitch.toAccountId === topApi.id &&
-            this._state.lastAutoSwitch.reason === "quota_fallback_api"
-          )
-        ) {
-          this._state.lastAutoSwitch = {
-            fromAccountId: activeChatgpt.id,
-            fromLabel: activeChatgpt.label,
-            toAccountId: topApi.id,
-            toLabel: topApi.label,
-            reason: "quota_fallback_api",
-            at: nowMs,
-          };
-          this._notify({
-            title: "Subwake Account Fallback",
-            body: `ChatGPT quota reached on ${activeChatgpt.label}; routing priority to ${topApi.label}.`,
-            page: "settings",
-          });
-        }
-      }
-    }
-
-    if (forcePostPrefs && !prefsPushed && connections) {
+    if (forcePostPrefs && connections) {
       await this._pushModelPreferences(connections);
     }
 
@@ -1926,181 +919,6 @@ class AccountsManager {
         checkFailover: Boolean(opts && opts.checkFailover),
       })
     );
-  }
-
-  _clearPendingChatgptTimers() {
-    if (!this._pendingChatgpt) return;
-    if (this._pendingChatgpt.pollTimer) {
-      clearTimeout(this._pendingChatgpt.pollTimer);
-      this._pendingChatgpt.pollTimer = null;
-    }
-    if (this._pendingChatgpt.expiryTimer) {
-      clearTimeout(this._pendingChatgpt.expiryTimer);
-      this._pendingChatgpt.expiryTimer = null;
-    }
-  }
-
-  _schedulePendingChatgptPoll(expectedLoginId) {
-    if (!this._pendingChatgpt || this._pendingChatgpt.loginId !== expectedLoginId) {
-      return;
-    }
-    if (this._isQuittingFn()) return;
-
-    this._pendingChatgpt.pollTimer = setTimeout(async () => {
-      if (!this._pendingChatgpt || this._pendingChatgpt.loginId !== expectedLoginId) {
-        return;
-      }
-      this._pendingChatgpt.pollTimer = null;
-
-      if (this._isQuittingFn()) return;
-
-      const elapsed = this._nowFn() - this._pendingChatgpt.startedAt;
-      if (elapsed >= this._loginExpiryMs) {
-        await this.cancelChatgptAccountAdd().catch(() => {});
-        return;
-      }
-
-      const rawAuth = await this._readAuthFileRaw();
-      if (!this._pendingChatgpt || this._pendingChatgpt.loginId !== expectedLoginId) {
-        return;
-      }
-
-      if (rawAuth) {
-        const claims = parseJwtClaimsFromAuthJson(rawAuth);
-        if (
-          claims.valid &&
-          claims.isChatgpt &&
-          claims.fingerprint &&
-          claims.fingerprint !== this._pendingChatgpt.baselineFingerprint
-        ) {
-          const pendingLabel = this._pendingChatgpt.pendingLabel;
-          this._clearPendingChatgptTimers();
-          this._pendingChatgpt = null;
-
-          await this._runSerialized(async () => {
-            await this._ensureLoaded();
-            await this._snapshotCurrentAuthFile(null, pendingLabel || null, true);
-            const connections = await this._fetchConnections();
-            if (this._syncConnectionsAndNative) {
-              await this._syncConnectionsAndNative(connections, {
-                forceRestartIfRunning: true,
-              }).catch(() => {});
-            }
-            await this._applyPriorityOrder(connections, {
-              syncChatgptActive: false,
-              forcePostPrefs: true,
-            });
-            await this._save();
-            this._emitUpdate();
-          }).catch(() => {});
-          return;
-        }
-      }
-
-      this._schedulePendingChatgptPoll(expectedLoginId);
-    }, this._pollIntervalMs);
-
-    if (typeof this._pendingChatgpt.pollTimer.unref === "function") {
-      this._pendingChatgpt.pollTimer.unref();
-    }
-  }
-
-  async addChatgptAccount(label) {
-    return this._runSerialized(async () => {
-      await this._ensureLoaded();
-
-      if (this._pendingChatgpt) {
-        const elapsed = this._nowFn() - this._pendingChatgpt.startedAt;
-        if (elapsed < this._loginExpiryMs) {
-          throw new Error("ChatGPT account login is already in progress");
-        }
-        this._clearPendingChatgptTimers();
-        this._pendingChatgpt = null;
-      }
-
-      if (!this._requestBackend) {
-        throw new Error("Backend request channel unavailable");
-      }
-      if (!this._openExternal) {
-        throw new Error("External browser opener unavailable");
-      }
-
-      if (!this._safeStorage?.isEncryptionAvailable?.()) throw new Error("Secure credential storage is unavailable");
-      // Refresh an already linked account before switching the active sign-in.
-      await this._snapshotCurrentAuthFile(null);
-      await this._save();
-
-      const baselineRaw = await this._readAuthFileRaw();
-      const baselineFingerprint = baselineRaw
-        ? parseJwtClaimsFromAuthJson(baselineRaw).fingerprint
-        : null;
-      const pendingLabel = cleanString(label, MAX_LABEL_LEN) || "";
-
-      // 2) Start ChatGPT OAuth flow
-      let loginId = null;
-      try {
-        const result = await this._requestBackend(
-          "/api/model-connections/chatgpt",
-          { action: "start" },
-          { timeout: 10000, target: "coordinator" }
-        );
-        loginId = cleanString(result?.loginId, 160);
-        const authUrl = validateChatgptAuthUrl(result?.authUrl, loginId);
-
-        await this._openExternal(authUrl.href);
-
-        this._pendingChatgpt = {
-          loginId,
-          baselineFingerprint,
-          pendingLabel,
-          startedAt: this._nowFn(),
-          pollTimer: null,
-          expiryTimer: null,
-        };
-
-        this._pendingChatgpt.expiryTimer = setTimeout(() => {
-          if (this._pendingChatgpt && this._pendingChatgpt.loginId === loginId) {
-            void this.cancelChatgptAccountAdd().catch(() => {});
-          }
-        }, this._loginExpiryMs);
-        if (typeof this._pendingChatgpt.expiryTimer.unref === "function") {
-          this._pendingChatgpt.expiryTimer.unref();
-        }
-
-        this._schedulePendingChatgptPoll(loginId);
-        this._emitUpdate();
-        return { ok: true, state: this.getPublicState() };
-      } catch (err) {
-        if (loginId && this._requestBackend) {
-          await this._requestBackend(
-            "/api/model-connections/chatgpt",
-            { action: "cancel", loginId },
-            { timeout: 4000, target: "coordinator" }
-          ).catch(() => {});
-        }
-        throw err;
-      }
-    });
-  }
-
-  async cancelChatgptAccountAdd() {
-    return this._runSerialized(async () => {
-      await this._ensureLoaded();
-      const loginId = this._pendingChatgpt?.loginId || null;
-      this._clearPendingChatgptTimers();
-      this._pendingChatgpt = null;
-
-      if (loginId && this._requestBackend) {
-        await this._requestBackend(
-          "/api/model-connections/chatgpt",
-          { action: "cancel", loginId },
-          { timeout: 4000, target: "coordinator" }
-        ).catch(() => {});
-      }
-
-      this._emitUpdate();
-      return { ok: true, state: this.getPublicState() };
-    });
   }
 
   async addApiAccount(input) {
@@ -2246,8 +1064,6 @@ class AccountsManager {
           quota: null,
           lastUsedAt: null,
           createdAt: nowMs,
-          encryptedAuthBlob: null,
-          authFingerprint: null,
         };
         this._state.accounts.push(account);
       }
@@ -2263,7 +1079,6 @@ class AccountsManager {
       }
 
       await this._applyPriorityOrder(connections, {
-        syncChatgptActive: false,
         forcePostPrefs: true,
       });
 
@@ -2302,10 +1117,8 @@ class AccountsManager {
       }
 
       this._state.accounts = next;
-      this._manualActiveChatgptId = null;
 
       await this._applyPriorityOrder(null, {
-        syncChatgptActive: true,
         forcePostPrefs: true,
       });
 
@@ -2331,22 +1144,7 @@ class AccountsManager {
       account.enabled = true;
 
       if (account.kind === "chatgpt") {
-        let connections = null;
-        if (account.id !== this._state.activeChatgptAccountId) {
-          connections = await this._swapChatgptAuthAndReload(account);
-        } else {
-          connections = await this._fetchConnections();
-          if (this._syncConnectionsAndNative) {
-            await this._syncConnectionsAndNative(connections, {
-              forceRestartIfRunning: true,
-            }).catch(() => {});
-          }
-        }
-        this._manualActiveChatgptId = account.id;
-        await this._applyPriorityOrder(connections, {
-          syncChatgptActive: false,
-          forcePostPrefs: true,
-        });
+        throw new Error("Sign in with ChatGPT under Models & API");
       } else {
         // Move API account to top priority slot #1
         if (index > 0) {
@@ -2354,7 +1152,6 @@ class AccountsManager {
           this._state.accounts.unshift(account);
         }
         await this._applyPriorityOrder(null, {
-          syncChatgptActive: false,
           forcePostPrefs: true,
         });
       }
@@ -2390,7 +1187,6 @@ class AccountsManager {
       }
 
       await this._applyPriorityOrder(null, {
-        syncChatgptActive: true,
         forcePostPrefs: true,
       });
 
@@ -2430,31 +1226,6 @@ class AccountsManager {
       }
 
       let connections = null;
-      if (removed.id === this._state.activeChatgptAccountId) {
-        this._state.activeChatgptAccountId = null;
-        const nowMs = this._nowFn();
-        const nextChatgpt =
-          selectFailoverChatgptAccount(
-            this._state.accounts,
-            null,
-            this._state.failoverThresholdPct,
-            nowMs
-          ) ||
-          this._state.accounts.find(
-            (a) => a.kind === "chatgpt" && a.enabled && a.encryptedAuthBlob
-          ) ||
-          this._state.accounts.find(
-            (a) => a.kind === "chatgpt" && a.encryptedAuthBlob
-          ) ||
-          null;
-
-        if (nextChatgpt) {
-          connections = await this._swapChatgptAuthAndReload(nextChatgpt).catch(
-            () => null
-          );
-        }
-      }
-
       if (!connections) {
         connections = await this._fetchConnections();
         if (Boolean(deleteModels) && connections && this._syncConnectionsAndNative) {
@@ -2465,7 +1236,6 @@ class AccountsManager {
       }
 
       await this._applyPriorityOrder(connections, {
-        syncChatgptActive: false,
         forcePostPrefs: true,
       });
 
@@ -2480,9 +1250,6 @@ class AccountsManager {
       await this._ensureLoaded();
       if (isPlainObject(opts)) {
         if (typeof opts.autoManage === "boolean") {
-          if (opts.autoManage && !this._safeStorage?.isEncryptionAvailable?.()) {
-            throw new Error("Secure credential storage is unavailable");
-          }
           this._state.autoManage = opts.autoManage;
         }
         if (
@@ -2500,12 +1267,10 @@ class AccountsManager {
         return this._syncFromRuntimeInternal({
           checkFailover: true,
           forcePostPrefs: true,
-          importCurrent: opts.autoManage === true,
         });
       }
 
       await this._applyPriorityOrder(null, {
-        syncChatgptActive: false,
         forcePostPrefs: true,
       });
       await this._save();
@@ -2519,7 +1284,6 @@ class AccountsManager {
     this._monitorTimer = setInterval(() => {
       if (this._isQuittingFn()) return;
       if (!this._state.autoManage) return;
-      if (this._pendingChatgpt) return;
       void this.syncFromRuntime({ checkFailover: true }).catch(() => {});
     }, this._monitorIntervalMs);
     if (typeof this._monitorTimer.unref === "function") {
@@ -2532,7 +1296,6 @@ class AccountsManager {
       clearInterval(this._monitorTimer);
       this._monitorTimer = null;
     }
-    this._clearPendingChatgptTimers();
   }
 }
 
@@ -2540,8 +1303,5 @@ module.exports = {
   AccountsManager,
   computePriorityPreferences,
   detectProviderFromUrl,
-  parseJwtClaimsFromAuthJson,
-  isQuotaExhausted,
-  selectFailoverChatgptAccount,
   PROVIDER_PRESETS,
 };

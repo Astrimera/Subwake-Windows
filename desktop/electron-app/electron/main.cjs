@@ -18,7 +18,6 @@ const {
   nativeImage,
   nativeTheme,
   net,
-  safeStorage,
   screen,
   shell,
 } = require("electron");
@@ -83,7 +82,6 @@ const ASSETS_DIRS = [
   path.resolve(path.dirname(process.execPath || __dirname), "..", "assets"),
 ];
 
-const LOGIN_EXPIRY_MS = 10 * 60 * 1000;
 const LOGIN_WATCH_INTERVAL_MS = 2500;
 const MAX_PROJECTS = 500;
 const MAX_CODEX_CONFIG_BYTES = 1024 * 1024;
@@ -157,7 +155,6 @@ const ALLOWED_ROUTES = new Set([
   "/api/custom-models/remove",
   "/api/model-preferences",
   "/api/model-connections",
-  "/api/model-connections/chatgpt",
   "/api/history/search",
   "/api/history/read",
   "/api/history/send",
@@ -314,14 +311,6 @@ let currentLocale;
 let syncWindowsTasks;
 let uiLogWriteQueue = Promise.resolve();
 
-const chatgptLogin = {
-  id: null,
-  startedAt: 0,
-  starting: false,
-  expiryTimer: null,
-  pollTimer: null,
-};
-
 function appendUiLogLine(text) {
   if (typeof text !== "string" || text.length === 0) return;
   const line = `${new Date().toISOString()} ${text}\n`;
@@ -443,53 +432,6 @@ function resolveTrayIcon() {
     }
   }
   return undefined;
-}
-
-function clearLoginExpiryTimer() {
-  if (chatgptLogin.expiryTimer) {
-    clearTimeout(chatgptLogin.expiryTimer);
-    chatgptLogin.expiryTimer = null;
-  }
-}
-
-function clearLoginPollTimer() {
-  if (chatgptLogin.pollTimer) {
-    clearTimeout(chatgptLogin.pollTimer);
-    chatgptLogin.pollTimer = null;
-  }
-}
-
-function clearLoginState() {
-  clearLoginExpiryTimer();
-  clearLoginPollTimer();
-  chatgptLogin.id = null;
-  chatgptLogin.startedAt = 0;
-}
-
-function scheduleLoginExpiry(expectedLoginId) {
-  clearLoginExpiryTimer();
-  chatgptLogin.expiryTimer = setTimeout(() => {
-    chatgptLogin.expiryTimer = null;
-    if (chatgptLogin.id !== expectedLoginId) return;
-    clearLoginState();
-    void requestBackend(
-      "/api/model-connections/chatgpt",
-      { action: "cancel", loginId: expectedLoginId },
-      { timeout: 4000, target: "coordinator" }
-    ).catch(() => {});
-  }, LOGIN_EXPIRY_MS);
-  if (typeof chatgptLogin.expiryTimer.unref === "function") {
-    chatgptLogin.expiryTimer.unref();
-  }
-}
-
-function isLoginActive() {
-  if (!chatgptLogin.id) return false;
-  if (Date.now() - chatgptLogin.startedAt >= LOGIN_EXPIRY_MS) {
-    clearLoginState();
-    return false;
-  }
-  return true;
 }
 
 function safeOpenLocalPath(targetPath, revealOnly = false) {
@@ -711,9 +653,7 @@ function showDesktopNotification(payload) {
       clearTimeout(gcTimer);
       releaseNotif();
       showMainWindow();
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.webContents.send("subwake:notification-click", clickPayload);
-      }
+      queueNavigation("subwake:notification-click", clickPayload);
     });
     notif.on("close", () => {
       clearTimeout(gcTimer);
@@ -1070,8 +1010,6 @@ function getAccountsManager() {
   if (!accountsManager) {
     accountsManager = new AccountsManager({
       storagePath: path.join(app.getPath("userData"), "accounts.json"),
-      authFilePath: path.join(getCodexHomeDir(), "auth.json"),
-      safeStorage,
       requestBackend,
       syncConnectionsAndNative: async (state) => {
         if (state && typeof state === "object") {
@@ -1079,9 +1017,6 @@ function getAccountsManager() {
         }
         return null;
       },
-      readNativeAccount: async () => null,
-      readNativeRateLimits: async () => null,
-      openExternal: (u) => shell.openExternal(u),
       onUpdate: (state) => {
         if (!mainWindow || mainWindow.isDestroyed()) return;
         mainWindow.webContents.send("subwake:accounts-updated", state);
@@ -1197,6 +1132,10 @@ async function writeCodexConfig(content, expectedRevision) {
   if (Buffer.byteLength(content, "utf8") > MAX_CODEX_CONFIG_BYTES) {
     throw new Error("Codex config content exceeds 1 MiB limit");
   }
+  const { parseConfigToml } = app.isPackaged
+    ? await import("../dist/configToml.mjs")
+    : await import("./configToml.mjs");
+  parseConfigToml(content);
 
   const configPath = getCodexConfigPath();
   const configDir = path.dirname(configPath);
@@ -1662,157 +1601,18 @@ function notifyModelConnectionsUpdated(_state) {
   // Removed in Subwake v0.3.0: model updates arrive via Rust v1 SSE events.
 }
 
-function watchChatgptLogin(expectedLoginId) {
-  clearLoginPollTimer();
-  if (!expectedLoginId || chatgptLogin.id !== expectedLoginId || isQuitting) {
-    return;
-  }
-
-  chatgptLogin.pollTimer = setTimeout(async () => {
-    chatgptLogin.pollTimer = null;
-    if (chatgptLogin.id !== expectedLoginId || isQuitting) {
-      return;
-    }
-    if (Date.now() - chatgptLogin.startedAt >= LOGIN_EXPIRY_MS) {
-      clearLoginState();
-      await requestBackend(
-        "/api/model-connections/chatgpt",
-        { action: "cancel", loginId: expectedLoginId },
-        { timeout: 4000, target: "coordinator" }
-      ).catch(() => {});
-      return;
-    }
-
-    let state = null;
-    try {
-      state = await requestBackend("/api/model-connections", undefined, {
-        timeout: 4000,
-        target: "coordinator",
-      });
-    } catch {
-      state = null;
-    }
-
-    if (chatgptLogin.id !== expectedLoginId || isQuitting) {
-      return;
-    }
-
-    if (state && state.chatgpt) {
-      clearLoginState();
-      await syncNativeClientWithConnections(state, {
-        forceRestartIfRunning: true,
-      }).catch(() => {});
-      notifyModelConnectionsUpdated(state);
-      if (accountsManager) {
-        void accountsManager
-          .syncFromRuntime({ checkFailover: false })
-          .catch(() => {});
-      }
-      return;
-    }
-
-    watchChatgptLogin(expectedLoginId);
-  }, LOGIN_WATCH_INTERVAL_MS);
-
-  if (typeof chatgptLogin.pollTimer.unref === "function") {
-    chatgptLogin.pollTimer.unref();
-  }
-}
-
 async function handleModelConnections(body, requestId, timeout) {
   const state = await requestBackend("/api/model-connections", undefined, {
     requestId,
     timeout: timeout || 5000,
     target: "coordinator",
   });
-  if (state && state.chatgpt) {
-    clearLoginState();
-  }
   const models = Array.isArray(state?.models) ? state.models : [];
   const ready = Boolean(state?.openai || state?.chatgpt || models.length > 0);
-  const loginPending = Boolean(!state?.chatgpt && isLoginActive());
   return {
     ...state,
     ready,
-    loginPending,
   };
-}
-
-async function handleChatgptConnection(body, requestId, timeout) {
-  const action = body && typeof body === "object" ? body.action : undefined;
-
-  if (action === "cancel") {
-    const activeId = chatgptLogin.id;
-    clearLoginState();
-    if (activeId) {
-      await requestBackend(
-        "/api/model-connections/chatgpt",
-        { action: "cancel", loginId: activeId },
-        { timeout: 4000, target: "coordinator" }
-      ).catch(() => {});
-    }
-    return { ok: true };
-  }
-
-  if (action !== "start") {
-    throw new Error("Unsupported ChatGPT login action");
-  }
-  if (chatgptLogin.starting || isLoginActive()) {
-    throw new Error("ChatGPT login is already in progress");
-  }
-
-  chatgptLogin.starting = true;
-  let obtainedLoginId = null;
-  try {
-    const result = await requestBackend(
-      "/api/model-connections/chatgpt",
-      { action: "start" },
-      { requestId, timeout: timeout || 10000, target: "coordinator" }
-    );
-    obtainedLoginId =
-      result && typeof result.loginId === "string" && result.loginId.length > 0
-        ? result.loginId
-        : null;
-    const rawAuthUrl =
-      result && typeof result.authUrl === "string" ? result.authUrl : "";
-
-    let authUrl;
-    try {
-      authUrl = new URL(rawAuthUrl);
-    } catch {
-      throw new Error("Invalid ChatGPT authorization URL");
-    }
-
-    if (
-      authUrl.protocol !== "https:" ||
-      authUrl.hostname !== "auth.openai.com" ||
-      authUrl.port !== "" ||
-      authUrl.username !== "" ||
-      authUrl.password !== "" ||
-      !obtainedLoginId
-    ) {
-      throw new Error("Refused to open untrusted ChatGPT authorization URL");
-    }
-
-    chatgptLogin.id = obtainedLoginId;
-    chatgptLogin.startedAt = Date.now();
-    await shell.openExternal(authUrl.href);
-    scheduleLoginExpiry(obtainedLoginId);
-    watchChatgptLogin(obtainedLoginId);
-    return { ok: true };
-  } catch (err) {
-    clearLoginState();
-    if (obtainedLoginId) {
-      await requestBackend(
-        "/api/model-connections/chatgpt",
-        { action: "cancel", loginId: obtainedLoginId },
-        { timeout: 4000, target: "coordinator" }
-      ).catch(() => {});
-    }
-    throw err;
-  } finally {
-    chatgptLogin.starting = false;
-  }
 }
 
 function getWindowStateInfo() {
@@ -1830,19 +1630,30 @@ function broadcastWindowState() {
   mainWindow.webContents.send("subwake:window-state", getWindowStateInfo());
 }
 
-function emitMenuCommand(command) {
-  if (!mainWindow || mainWindow.isDestroyed()) return;
-  mainWindow.webContents.send("subwake:menu-command", command);
+let desktopReady = false;
+let navigationReady = false;
+let changingDocument = false;
+const pendingNavigation = [];
+const launchNewChat = process.argv.includes("--new-chat");
+
+function queueNavigation(channel, payload) {
+  pendingNavigation.push({ channel, payload });
+  flushNavigation();
 }
 
-let desktopReady = false;
-let menuReady = false;
-let pendingNewChat = process.argv.includes("--new-chat");
+function flushNavigation() {
+  if (changingDocument || !navigationReady || !mainWindow || mainWindow.isDestroyed()) return;
+  const contents = mainWindow.webContents;
+  if (contents.isDestroyed()) return;
+  while (pendingNavigation.length) {
+    const { channel, payload } = pendingNavigation[0];
+    contents.send(channel, payload);
+    pendingNavigation.shift();
+  }
+}
 
-function flushNewChat() {
-  if (!menuReady || !pendingNewChat) return;
-  pendingNewChat = false;
-  emitMenuCommand("new-chat");
+function emitMenuCommand(command) {
+  queueNavigation("subwake:menu-command", command);
 }
 
 function showMainWindow() {
@@ -2067,13 +1878,14 @@ function installApplicationMenu(locale = desktopLocale(app.getLocale())) {
 }
 
 function registerIpcHandlers() {
-  ipcMain.on("subwake:menu-ready", (event) => {
-    try { assertTrustedSender(event); } catch { return; }
-    menuReady = true;
-    flushNewChat();
-  });
   if (ipcRegistered) return;
   ipcRegistered = true;
+
+  ipcMain.on("subwake:navigation-ready", (event, ready) => {
+    try { assertTrustedSender(event); } catch { return; }
+    navigationReady = ready === true;
+    flushNavigation();
+  });
 
   ipcMain.handle("subwake:request", async (event, req) => {
     assertTrustedSender(event);
@@ -2124,10 +1936,6 @@ function registerIpcHandlers() {
     if (pathname === "/api/model-connections") {
       return handleModelConnections(req.body, requestId, timeout);
     }
-    if (pathname === "/api/model-connections/chatgpt") {
-      return handleChatgptConnection(req.body, requestId, timeout);
-    }
-
     const revealOnly =
       pathname === "/api/coordinator/open" &&
       Boolean(req.body && typeof req.body === "object" && req.body.reveal === true);
@@ -2448,6 +2256,10 @@ function registerIpcHandlers() {
 
   ipcMain.handle("subwake:notify", async (event, payload) => {
     assertTrustedSender(event);
+    if (payload?.terminalRunId &&
+        await getAutomationsManager().ownsRunNotification(payload.terminalRunId, payload.sessionId)) {
+      return { ok: true };
+    }
     return showDesktopNotification(payload);
   });
 
@@ -2611,18 +2423,6 @@ function registerIpcHandlers() {
     return getAccountsManager().list();
   });
 
-  ipcMain.handle("subwake:accounts-add-chatgpt", async (event, label) => {
-    assertTrustedSender(event);
-    return getAccountsManager().addChatgptAccount(
-      typeof label === "string" ? label : undefined
-    );
-  });
-
-  ipcMain.handle("subwake:accounts-cancel-chatgpt", async (event) => {
-    assertTrustedSender(event);
-    return getAccountsManager().cancelChatgptAccountAdd();
-  });
-
   ipcMain.handle("subwake:accounts-add-api", async (event, input) => {
     assertTrustedSender(event);
     return getAccountsManager().addApiAccount(input);
@@ -2761,9 +2561,9 @@ function registerIpcHandlers() {
     return handleV1McpOAuthStart(serverId);
   });
 
-  ipcMain.handle("subwake:v1-chatgpt-login-start", async (event) => {
+  ipcMain.handle("subwake:v1-chatgpt-login-start", async (event, options) => {
     assertTrustedSender(event);
-    return handleV1ChatgptLoginStart();
+    return handleV1ChatgptLoginStart(options);
   });
 
   ipcMain.handle("subwake:pick-single-file", async (event, options) => {
@@ -3008,8 +2808,15 @@ async function handleV1McpOAuthStart(serverId) {
   };
 }
 
-async function handleV1ChatgptLoginStart() {
-  const res = await v1Request("POST", "/auth/chatgpt/login/start", {});
+async function handleV1ChatgptLoginStart(options) {
+  const accountId = options?.account_id;
+  if (accountId != null && (typeof accountId !== "string" || !/^[a-zA-Z0-9_-]{1,160}$/.test(accountId))) {
+    throw new Error("Invalid ChatGPT profile");
+  }
+  const res = await v1Request("POST", "/auth/chatgpt/login/start", {
+    ...(accountId ? { account_id: accountId } : {}),
+    consent: options?.consent === true,
+  });
   const rawUrl =
     res && typeof res === "object" && typeof res.authorization_url === "string"
       ? res.authorization_url
@@ -3025,15 +2832,35 @@ async function handleV1ChatgptLoginStart() {
     throw new Error("Invalid ChatGPT OAuth authorization URL");
   }
 
-  const isOfficialOpenAI =
-    parsed.protocol === "https:" &&
-    parsed.hostname === "auth.openai.com" &&
-    parsed.port === "";
-  if (!isOfficialOpenAI || parsed.username !== "" || parsed.password !== "") {
+  const port = res.callback_port;
+  const loopback = "http://127.0.0.1:" + port;
+  const validPort = Number.isInteger(port) && port > 0 && port <= 65535;
+  // Validate the exact direct usage flow before handing control to the system browser.
+  const params = parsed.searchParams;
+  const isOfficialOpenAI = parsed.origin === "https://auth.openai.com" &&
+    parsed.pathname === "/api/accounts/authorize" &&
+    new Set(params.keys()).size === params.size &&
+    !!params.get("client_id") && !!params.get("ext_agent_host_id") &&
+    (accountId || params.get("client_id") === "dynamic_agent_client") &&
+    params.get("response_type") === "code" &&
+    params.get("redirect_uri") === loopback + "/auth/callback" &&
+    params.get("resource") === "https://api.openai.com/v1" &&
+    params.get("scope")?.split(" ").includes("chatgpt.tokens.use.direct") &&
+    params.get("code_challenge_method") === "S256" &&
+    /^[A-Za-z0-9_-]{43}$/.test(params.get("code_challenge") || "") &&
+    !!params.get("state") && !!params.get("nonce") &&
+    !params.has("id_token_hint");
+  const isContinuation = !!accountId && parsed.origin === loopback &&
+    parsed.pathname === "/auth/continue" && /^\?key=[0-9a-f]{64}$/.test(parsed.search);
+  if (!validPort || (!isOfficialOpenAI && !isContinuation) || parsed.username || parsed.password || parsed.hash) {
     throw new Error("Refused to open untrusted ChatGPT authorization URL");
   }
-
-  await shell.openExternal(parsed.href);
+  try {
+    await shell.openExternal(parsed.href);
+  } catch {
+    await v1Request("POST", "/auth/chatgpt/login/cancel", {}).catch(() => {});
+    throw new Error("Unable to open the system browser for ChatGPT sign-in");
+  }
   return {
     ok: true,
     ...(typeof res.expires_at === "number" ? { expires_at: res.expires_at } : {}),
@@ -3120,9 +2947,21 @@ function createMainWindow() {
   });
 
   if (process.platform === "win32") updateTaskbarProgress(mainWindow, desktopUpdater?.status());
+  // Pause delivery while the old document can still send IPC. A commit
+  // requires new subscriptions, but a canceled navigation keeps the old ones.
   mainWindow.webContents.on("did-start-navigation", ({ isMainFrame, isSameDocument }) => {
-    if (isMainFrame && !isSameDocument) menuReady = false;
+    if (isMainFrame && !isSameDocument) changingDocument = true;
   });
+  mainWindow.webContents.on("did-navigate", () => {
+    changingDocument = false;
+    navigationReady = false;
+  });
+  mainWindow.webContents.on("did-stop-loading", () => {
+    if (!changingDocument) return;
+    changingDocument = false;
+    flushNavigation();
+  });
+  mainWindow.webContents.on("render-process-gone", () => { navigationReady = false; });
   trackWindowState(mainWindow, app, initialState);
 
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
@@ -3292,14 +3131,24 @@ function createMainWindow() {
   }
 
   mainWindow.on("close", (event) => {
-    if (!isQuitting && desktopPreferences.closeToTray) {
+    if (isQuitting) {
+      if (!backendShutdownDone) event.preventDefault();
+      return;
+    }
+    if (desktopPreferences.closeToTray) {
       event.preventDefault();
       mainWindow.hide();
+    } else if (process.platform !== "darwin") {
+      // The browser parking window can outlive the main window. Start the
+      // normal before-quit cleanup here, keeping the UI if shutdown fails.
+      event.preventDefault();
+      app.quit();
     }
   });
 
   mainWindow.on("closed", () => {
-    menuReady = false;
+    changingDocument = false;
+    navigationReady = false;
     clearTimeout(showFallback);
     mainWindow = null;
   });
@@ -3327,10 +3176,11 @@ app.setName(APP_NAME);
   }
 }
 
-const gotSingleInstanceLock = app.requestSingleInstanceLock({ newChat: pendingNewChat });
+const gotSingleInstanceLock = app.requestSingleInstanceLock({ newChat: launchNewChat });
 if (!gotSingleInstanceLock) {
   app.quit();
 } else {
+  if (launchNewChat) emitMenuCommand("new-chat");
   if (process.platform === "win32") {
     syncWindowsTasks = registerWindowsIdentity({
       app, shell, execPath: process.execPath, sourceDir: app.getAppPath(),
@@ -3338,9 +3188,10 @@ if (!gotSingleInstanceLock) {
     });
   }
   app.on("second-instance", (_event, _argv, _cwd, data) => {
-    if (data?.newChat === true) pendingNewChat = true;
     showMainWindow();
-    flushNewChat();
+    if (data?.newChat === true && pendingNavigation.at(-1)?.payload !== "new-chat") {
+      emitMenuCommand("new-chat");
+    }
   });
 
   app.on("web-contents-created", (_event, contents) => {
@@ -3388,8 +3239,6 @@ if (!gotSingleInstanceLock) {
     stopEventStream();
     desktopUpdater?.stop();
     abortAllRequests();
-    clearLoginExpiryTimer();
-    clearLoginPollTimer();
     if (builtinBrowser) {
       void builtinBrowser.shutdown().catch(() => {});
     }

@@ -262,7 +262,24 @@ pub(super) async fn choose_run_model(
     {
         effort = Some(super::persistent::MODE);
     }
-    Ok((model, effort.map(str::to_owned)))
+    let effort = effort.map(|level| model.spec.canonical_effort(level).to_owned());
+    Ok((model, effort))
+}
+
+// Called inside the run's write transaction. A tool changing models or an
+// automatic effort fallback must never replace the run's original account.
+pub(super) async fn bind_plan_run(db: &mut SqliteConnection, run_id: &str) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO chatgpt_plan_runs(run_id,profile_id,generation)
+         SELECT r.id,p.id,p.generation FROM runs r JOIN models m ON m.id=r.model_id
+         JOIN chatgpt_plan_profiles p ON p.is_active=1
+         WHERE r.id=? AND json_extract(m.spec,'$.auth')='chatgpt'
+         ON CONFLICT(run_id) DO NOTHING",
+    )
+    .bind(run_id)
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 async fn insert_run(
@@ -301,13 +318,13 @@ async fn insert_run(
         super::projects::require_registered(db, project).await?;
     }
     validate_input(db, &chat.id, &request.input).await?;
-    let mut cli_worker_id = chat.settings.acp_worker_id.clone();
-    if cli_worker_id.is_none()
-        && let Some(tid) = task_id
-        && let Ok(task) = super::tasks::require_task(db, tid).await
-    {
-        cli_worker_id = task.spec.acp_worker_id;
-    }
+    // Match the execution adapter: an explicit task worker overrides the chat.
+    // Its CLI kind must not inherit the previous worker's model or effort.
+    let task_worker = match task_id {
+        Some(tid) => super::tasks::require_task(db, tid).await?.spec.acp_worker_id,
+        None => None,
+    };
+    let cli_worker_id = task_worker.or_else(|| chat.settings.acp_worker_id.clone());
     let (chosen_model_id, effort) = if let Some(wid) = cli_worker_id {
         let kind: String = sqlx::query_scalar("SELECT kind FROM acp_workers WHERE id=? AND enabled=1")
             .bind(&wid).fetch_optional(&mut *db).await?.ok_or_else(|| Fault::missing("enabled ACP worker"))?;
@@ -350,6 +367,7 @@ async fn insert_run(
     .bind(now())
     .fetch_one(&mut *db)
     .await?;
+    bind_plan_run(db, &run.id).await?;
     let item = if report {
         Item::Notice {
             text: request.input.text,
@@ -455,7 +473,7 @@ impl Store {
         if !profile.permits_effort(level) {
             return Err(Fault::invalid("selected reasoning effort is disabled"));
         }
-        let Some(rejection) = profile.rejection(level) else { return Ok(false) };
+        let Some(rejection) = profile.rejection(model.spec.wire, level) else { return Ok(false) };
         if let Some(to) = rejection.fallback_to.as_deref()
             && self.switch_rejected_effort(run, model, level, to).await?
         {
@@ -472,6 +490,7 @@ impl Store {
         &self,
         run: &Run,
         selected: &crate::provider::RegistryReply,
+        configured_binding: &str,
         error: &Fault,
     ) -> Result<bool> {
         let attempted = &selected.model;
@@ -486,7 +505,14 @@ impl Store {
             detail: "The model endpoint rejected this reasoning effort.".into(),
             fallback_to: fallback.map(|(_, to)| to.to_owned()),
         };
-        self.record_probes(selected, [(format!("effort:{level}"), observation)].into()).await?;
+        if let Err(cache_error) = self.record_probes(
+            selected, configured_binding, [(format!("effort:{level}"), observation)].into(),
+        ).await {
+            // A stale connection or a failed cache write must not replace the
+            // provider's diagnostic or switch a run onto a different binding.
+            tracing::warn!(code = cache_error.code, "could not record reasoning effort rejection");
+            return Ok(false);
+        }
         let Some((from, to)) = fallback else { return Ok(false) };
         self.switch_rejected_effort(run, attempted, from, to).await
     }
@@ -527,7 +553,7 @@ impl Store {
                 Err(err) if matches!(err.code, "invalid_request" | "conflict") => return Ok(false),
                 Err(err) => return Err(err),
             };
-        if crate::provider::capabilities::read(&mut tx, &model).await?.rejection(to).is_some()
+        if crate::provider::capabilities::read(&mut tx, &model).await?.rejection(attempted.spec.wire, to).is_some()
             || model.key_epoch != attempted.key_epoch
             || model.spec.wire != attempted.spec.wire
             || model.spec.model != attempted.spec.model
@@ -638,7 +664,11 @@ pub(super) async fn set_model(
     }
     let requirements = selection::task_requirements(db, run.task_id.as_deref()).await?;
     selection::choose(db, &requirements, Some(model_id), None, effort).await?;
-    record_model_selection(db, run, model_id, effort, None).await
+    record_model_selection(db, run, model_id, effort, None).await?;
+    if run.model_id != model_id {
+        bind_plan_run(db, &run.id).await?;
+    }
+    Ok(())
 }
 
 async fn record_model_selection(
@@ -667,5 +697,25 @@ async fn record_model_selection(
         data["fallback_from"] = json!(from);
     }
     super::events::run_event(db, run, "run.model_selected", data).await?;
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn stale_capability_binding_does_not_mask_an_upstream_rejection() -> anyhow::Result<()> {
+    let (_dir, store) = super::regressions::fresh().await?;
+    let mut prompt = super::regressions::prompt("stale", "test");
+    prompt.effort = Some("high".into());
+    store.submit("top", prompt).await?;
+    let run = super::regressions::claim(&store).await?;
+    let selected = store.resolve_model(&reqwest::Client::new(), &run.model_id).await?;
+    let original = store.model_profile(&selected.model).await?;
+    let mut changed = selected.model.spec.clone();
+    changed.url = "http://127.0.0.1:10/v1".into();
+    store.save_model(Some(&run.model_id), serde_json::from_value(json!({"spec":changed}))?).await?;
+    let mut error = Fault::upstream("original provider rejection");
+    error.effort_rejected = true;
+    assert!(!store.retry_rejected_effort(&run, &selected, &original.binding, &error).await?);
+    assert!(store.capabilities(&run.model_id).await?.checks.is_empty());
     Ok(())
 }

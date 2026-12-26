@@ -1,6 +1,7 @@
 import { languageOptions } from "../i18n";
 import { useRoomDisclosure } from "../lib/useRoomDisclosure";
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import type {
   ModelConnections,
   ResolvedTheme,
@@ -45,9 +46,12 @@ import { SnowControls, type SnowControlProps } from "./SnowControls";
 import "../styles/christmas-controls.css";
 
 export interface TitleBarProps extends SnowControlProps {
+  workspaceHost?: HTMLDivElement | null;
+  workspaceOpen?: boolean;
+  onDismissWorkspace?: () => void;
   desktopPrompt?: React.ReactNode;
   sidebarOpen: boolean;
-  onToggleSidebar: () => void;
+  onToggleSidebar?: () => void;
   onOpenCommandPalette: () => void;
   onOpenMonitor: () => void;
   onToggleBrowserDock?: () => void;
@@ -122,7 +126,16 @@ function resolveBackendDot(
   return { tone: "idle", label: t("status.unknown") };
 }
 
+// Keep a single set of controls, shortcuts and discovery subscriptions. Pages
+// without a conversation inspector keep the original caption-bar placement.
+function ToolsHost({ host, children }: { host?: HTMLDivElement | null; children: React.ReactNode }) {
+  return host ? createPortal(children, host) : <>{children}</>;
+}
+
 export function TitleBar({
+  workspaceHost,
+  workspaceOpen,
+  onDismissWorkspace,
   sidebarOpen,
   desktopPrompt,
   onToggleSidebar,
@@ -182,12 +195,35 @@ export function TitleBar({
       observer.disconnect();
       root.style.removeProperty("--window-tools-w");
     };
-  }, []);
+  }, [workspaceHost]);
   const colorInputActivatedAtRef = useRef<number>(0);
 
   useEffect(() => {
-    onPopoverOpenChange?.(openPopover !== null);
-  }, [openPopover, onPopoverOpenChange]);
+    setOpenPopover(null);
+    const discovery = workspaceHost?.querySelector<HTMLDetailsElement>(".cy-discovery");
+    if (discovery) discovery.open = false;
+  }, [workspaceHost, workspaceOpen]);
+
+  // Portal events bubble through the caption, outside the inspector's React
+  // tree. Leave nested disclosures to handle their own first Escape.
+  useEffect(() => {
+    if (!workspaceHost || !onDismissWorkspace || openPopover) return;
+    const dismiss = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || event.isComposing ||
+          !workspaceHost.contains(event.target as Node)) return;
+      event.preventDefault();
+      onDismissWorkspace();
+      workspaceHost.closest(".cy-inspector")?.parentElement
+        ?.querySelector<HTMLButtonElement>("[data-inspector-toggle]")?.focus({ preventScroll: true });
+    };
+    window.addEventListener("keydown", dismiss);
+    return () => window.removeEventListener("keydown", dismiss);
+  }, [workspaceHost, onDismissWorkspace, openPopover]);
+
+  useEffect(() => {
+    // The embedded menu stays in the conversation column, clear of the native browser.
+    onPopoverOpenChange?.(!workspaceHost && openPopover !== null);
+  }, [openPopover, onPopoverOpenChange, workspaceHost]);
 
   useEffect(() => {
     if (!openPopover) return;
@@ -318,7 +354,7 @@ export function TitleBar({
     <header className="cy-titlebar" role="banner">
       {/* The open sidebar owns its collapse control. Keep an accessible way back when folded. */}
       <div className="cy-tb-left">
-        {!sidebarOpen && <button
+        {!sidebarOpen && onToggleSidebar && <button
           type="button"
           className="cy-tb-icon-btn cy-reopen-sidebar"
           onClick={onToggleSidebar}
@@ -358,10 +394,11 @@ export function TitleBar({
       </div>
 
       <div className="cy-tb-right" ref={controlsRef}>
+        <ToolsHost host={workspaceHost}>
         <button
           type="button"
           className="cy-tb-cmd-pill"
-          onClick={onOpenCommandPalette}
+          onClick={() => { onDismissWorkspace?.(); onOpenCommandPalette(); }}
           title={commandPaletteFullLabel}
           aria-label={commandPaletteFullLabel}
           aria-keyshortcuts="Control+K"
@@ -376,7 +413,7 @@ export function TitleBar({
           <button
             type="button"
             className={cn("cy-tb-icon-btn", browserDockActive && "is-active")}
-            onClick={onToggleBrowserDock}
+            onClick={() => { onDismissWorkspace?.(); onToggleBrowserDock(); }}
             title={t("titlebar.toggleBrowserDock")}
             aria-label={t("titlebar.toggleBrowserDock")}
             aria-pressed={browserDockActive}
@@ -827,6 +864,7 @@ export function TitleBar({
         </div>
         </div>
 
+        </ToolsHost>
         <div className="cy-tb-win-controls">
           <button
             type="button"

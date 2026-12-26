@@ -104,9 +104,9 @@ pub(super) async fn apply(
         "registered without probing the upstream"
     };
     let spec = json!({"name":name,"model":model,"url":url,"wire":wire,
-        "context_tokens":item["context_window"].as_u64().unwrap_or(32_768),
+        "context_tokens":item["context_window"].as_u64().unwrap_or(272_000),
         "efforts":imported_efforts(item),
-        "image_input":item["vision"]==true,"input_price":item["input_price"],"output_price":item["output_price"],
+        "image_input":item["vision"].as_bool().unwrap_or(true),"input_price":item["input_price"],"output_price":item["output_price"],
         "stream":item["stream"].as_bool().unwrap_or(true),
     });
     let stored = import_model(db, spec, preview).await?;

@@ -450,3 +450,44 @@ async fn closed_receipts_can_be_endpoints_and_retries_never_reinsert_deleted_inp
     assert_eq!(json!(receipts), json!(after));
     Ok(())
 }
+
+#[tokio::test]
+async fn rewind_hides_cancelled_inputs_and_drops_only_undo_batches_past_the_cut() -> Result<()> {
+    let (_dir, s) = fresh().await?;
+    let chat = s.create_chat(Default::default()).await?.id;
+    let other = s.create_chat(Default::default()).await?.id;
+    let run = start(&s, &chat, "original").await?;
+    let early = s.submit(&chat, prompt("early", "early")).await?;
+    s.request_cancel(&early.id).await?;
+    finish(&s, &run).await?;
+    let cut = s.messages(&chat, None, 1).await?[0].seq;
+    for (id, key) in [(&chat, "journalled"), (&chat, "live-cancelled"), (&other, "other")] {
+        let queued = s.submit(id, prompt(key, key)).await?;
+        s.request_cancel(&queued.id).await?;
+    }
+    let receipts = s.inputs(&chat, None, 20).await?;
+    assert!(receipts[1].accepted_after.unwrap() < cut);
+    assert_eq!(receipts[2].accepted_after, Some(cut));
+    assert_eq!(receipts[3].accepted_after, Some(cut));
+    let mut batches = Vec::new();
+    for (revision, receipt) in receipts[1..3].iter().enumerate() {
+        let point = json!({"input":{"seq":receipt.seq, "after":receipt.accepted_after}});
+        let range = json!({"between":{"start":point, "end":point}});
+        let revision = revision as i64;
+        let preview = delete(&s, &chat, revision, range.clone(), None).await?;
+        batches.push(delete(&s, &chat, revision, range, Some(&preview["confirmation"])).await?);
+    }
+    let search = || crate::store::ChatFilter { search: "live-cancelled", ..Default::default() };
+    assert_eq!(s.find_chats(search()).await?.rows.len(), 1);
+    s.rewind_chat(&chat, serde_json::from_value(json!({
+        "target_message_seq":cut, "mode":"conversation"
+    }))?).await?;
+    assert!(s.find_chats(search()).await?.rows.is_empty());
+    assert_eq!(s.inputs(&other, None, 10).await?.len(), 1);
+    assert!(undo(&s, &chat, 3, &batches[1]).await.is_err());
+    undo(&s, &chat, 3, &batches[0]).await?;
+    let retried = s.submit(&chat, prompt("live-cancelled", "live-cancelled")).await?;
+    assert_eq!(retried.id, receipts[3].run_id);
+    assert_eq!(json!(s.inputs(&chat, None, 20).await?), json!(&receipts[..2]));
+    Ok(())
+}

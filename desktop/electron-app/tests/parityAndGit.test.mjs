@@ -613,7 +613,7 @@ describe("electron/main.cjs & preload.cjs parity + Git + Config IPC contract che
     assert.match(mainSource, /new Tray\(iconPath,\s*WINDOWS_TRAY_GUID\)/);
   });
 
-  it("registers all new Git, config.toml, tray tooltip, console logger, and login watcher features in main.cjs", () => {
+  it("registers all new Git, config.toml, tray tooltip, console logger, and the plan login bridge in main.cjs", () => {
     const mainSource = fs.readFileSync(
       path.join(appRoot, "electron", "main.cjs"),
       "utf8"
@@ -639,7 +639,10 @@ describe("electron/main.cjs & preload.cjs parity + Git + Config IPC contract che
     assert.match(mainSource, /console-message/);
     assert.match(mainSource, /subwake-ui\.log/);
     assert.match(mainSource, /MAX_UI_LOG_BYTES/);
-    assert.match(mainSource, /watchChatgptLogin/);
+    assert.doesNotMatch(mainSource, /watchChatgptLogin/);
+    assert.match(mainSource, /handleV1ChatgptLoginStart/);
+    assert.match(mainSource, /parsed\.origin === "https:\/\/auth\.openai\.com"/);
+    assert.match(mainSource, /parsed\.origin === loopback/);
     assert.match(mainSource, /MAX_CODEX_CONFIG_BYTES/);
     assert.match(mainSource, /config\.toml/);
     assert.doesNotMatch(mainSource, /nativeAppServerClient\.start/);

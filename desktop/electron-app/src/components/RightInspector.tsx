@@ -71,6 +71,7 @@ export interface InspectorWorkDrawer {
 }
 
 export interface RightInspectorProps {
+  toolsRef?: React.Ref<HTMLDivElement>;
   workerWorkspace?: ReturnType<typeof import("./useAgentWorkspace").useAgentWorkspace>;
   mode: InspectorMode;
   onChangeMode: (mode: InspectorMode) => void;
@@ -125,6 +126,7 @@ function isEditableElement(target: EventTarget | null): boolean {
 }
 
 export function RightInspector({
+  toolsRef,
   workerWorkspace,
   mode,
   onChangeMode,
@@ -878,6 +880,7 @@ export function RightInspector({
       onKeyDown={handleAsideKeyDown}
     >
       <div className="cy-inspector-inner">
+        <div className="cy-inspector-tools" ref={toolsRef} role="group" aria-label={t("v1.quickOptions")} />
         {unavailable && !isCollapsed && (
           <div className="cy-inspector-checkout" role="status">
             <span title={workerWorkspace.error}>

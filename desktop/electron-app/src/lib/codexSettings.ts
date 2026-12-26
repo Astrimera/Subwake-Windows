@@ -1,3 +1,5 @@
+import { parseConfigToml } from "../../electron/configToml.mjs";
+
 // The form owns simple top-level string settings. Everything else belongs to
 // the raw editor. Scan ranges so changing one value preserves all other bytes.
 interface Field {
@@ -14,7 +16,8 @@ function readString(raw: string): string | null {
   if (/^'[^']*'$/.test(raw)) return raw.slice(1, -1);
   if (!raw.startsWith('"') || raw.startsWith('"""')) return null;
   try {
-    const value = JSON.parse(raw);
+    // TOML basic strings (including quoted keys) support both \u and \U.
+    const value = parseConfigToml("value = " + raw).value;
     return typeof value === "string" ? value : null;
   } catch {
     return null;
@@ -39,7 +42,7 @@ function scanHeader(text: string) {
       section = line;
       break;
     }
-    const match = top && /^\s*([A-Za-z0-9_-]+|"[A-Za-z0-9_-]+"|'[A-Za-z0-9_-]+')\s*=\s*/.exec(row);
+    const match = top && /^[ \t]*([A-Za-z0-9_-]+|"(?:[^"\\]|\\.)*"|'[^']*')[ \t]*=[ \t]*/.exec(row);
     let comment = end;
     for (let i = line; i < end; i++) {
       const ch = text[i];
@@ -69,10 +72,15 @@ function scanHeader(text: string) {
       break;
     }
     if (match) {
+      const key = /^["']/.test(match[1]) ? readString(match[1]) : match[1];
+      if (key === null) {
+        valid = false;
+        break;
+      }
       const start = line + match[0].length;
       const raw = text.slice(start, comment).trimEnd();
       fields.push({
-        key: match[1].replace(/["']/g, ""), line, start, end: start + raw.length, comment, next,
+        key, line, start, end: start + raw.length, comment, next,
         value: quote || nesting ? null : readString(raw),
       });
     }
@@ -90,18 +98,29 @@ export function upsertTopLevelTomlString(content: string, key: string, value: st
   const { fields, section, valid } = scanHeader(content);
   const matches = fields.filter(field => field.key === key);
   const target = matches[0];
-  if (!valid || matches.length > 1 || target?.value === null || !/^[A-Za-z0-9_-]+$/.test(key)) {
+  // A table, dotted key or unsupported spelling must never be mistaken for
+  // a missing scalar. Validate both documents without reserializing either.
+  const parsed = parseConfigToml(content);
+  if (!valid || matches.length > 1 || target?.value === null || !/^[A-Za-z0-9_-]+$/.test(key)
+      || (target ? parsed[key] !== target.value : Object.hasOwn(parsed, key))) {
     throw new Error("Cannot safely update this entry. Check it in the raw config.toml editor.");
   }
+  const check = (updated: string) => {
+    const next = parseConfigToml(updated);
+    if (value ? next[key] !== value : Object.hasOwn(next, key)) {
+      throw new Error("Cannot safely update this entry. Check it in the raw config.toml editor.");
+    }
+    return updated;
+  };
   if (target) {
-    if (value) return content.slice(0, target.start) + JSON.stringify(value) + content.slice(target.end);
+    if (value) return check(content.slice(0, target.start) + JSON.stringify(value) + content.slice(target.end));
     const keepComment = content[target.comment] === "#";
     const indent = keepComment ? /^\s*/.exec(content.slice(target.line, target.start))?.[0] ?? "" : "";
-    return content.slice(0, target.line) + indent + content.slice(keepComment ? target.comment : target.next);
+    return check(content.slice(0, target.line) + indent + content.slice(keepComment ? target.comment : target.next));
   }
   if (!value) return content;
   const eol = content.includes("\r\n") ? "\r\n" : "\n";
   const header = content.slice(0, section);
   const separate = header.trim() && !header.endsWith("\n") ? eol : "";
-  return header + separate + key + " = " + JSON.stringify(value) + eol + content.slice(section);
+  return check(header + separate + key + " = " + JSON.stringify(value) + eol + content.slice(section));
 }

@@ -129,6 +129,7 @@ const V1_ROUTE_RULES = [
   },
 
   { pattern: /^\/model-preferences$/, methods: new Set(["GET", "PUT"]) },
+  { pattern: /^\/model-preferences\/default$/, methods: new Set(["PUT"]) },
   { pattern: /^\/commitments$/, methods: new Set(["GET", "POST"]) },
   { pattern: /^\/commitments\/[^/]+$/, methods: new Set(["GET"]) },
   { pattern: /^\/commitments\/[^/]+\/actions$/, methods: new Set(["POST"]) },
@@ -215,11 +216,9 @@ const V1_ROUTE_RULES = [
   { pattern: /^\/auth\/chatgpt$/, methods: new Set(["GET", "DELETE"]) },
   { pattern: /^\/auth\/chatgpt\/login\/start$/, methods: new Set(["POST"]) },
   { pattern: /^\/auth\/chatgpt\/login\/cancel$/, methods: new Set(["POST"]) },
-  { pattern: /^\/auth\/chatgpt\/import-codex$/, methods: new Set(["POST"]) },
   { pattern: /^\/auth\/chatgpt\/models\/sync$/, methods: new Set(["POST"]) },
-  { pattern: /^\/auth\/chatgpt\/quota$/, methods: new Set(["GET", "POST"]) },
   { pattern: /^\/auth\/chatgpt\/accounts\/[^/]+\/activate$/, methods: new Set(["POST"]) },
-  { pattern: /^\/auth\/chatgpt\/accounts\/[^/]+\/quota$/, methods: new Set(["POST"]) },
+  { pattern: /^\/auth\/chatgpt\/accounts\/[^/]+\/resume$/, methods: new Set(["POST"]) },
   { pattern: /^\/auth\/chatgpt\/accounts\/[^/]+$/, methods: new Set(["DELETE"]) },
 
   { pattern: /^\/files\/[^/]+$/, methods: new Set(["GET"]) },
@@ -1783,6 +1782,9 @@ async function ensureBackendInternal() {
   const spawnEnv = {
     ...process.env,
     SUBWAKE_DATA_DIR: dataDir,
+    // Default for desktop workspaces with no saved architecture. Explicit
+    // choices and per-conversation overrides always take precedence.
+    SUBWAKE_DEFAULT_AGENT_ARCHITECTURE: "codex",
   };
   if (
     !spawnEnv.SUBWAKE_COORDINATOR_NAME &&

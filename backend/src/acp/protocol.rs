@@ -63,19 +63,8 @@ pub(super) async fn rpc_call(
     method: &str,
     params: Value,
 ) -> Result<Value> {
-    rpc_call_streaming(store, None, writer, reader, req_id, method, params).await
-}
-
-pub(super) async fn rpc_call_streaming(
-    store: Option<&crate::store::Store>,
-    run: Option<&crate::types::Run>,
-    writer: &mut (impl AsyncWrite + Unpin),
-    reader: &mut (impl AsyncBufRead + Unpin),
-    req_id: u64,
-    method: &str,
-    params: Value,
-) -> Result<Value> {
-    rpc_call_streaming_tracked(store, run, None, None, writer, reader, req_id, method, params).await
+    // Handshake and session setup never have permission to approve operations.
+    rpc_call_streaming_tracked(store, None, None, true, None, writer, reader, req_id, method, params).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -83,6 +72,7 @@ pub(super) async fn rpc_call_streaming_tracked(
     store: Option<&crate::store::Store>,
     run: Option<&crate::types::Run>,
     task_id: Option<&str>,
+    read_only: bool,
     idle_timeout: Option<std::time::Duration>,
     writer: &mut (impl AsyncWrite + Unpin),
     reader: &mut (impl AsyncBufRead + Unpin),
@@ -138,7 +128,7 @@ pub(super) async fn rpc_call_streaming_tracked(
                 if let Some(id) = frame.get("id") {
                     let reply = if incoming == "session/request_permission" {
                         let mut outcome = json!({"outcome":"cancelled"});
-                        if let Some(store) = store
+                        if !read_only && let Some(store) = store
                             && method == "session/prompt" && session.is_some()
                             && frame["params"]["sessionId"].as_str() == session
                             && let Some(id) = one_time_allow(&frame["params"])
@@ -402,12 +392,13 @@ mod tests {
     {
         let tmp = tempfile::tempdir()?;
         let store = crate::store::Store::open(dunce::canonicalize(tmp.path())?).await?;
-        for (enabled, session, kind, selected) in [
-            (false, "active", "allow_once", false),
-            (true, "active", "allow_once", true),
-            (true, "other", "allow_once", false),
-            (true, "active", "allow_always", false),
-            (false, "active", "allow_once", false),
+        for (enabled, read_only, session, kind, selected) in [
+            (false, false, "active", "allow_once", false),
+            (true, false, "active", "allow_once", true),
+            (true, true, "active", "allow_once", false),
+            (true, false, "other", "allow_once", false),
+            (true, false, "active", "allow_always", false),
+            (false, false, "active", "allow_once", false),
         ] {
             store
                 .change_global_permissions(serde_json::from_value(json!({"full_access":enabled}))?)
@@ -418,8 +409,12 @@ mod tests {
                 json!({"jsonrpc":"2.0","id":3,"result":{"text":"done"}}),
             ]);
             let mut writer = Vec::new();
-            rpc_call(
+            rpc_call_streaming_tracked(
                 Some(&store),
+                None,
+                None,
+                read_only,
+                None,
                 &mut writer,
                 &mut BufReader::new(bytes.as_slice()),
                 3,

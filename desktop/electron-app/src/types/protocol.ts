@@ -273,6 +273,8 @@ export interface NativeModel {
   providerName?: string;
   contextTokens?: number;
   imageInput?: boolean;
+  audioInput?: boolean;
+  videoInput?: boolean;
   id: string;
   model?: string;
   displayName?: string;
@@ -364,6 +366,7 @@ export interface PreferenceModel {
 
 export interface ModelConnections {
   chatgpt: boolean;
+  chatgptPlanLimited?: boolean;
   openai: boolean;
   ready?: boolean;
   probeCounts?: { configured: number; verified: number; failed: number; untested: number };
@@ -804,6 +807,7 @@ export interface DesktopUpdateStatus extends DesktopUpdatePreferences {
 export interface DesktopNotificationPayload {
   title: string;
   body: string;
+  terminalRunId?: string;
   deliverySeq?: number;
   tag?: string;
   sessionId?: string;
@@ -1888,7 +1892,7 @@ export interface V1ApprovalDetail {
   reserved_total?: number;
   top_run?: number;
   usage?: { steps: number; input: number; cached: number; unknown_cache?: number; output: number; missing: number };
-  trigger?: "cache_hit_rate" | "paused" | "missing" | "fresh" | "total";
+  trigger?: "cache_hit_rate" | "plan_cache_miss" | "paused" | "missing" | "fresh" | "total";
   limit?: number;
   shell_argument?: "cmd" | "command";
   remember_prefix?: string[];
@@ -2038,6 +2042,7 @@ export interface V1DetectedCliAgent {
   supports_stream_json?: boolean;
   supports_resume?: boolean;
   supports_read_only?: boolean;
+  supports_model?: boolean;
   install_hint?: string;
 }
 
@@ -2213,6 +2218,10 @@ export interface V1ModelSpec {
   efforts: string[];
   service_tiers?: V1ServiceTierOption[];
   image_input: boolean;
+  audio_input?: boolean;
+  video_input?: boolean;
+  persistent_mode?: "native" | "local" | "off";
+  default_reasoning_level?: string | null;
   input_price?: number | null;
   output_price?: number | null;
   api_key_env?: string | null;
@@ -2221,71 +2230,28 @@ export interface V1ModelSpec {
 
 export interface V1ChatgptAccount {
   id: string;
-  account_id: string;
   email?: string | null;
   plan_type?: string | null;
-  source: "oauth" | "codex_import" | string;
-  expires_at: number;
+  status: "legacy" | "pending" | "consent" | "connected" | "reauthorize" | "signed_out";
+  expires_at: number | null;
   updated_at: number;
-  is_active?: boolean;
-  quota?: V1ChatgptQuota | null;
-}
-
-export interface V1ChatgptQuotaWindow {
-  used_percent: number;
-  window_minutes?: number | null;
-  resets_at?: number | null;
-}
-
-export interface V1ChatgptCredits {
-  has_credits: boolean;
-  unlimited: boolean;
-  balance?: string | null;
-}
-
-export interface V1ChatgptAdditionalRateLimit {
-  limit_id: string;
-  limit_name?: string | null;
-  primary?: V1ChatgptQuotaWindow | null;
-  secondary?: V1ChatgptQuotaWindow | null;
-}
-
-export interface V1ChatgptQuota {
-  plan_type?: string | null;
-  ordinary_usage_allowed?: boolean | null;
-  limit_reached?: boolean | null;
-  primary?: V1ChatgptQuotaWindow | null;
-  secondary?: V1ChatgptQuotaWindow | null;
-  credits?: V1ChatgptCredits | null;
-  additional_rate_limits?: V1ChatgptAdditionalRateLimit[];
-  updated_at: number;
+  is_active: boolean;
+  limited: boolean;
 }
 
 export interface V1ChatgptAuthStatus {
   connected: boolean;
-  status: "connected" | "pending" | "disconnected";
+  status: V1ChatgptAccount["status"] | "disconnected";
   account: V1ChatgptAccount | null;
   active_account_id?: string | null;
   accounts?: V1ChatgptAccount[];
   pending_login?: { expires_at: number } | null;
-  quota: V1ChatgptQuota | null;
-  codex_import_available: boolean;
-  codex_auth_path?: string | null;
   model_count: number;
-}
-
-export interface V1ChatgptImportResponse {
-  account: V1ChatgptAccount;
-  updated_existing?: boolean;
-  account_count?: number;
-  source_path: string;
-  models_synced: number;
-  quota?: V1ChatgptQuota | null;
 }
 
 export interface V1ChatgptSyncModelsResponse {
   models: V1Model[];
-  synced_count: number;
+  model_count: number;
 }
 
 export interface V1Model {
@@ -2646,6 +2612,7 @@ export interface V1Snapshot {
   approvals: V1Approval[];
   models: V1Model[];
   model_preferences?: (string | null)[];
+  default_model_id?: string | null;
   global_permissions?: V1GlobalPermissions;
   intensity_settings?: V1GlobalIntensitySettings;
   orchestration_settings?: V1OrchestrationSettings;
@@ -2825,8 +2792,6 @@ export interface SubwakeDesktopBridge {
   onAutomationsUpdated?(listener: (items: AutomationItem[]) => void): () => void;
   // Multi-account & multi-provider priority pool
   listAccounts?(): Promise<AccountsState>;
-  addChatgptAccount?(label?: string): Promise<{ ok: boolean; state?: AccountsState }>;
-  cancelChatgptAccountAdd?(): Promise<{ ok: boolean; state?: AccountsState }>;
   addApiAccount?(input: AddApiAccountInput): Promise<{ ok: boolean; account?: ManagedAccount; state: AccountsState }>;
   updateAccount?(id: string, patch: { label?: string; enabled?: boolean }): Promise<AccountsState>;
   removeAccount?(id: string, deleteModels?: boolean): Promise<AccountsState>;
@@ -2852,7 +2817,7 @@ export interface SubwakeDesktopBridge {
   onV1Event?(listener: (event: V1Event) => void): () => void;
   onV1StreamStatus?(listener: (status: V1StreamStatusPayload) => void): () => void;
   v1StartMcpOAuth?(serverId: string): Promise<{ ok: boolean; expires_at?: number }>;
-  v1StartChatgptLogin?(): Promise<{ ok: boolean; expires_at?: number; callback_port?: number }>;
+  v1StartChatgptLogin?(options?: { account_id?: string; consent?: boolean }): Promise<{ ok: boolean; expires_at?: number; callback_port?: number }>;
   pickSingleFile?(options?: { title?: string; filters?: Array<{ name: string; extensions: string[] }> }): Promise<{ canceled: boolean; path?: string; name?: string }>;
   // Subwake Built-in Chromium Browser (embedded WebContentsView)
   openBuiltinBrowser?(url?: string): Promise<BuiltinBrowserStatus>;

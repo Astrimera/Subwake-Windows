@@ -1,6 +1,6 @@
 use super::NativeClient;
 use crate::error::{Fault, Result};
-use crate::qq_bridge::{config, media::safe_filename};
+use crate::qq_bridge::{config, media::safe_filename, onebot::HistoryPage, runtime::json_id};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
@@ -139,37 +139,37 @@ impl NativeClient {
                 response["file_name"] = name.into();
                 Ok(response)
             }
-            "get_friend_msg_history" => {
-                let uin = params["user_id"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .or_else(|| params["user_id"].as_u64().map(|value| value.to_string()))
-                    .unwrap_or_default();
-                if !cfg.enabled || !config::is_authorized_qq_user(&store, &cfg, &uin).await? {
-                    return Err(Fault::conflict("QQ 历史查询用户不在白名单/项目链接列表"));
-                }
-                let response = self
-                    .call("history", json!({"uin":uin,"count":params["count"]}))
-                    .await?;
-                let mut messages = Vec::new();
-                if let Some(records) = response["messages"].as_array() {
-                    for record in records {
-                        if let Some(event) = super::events::normalize(
-                            &store,
-                            &cfg,
-                            snapshot["uin"].as_str().unwrap_or(""),
-                            record,
-                        )
-                        .await?
-                        {
-                            messages.push(event);
-                        }
-                    }
-                }
-                Ok(json!({"messages":messages}))
-            }
             _ => Err(Fault::invalid("原生 QQ 不支持该接口")),
         }
+    }
+
+    pub(in crate::qq_bridge) async fn history(
+        &self,
+        uin: &str,
+        count: i64,
+        cursor: Option<&str>,
+    ) -> Result<HistoryPage> {
+        let store = self.inner.state.lock().await.store.clone()
+            .ok_or_else(|| Fault::conflict("原生 QQ 连接器尚未配置"))?;
+        let cfg = config::load_config(&store).await?;
+        let snapshot = self.snapshot().await;
+        let account = snapshot["uin"].as_str().unwrap_or("");
+        if snapshot["phase"] != "logged_in" || account.is_empty()
+            || (!cfg.qq_account.is_empty() && cfg.qq_account != account)
+            || !cfg.enabled || !config::is_authorized_qq_user(&store, &cfg, uin).await?
+        {
+            return Err(Fault::conflict("QQ 历史查询账号或授权已变化"));
+        }
+        let response = self.call("history", json!({"uin":uin,"count":count,"cursor":cursor})).await?;
+        let mut page = HistoryPage::parse(response, true)?;
+        for record in std::mem::take(&mut page.messages) {
+            if json_id(record.get("senderUin")).as_deref() == Some(uin)
+                && let Some(event) = super::events::normalize(&store, &cfg, account, &record).await?
+            {
+                page.messages.push(event);
+            }
+        }
+        Ok(page)
     }
 
     async fn send_media(

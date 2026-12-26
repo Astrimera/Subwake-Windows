@@ -8,7 +8,6 @@ pub enum StreamEvent {
     Text(String),
     Reasoning(String),
     Progress,
-    TurnState(String),
 }
 
 #[derive(Default)]
@@ -54,16 +53,6 @@ impl ResponseEvents {
             Some("response.function_call_arguments.delta" | "response.custom_tool_call_input.delta") => {
                 if value["delta"].as_str().is_some_and(|delta| !delta.is_empty()) {
                     return Ok(StreamEvent::Progress);
-                }
-            }
-            Some("codex.response.metadata" | "response.metadata") => {
-                if let Some(token) = value["headers"]["x-codex-turn-state"]
-                    .as_str()
-                    .or_else(|| value["x_codex_turn_state"].as_str())
-                    .or_else(|| value["turn_state"].as_str())
-                    .filter(|s| !s.is_empty())
-                {
-                    return Ok(StreamEvent::TurnState(token.to_owned()));
                 }
             }
             Some("response.output_item.done") => self.items.push(value["item"].clone()),
@@ -273,7 +262,7 @@ pub(super) fn classify_stream_error(err_obj: Option<&Value>, fallback_message: &
         return fault;
     }
 
-    // Rate-limit errors carry optional server retry advice and can trigger ChatGPT failover.
+    // Rate-limit errors can carry server retry advice.
     if matches!(
         code.as_deref(),
         Some("rate_limit_exceeded" | "slow_down" | "too_many_requests")
@@ -430,7 +419,10 @@ fn parse(response: &Value, items: &[Value], binding: &str) -> Result<Reply> {
             Some("reasoning") if item["encrypted_content"].is_string() => {
                 provider_output.push(item.clone());
             }
-            Some("web_search_call") => {
+            // Hosted tools are already executed by the provider. Replaying the
+            // complete ordered output keeps stateless deadlines and video reads intact.
+            Some("web_search_call" | "reasoning_deadline" | "current_time_reminder"
+                | "clock_call" | "clock_call_output" | "video_read_call" | "video_read_call_output") => {
                 provider_output.push(item.clone());
             }
             _ => {}
@@ -456,16 +448,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_end_turn_phase_interrupted_and_codex_metadata() {
+    fn parses_end_turn_phase_interrupted() {
         let mut ev = ResponseEvents::default();
-        let meta = ev
-            .push_event(json!({
-                "type": "codex.response.metadata",
-                "headers": { "x-codex-turn-state": "ts_abc123" }
-            }))
-            .unwrap();
-        assert!(matches!(meta, StreamEvent::TurnState(ref s) if s == "ts_abc123"));
-
         ev.push_event(json!({
             "type": "response.completed",
             "response": {

@@ -1,3 +1,4 @@
+import { DEFAULT_CONTEXT_TOKENS, effectivePrices, referencePrices, isAstra63, defaultAudio, PRICE_AS_OF } from "../lib/modelDefaults";
 import { useSmoothPresence } from "../lib/useRoomDisclosure";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
@@ -82,6 +83,9 @@ interface ModelDraft extends ModelCredentialDraft {
   output_price: string;
   efforts: string[];
   image_input: boolean;
+  audio_input?: boolean;
+  video_input?: boolean;
+  persistent_mode?: "native" | "local" | "off";
 }
 
 interface ServiceDraft extends ModelCredentialDraft {
@@ -99,11 +103,11 @@ const BLANK_MODEL_DRAFT: ModelDraft = {
   clear_secret: false,
   rebind_credential: false,
   service_id: "",
-  context_tokens: "128000",
+  context_tokens: String(DEFAULT_CONTEXT_TOKENS),
   input_price: "",
   output_price: "",
   efforts: [...DEFAULT_REASONING_EFFORTS],
-  image_input: false,
+  image_input: true,
 };
 
 const BLANK_SERVICE_DRAFT: ServiceDraft = {
@@ -143,7 +147,6 @@ const REASONING_EFFORTS: readonly ReasoningEffort[] = [
   "high",
   "xhigh",
   "max",
-  "ultra",
   "persistent",
 ];
 
@@ -203,12 +206,15 @@ function modelToDraft(model: V1Model): ModelDraft {
     clear_secret: false,
     rebind_credential: false,
     service_id: model.service_id || "",
-    context_tokens: String(model.spec.context_tokens || 128000),
+    context_tokens: String(model.spec.context_tokens || DEFAULT_CONTEXT_TOKENS),
     context_mode: model.spec.context_policy?.selection.mode,
     input_price: model.spec.input_price == null ? "" : String(model.spec.input_price),
     output_price: model.spec.output_price == null ? "" : String(model.spec.output_price),
     efforts: Array.isArray(model.spec.efforts) ? [...model.spec.efforts] : [],
-    image_input: model.spec.image_input === true,
+    image_input: model.spec.image_input !== false,
+    audio_input: model.spec.audio_input,
+    video_input: model.spec.video_input,
+    persistent_mode: model.spec.persistent_mode,
   };
 }
 
@@ -249,6 +255,7 @@ export function ModelsModal({
   // Model Add/Edit form state
   const [provider, setProvider] = useState("");
   const [draft, setDraft] = useState<ModelDraft>(BLANK_MODEL_DRAFT);
+  const [editingPrice, setEditingPrice] = useState<"input" | "output" | null>(null);
   const [adding, setAdding] = useState(Boolean(initialAdding) && !initialEditModelId);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editingOriginalUrl, setEditingOriginalUrl] = useState("");
@@ -309,14 +316,13 @@ export function ModelsModal({
   const addFormRef = useRef<HTMLFormElement | null>(null);
   const editItemRef = useRef<HTMLDivElement | null>(null);
   const loadSeqRef = useRef(0);
+  const sessionRef = useRef<{ target: string | null; pending: boolean } | null>(null);
   const refreshConnectionsRef = useRef(onRefreshConnections);
   refreshConnectionsRef.current = onRefreshConnections;
   const onV1UpdatedRef = useRef(onV1Updated);
   onV1UpdatedRef.current = onV1Updated;
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
-  const v1ModelsRef = useRef(v1Models);
-  v1ModelsRef.current = v1Models;
   const tRef = useRef(t);
   tRef.current = t;
 
@@ -372,7 +378,23 @@ export function ModelsModal({
     }
   }, []);
 
+  const beginEditModel = useCallback((model: V1Model) => {
+    setDraft(modelToDraft(model));
+    setEditingId(model.id);
+    setEditingOriginalUrl(model.spec.url || "");
+    setEditingOriginalEnv(model.spec.api_key_env || "");
+    setEditingHasEncryptedKey(!model.service_id && Boolean(model.encrypted_key));
+    setShowApiKey(false);
+    setAdvancedOpen(true);
+    setAdding(false);
+    setProvider("");
+    setRemovingId(null);
+    setError("");
+  }, []);
+
   const fetchCatalog = useCallback(async () => {
+    const session = sessionRef.current;
+    if (!session) return;
     const seq = ++loadSeqRef.current;
     setLoadingCatalog(true);
     try {
@@ -384,7 +406,7 @@ export function ModelsModal({
         v1Api.getSummarySettings(),
       ]);
 
-      if (seq !== loadSeqRef.current) return null;
+      if (seq !== loadSeqRef.current || session !== sessionRef.current) return;
 
       let loadedModels: V1Model[] = [];
       if (modelsRes.status === "fulfilled" && Array.isArray(modelsRes.value?.models)) {
@@ -403,45 +425,38 @@ export function ModelsModal({
         setSummary(summaryRes.value);
       }
 
-      return loadedModels;
+      // A newer event can supersede the initial request. Only the winning
+      // response may start the requested edit, and only once per opening.
+      if (session.pending && session.target) {
+        const found = loadedModels.find((m) => m.id === session.target);
+        if (found) {
+          session.pending = false;
+          beginEditModel(found);
+        } else {
+          setError(tRef.current("models.unavailableModel", { id: session.target }));
+        }
+      }
     } finally {
       if (seq === loadSeqRef.current) {
         setLoadingCatalog(false);
       }
     }
-  }, [v1Capabilities]);
+  }, [v1Capabilities, beginEditModel]);
 
   const fetchCatalogRef = useRef(fetchCatalog);
   fetchCatalogRef.current = fetchCatalog;
 
-  const beginEditModel = useCallback((model: V1Model) => {
-    setDraft(modelToDraft(model));
-    setEditingId(model.id);
-    setEditingOriginalUrl(model.spec.url || "");
-    setEditingOriginalEnv(model.spec.api_key_env || "");
-    setEditingHasEncryptedKey(!model.service_id && Boolean(model.encrypted_key));
-    setShowApiKey(false);
-    setAdvancedOpen(true);
-    setAdding(false);
-    setProvider("");
-    setRemovingId(null);
-    setError("");
-  }, []);
-
-  const beginEditModelRef = useRef(beginEditModel);
-  beginEditModelRef.current = beginEditModel;
-
   // Reset transient UI state & load catalog ONLY when modal opens or explicit target props change
   // (never on background v1Models / SSE updates while the user is editing).
-  useEffect(() => {
+  React.useLayoutEffect(() => {
+    setBusy(false);
     if (!open) {
-      loadSeqRef.current += 1;
       modelFilter.reset();
-      setBusy(false);
       return;
     }
 
     const targetEditId = initialEditModelId?.trim() || null;
+    sessionRef.current = { target: targetEditId, pending: Boolean(targetEditId) };
     setAdding(Boolean(initialAdding) && !targetEditId);
     setEditingId(null);
     setEditingOriginalUrl("");
@@ -464,16 +479,11 @@ export function ModelsModal({
     setSummarySaved(false);
     setError("");
 
-    void fetchCatalogRef.current().then((loaded) => {
-      if (!targetEditId) return;
-      const list = loaded || v1ModelsRef.current || [];
-      const found = list.find((m) => m.id === targetEditId);
-      if (found) {
-        beginEditModelRef.current(found);
-      } else {
-        setError(tRef.current("models.unavailableModel", { id: targetEditId }));
-      }
-    });
+    void fetchCatalogRef.current();
+    return () => {
+      sessionRef.current = null;
+      loadSeqRef.current += 1;
+    };
   }, [open, initialAdding, initialEditModelId]);
 
   // Live SSE updates while modal is open
@@ -549,7 +559,7 @@ export function ModelsModal({
       url: preset ? preset.url : "",
       wire: preset ? preset.wire : "responses",
       api_key_env: preset?.envHint || "",
-      context_tokens: prev.context_tokens || "128000",
+      context_tokens: prev.context_tokens || String(DEFAULT_CONTEXT_TOKENS),
     }));
     setShowApiKey(false);
     setError("");
@@ -605,6 +615,8 @@ export function ModelsModal({
   const toggleEffort = useCallback((level: ReasoningEffort, checked: boolean) => {
     setDraft((prev) => ({
       ...prev,
+      persistent_mode: level === "persistent" && isAstra63(prev.model)
+        ? checked ? undefined : "off" : prev.persistent_mode,
       efforts: checked
         ? prev.efforts.includes(level)
           ? prev.efforts
@@ -753,6 +765,13 @@ export function ModelsModal({
   const handleSubmitModelForm = useCallback(
     async (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault();
+      const session = sessionRef.current;
+      if (!session || session.pending || (session.target && session.target !== editingId)
+          || (!editingId && !adding) || busy) return;
+      if (editingId && !models.some((m) => m.id === editingId)) {
+        setError(t("models.unavailableModel", { id: editingId }));
+        return;
+      }
       const linkedSvc = draft.service_id ? servicesById.get(draft.service_id) : undefined;
       const modelCode = draft.model.trim();
       const effectiveUrl = linkedSvc ? linkedSvc.url : draft.url.trim();
@@ -781,8 +800,12 @@ export function ModelsModal({
           model: modelCode,
           url: effectiveUrl,
           wire: draft.wire,
-          context_tokens: Number.isFinite(parsedCtx) && parsedCtx >= 1024 ? Math.round(parsedCtx) : 64000,
-          efforts: draft.efforts,
+          context_tokens: Number.isFinite(parsedCtx) && parsedCtx >= 1024 ? Math.round(parsedCtx) : DEFAULT_CONTEXT_TOKENS,
+          efforts: isAstra63(modelCode) && draft.persistent_mode !== "off"
+            ? [...new Set([...draft.efforts, "persistent"])] : draft.efforts,
+          persistent_mode: isAstra63(modelCode) ? draft.persistent_mode : undefined,
+          audio_input: draft.audio_input,
+          video_input: draft.video_input,
           image_input: draft.image_input,
           input_price: parsePrice(draft.input_price),
           output_price: parsePrice(draft.output_price),
@@ -798,30 +821,25 @@ export function ModelsModal({
       setBusy(true);
       setError("");
       try {
-        if (editingId) {
-          const updated = await v1Api.updateModel(editingId, input);
-          await fetchCatalog();
-          await notifyParentRefresh();
-          setSavedModelId(updated.id);
-          onToast(t("models.savedChanges"), "done");
-          closeForm();
-        } else {
-          const created = await v1Api.createModel(input);
-          await fetchCatalog();
-          await notifyParentRefresh();
-          setSavedModelId(created.id);
-          onToast(t("models.savedChanges"), "done");
-          closeForm();
-        }
+        const saved = editingId
+          ? await v1Api.updateModel(editingId, input)
+          : await v1Api.createModel(input);
+        if (session === sessionRef.current) await fetchCatalog();
+        await notifyParentRefresh();
+        if (session !== sessionRef.current) return;
+        setSavedModelId(saved.id);
+        onToast(t("models.savedChanges"), "done");
+        closeForm();
       } catch (err) {
+        if (session !== sessionRef.current) return;
         const msg = errorMessage(err);
         setError(msg);
         onToast(msg, "error");
       } finally {
-        setBusy(false);
+        if (session === sessionRef.current) setBusy(false);
       }
     },
-    [draft, editingId, models, servicesById, fetchCatalog, notifyParentRefresh, onToast, closeForm, t]
+    [draft, editingId, adding, busy, models, servicesById, fetchCatalog, notifyParentRefresh, onToast, closeForm, t]
   );
 
   const handleDeleteModel = useCallback(
@@ -977,9 +995,9 @@ export function ModelsModal({
             model: upstreamId,
             url: service.url,
             wire: discoverWire,
-            context_tokens: 64000,
+            context_tokens: DEFAULT_CONTEXT_TOKENS,
             efforts: normalizeImportedReasoningEfforts(efforts),
-            image_input: false,
+            image_input: true,
             stream: true,
           },
         });
@@ -1219,6 +1237,8 @@ export function ModelsModal({
   const editingSpec = models.find((m) => m.id === editingId)?.spec;
   const editingSubscription = editingSpec?.auth === "chatgpt";
   const policy = editingSubscription ? editingSpec?.context_policy : undefined;
+  const priceHint = referencePrices(draft.model);
+  const astra = isAstra63(draft.model);
   const selectedWindow = draft.context_mode === "custom" ? Number(draft.context_tokens)
     : draft.context_mode === "maximum" ? policy?.max_tokens : policy?.default_tokens;
   const linkedService = draft.service_id ? servicesById.get(draft.service_id) : undefined;
@@ -1327,7 +1347,15 @@ export function ModelsModal({
             placeholder="gpt-5 / claude-sonnet-4 / deepseek-chat"
             value={draft.model}
             disabled={busy || editingSubscription}
-            onChange={(event) => updateDraft("model", event.target.value)}
+            onChange={(event) => {
+              const model = event.target.value;
+              setDraft((prev) => ({
+                ...prev, model,
+                ...(isAstra63(prev.model) && !isAstra63(model)
+                  ? { persistent_mode: undefined, efforts: prev.efforts.filter((v) => v !== "persistent") }
+                  : {}),
+              }));
+            }}
           />
         </label>
 
@@ -1509,7 +1537,10 @@ export function ModelsModal({
                     className="cy-input cy-tabular"
                     min={0}
                     step="any"
-                    value={draft.input_price}
+                    placeholder={priceHint?.[0]?.toString()}
+                    value={draft.input_price || (editingPrice === "input" ? "" : priceHint?.[0]?.toString() ?? "")}
+                    onFocus={() => setEditingPrice("input")}
+                    onBlur={() => setEditingPrice(null)}
                     disabled={busy}
                     onChange={(event) =>
                       updateDraft("input_price", event.target.value)
@@ -1524,7 +1555,10 @@ export function ModelsModal({
                     className="cy-input cy-tabular"
                     min={0}
                     step="any"
-                    value={draft.output_price}
+                    placeholder={priceHint?.[1]?.toString()}
+                    value={draft.output_price || (editingPrice === "output" ? "" : priceHint?.[1]?.toString() ?? "")}
+                    onFocus={() => setEditingPrice("output")}
+                    onBlur={() => setEditingPrice(null)}
                     disabled={busy}
                     onChange={(event) =>
                       updateDraft("output_price", event.target.value)
@@ -1533,12 +1567,17 @@ export function ModelsModal({
                 </label>
               </div>
 
+              {priceHint && (!draft.input_price || !draft.output_price) && (
+                <small className="cy-service-help">{t("models.referenceHint", { date: PRICE_AS_OF })}</small>
+              )}
+
               <fieldset className="cy-effort-fieldset">
                 <legend className="cy-field-label">{t("models.formEfforts")}</legend>
                 <div className="cy-effort-chips">
                   {REASONING_EFFORTS.map((level) => {
-                    const checked = draft.efforts.includes(level);
-                    if (level === "persistent" && draft.wire !== "responses" && !checked) return null;
+                    const checked = level === "persistent" && astra
+                      ? draft.persistent_mode !== "off" : draft.efforts.includes(level);
+                    if (level === "persistent" && !astra && draft.wire !== "responses" && !checked) return null;
                     return (
                       <label
                         key={level}
@@ -1559,18 +1598,43 @@ export function ModelsModal({
                 </div>
               </fieldset>
 
-              <label className="cy-checkbox-row">
-                <input
-                  type="checkbox"
-                  checked={draft.image_input}
-                  disabled={busy}
-                  onChange={(event) =>
-                    updateDraft("image_input", event.target.checked)
-                  }
-                />
-                <IconImage size={14} />
-                <span>{t("models.formVision")}</span>
-              </label>
+              {astra && draft.persistent_mode !== "off" && (
+                <div className="cy-field">
+                  <span className="cy-field-label">{t("models.persistentProtocol")}</span>
+                  <CustomSelect
+                    value={draft.persistent_mode || "auto"}
+                    disabled={busy}
+                    ariaLabel={t("models.persistentProtocol")}
+                    options={[
+                      { value: "auto", label: t(draft.wire === "responses" ? "models.persistentAutoNative" : "models.persistentAutoLocal") },
+                      { value: "native", label: t("models.persistentNative") },
+                      { value: "local", label: t("models.persistentLocal") },
+                    ]}
+                    onChange={(val) => updateDraft("persistent_mode", val === "auto" ? undefined : val === "native" ? "native" : "local")}
+                  />
+                  <small className="cy-service-help">{t("models.persistentHelp")}</small>
+                </div>
+              )}
+              <div className="cy-model-modalities">
+                <label className="cy-checkbox-row">
+                  <input type="checkbox" checked={draft.image_input} disabled={busy}
+                    onChange={(event) => updateDraft("image_input", event.target.checked)} />
+                  <IconImage size={14} />
+                  <span>{t("models.formVision")}</span>
+                </label>
+                <label className="cy-checkbox-row">
+                  <input type="checkbox" checked={draft.audio_input ?? defaultAudio(draft.model)} disabled={busy}
+                    onChange={(event) => updateDraft("audio_input", event.target.checked)} />
+                  <span>{t("models.formAudio")}</span>
+                </label>
+                <label className="cy-checkbox-row">
+                  <input type="checkbox" checked={draft.video_input ?? astra} disabled={busy}
+                    onChange={(event) => updateDraft("video_input", event.target.checked)} />
+                  <span>{t("models.formVideo")}</span>
+                </label>
+              </div>
+              {astra && draft.wire === "chat_completions" && <small className="cy-service-help">{t("models.astraWireHelp")}</small>}
+              {(draft.video_input ?? astra) && <small className="cy-service-help">{t("models.videoUploadHelp")}</small>}
             </div>
           </div>
         </div>
@@ -1785,7 +1849,7 @@ export function ModelsModal({
           )}
 
           {isFocusedMode ? (
-            isFocusedEdit && !editingId ? (
+            isFocusedEdit && editingId !== trimmedEditId ? (
               loadingCatalog ? (
                 <div
                   className="cy-models-loading-card"
@@ -1815,12 +1879,7 @@ export function ModelsModal({
                   <button
                     type="button"
                     className="cy-btn cy-btn-primary"
-                    onClick={() =>
-                      void fetchCatalog().then((loaded) => {
-                        const hit = (loaded || []).find((m) => m.id === trimmedEditId);
-                        if (hit) beginEditModel(hit);
-                      })
-                    }
+                    onClick={() => void fetchCatalog()}
                   >
                     <IconRefresh size={13} />
                     <span>{t("app.retry")}</span>
@@ -1832,7 +1891,7 @@ export function ModelsModal({
             )
           ) : (
             <>
-              {/* 0. Native ChatGPT Subscription (OAuth Login, One-Click Codex Import & Live Quota) */}
+              {/* 0. Sign in with ChatGPT and manage plan usage */}
               <ChatgptSubscriptionCard
                 initialStatus={v1ChatgptAuth}
                 onUpdated={handleChatgptCardUpdated}
@@ -2605,21 +2664,21 @@ export function ModelsModal({
                                   </span>
                                 )}
 
-                                {model.spec.input_price != null && (
+                                {effectivePrices(model.spec).input_price != null && (
                                   <span
                                     className="cy-model-tag cy-tabular"
                                     title={t("models.formInputPrice")}
                                   >
-                                    {`↓ $${formatPriceTag(model.spec.input_price)}/1M`}
+                                    {`↓ $${formatPriceTag(effectivePrices(model.spec).input_price!)}/1M`}
                                   </span>
                                 )}
 
-                                {model.spec.output_price != null && (
+                                {effectivePrices(model.spec).output_price != null && (
                                   <span
                                     className="cy-model-tag cy-tabular"
                                     title={t("models.formOutputPrice")}
                                   >
-                                    {`↑ $${formatPriceTag(model.spec.output_price)}/1M`}
+                                    {`↑ $${formatPriceTag(effectivePrices(model.spec).output_price!)}/1M`}
                                   </span>
                                 )}
                               </div>

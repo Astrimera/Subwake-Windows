@@ -33,7 +33,7 @@
 - **已落地实现**：
   - **跳数熔断（Hop TTL）**：`MAX_WAKEUP_HOPS = 8`，在 `schedule_followup` 与 `delegate_task` 链路严格传递并校验 `runs.hop_count`，超限自动拒绝并写入 `agent_notices` 熔断告警。
   - **唤醒归因审计**：每次 Run 持久化结构化 `runs.wakeup_cause` 与 `runs.silent`，新增 `GET /api/v1/wakeups` 与 `MonitorPage.tsx` 的「唤醒审计」标签页（按 `trigger_rule × cause` 汇总唤醒数、静默数、失败数、最高跳数与总步数 + 因果时间线）。
-  - **限流自动挂起与多账号切换**：上游 HTTP 429 解析 `Retry-After` / `resets_at`；ChatGPT 订阅模型优先自动切换备用账号（`try_failover_chatgpt_account`），无备用账号时自动挂起定时调度至 `responsibilities.limited_until`。
+  - **套餐用量与限流**　ChatGPT 套餐用量达到上限时暂停该账号的请求。用户可在 ChatGPT 管理用量，并在 Subwake 中主动恢复或切换账号。普通限流沿用定时任务退避机制。
 - **涉及模块**：
   - `backend/src/store/runs.rs`、`backend/src/store/tasks.rs`、`backend/src/store/responsibilities.rs`、`backend/src/provider/mod.rs`、`backend/src/provider/chatgpt.rs`
   - `desktop/electron-app/src/components/pages/MonitorPage.tsx`

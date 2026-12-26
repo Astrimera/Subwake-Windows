@@ -41,6 +41,7 @@ pub(super) fn user_parts(parts: Vec<Value>, vision: bool) -> Vec<Value> {
                 field["text"] = text.take();
                 return Some(field);
             }
+            if crate::provider::multimodal::is_reference(&part) { return Some(part); }
             if !is_image(&part) {
                 return None;
             }

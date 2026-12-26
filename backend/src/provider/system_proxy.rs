@@ -731,7 +731,7 @@ mod tests {
             ..Default::default()
         });
 
-        let chatgpt = Url::parse("https://chatgpt.com/backend-api/codex/responses").unwrap();
+        let chatgpt = Url::parse("https://api.openai.com/v1/responses").unwrap();
         assert_eq!(
             snap.proxy_for(&chatgpt).as_deref(),
             Some("http://127.0.0.1:17809/")
@@ -750,7 +750,7 @@ mod tests {
 
     #[test]
     fn launcher_snapshot_yields_to_live_windows_registry_changes() {
-        let chatgpt = Url::parse("https://chatgpt.com/backend-api/codex/responses").unwrap();
+        let chatgpt = Url::parse("https://api.openai.com/v1/responses").unwrap();
 
         // Launcher baked old port 7890 at startup, user later switched system proxy to 17809.
         let switched = build_snapshot(&RawProxyInputs {
@@ -783,7 +783,7 @@ mod tests {
 
     #[test]
     fn malformed_or_unsupported_env_proxy_falls_back_to_live_windows_proxy() {
-        let chatgpt = Url::parse("https://chatgpt.com/backend-api/codex/responses").unwrap();
+        let chatgpt = Url::parse("https://api.openai.com/v1/responses").unwrap();
         let snap = build_snapshot(&RawProxyInputs {
             launcher_system_proxy: false,
             env_https: Some("socks5://127.0.0.1:17808".into()),
@@ -800,7 +800,7 @@ mod tests {
 
     #[test]
     fn explicit_cli_env_proxy_still_works_when_not_launcher_snapshot() {
-        let chatgpt = Url::parse("https://chatgpt.com/backend-api/codex/responses").unwrap();
+        let chatgpt = Url::parse("https://api.openai.com/v1/responses").unwrap();
         let snap = build_snapshot(&RawProxyInputs {
             launcher_system_proxy: false,
             env_https: Some("http://127.0.0.1:8888".into()),

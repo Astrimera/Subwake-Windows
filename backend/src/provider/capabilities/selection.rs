@@ -44,7 +44,7 @@ pub async fn choose(
         let model = select_model(db, explicit.or(preferred), effort).await?;
         if effort.is_some() || !required.is_empty() {
             let profile = read(db, &model).await?;
-            if effort.is_some_and(|level| !profile.permits_effort(level)) {
+            if effort.is_some_and(|level| !profile.permits_effort(model.spec.canonical_effort(level))) {
                 return Err(Fault::invalid("selected reasoning effort is disabled"));
             }
             require(&profile, required)?;
@@ -84,14 +84,14 @@ async fn eligible(
     required: &[String],
     effort: Option<&str>,
 ) -> Result<bool> {
-    if effort.is_some_and(|level| !model.spec.efforts.iter().any(|value| value == level)) {
+    if effort.is_some_and(|level| !model.spec.efforts.iter().any(|value| value == model.spec.canonical_effort(level))) {
         return Ok(false);
     }
     if required.is_empty() && effort.is_none() {
         return Ok(true);
     }
     let profile = read(db, model).await?;
-    Ok(effort.is_none_or(|level| profile.permits_effort(level))
+    Ok(effort.is_none_or(|level| profile.permits_effort(model.spec.canonical_effort(level)))
         && required.iter().all(|feature| profile.supports(feature)))
 }
 
@@ -166,7 +166,7 @@ impl Store {
             output.push(
                 json!({"id":model.id,"name":model.spec.name,"model":model.spec.model,
                 "auth":model.spec.auth,"efforts":model.spec.efforts,"context_tokens":model.spec.context_tokens,
-                "input_price":model.spec.input_price,"output_price":model.spec.output_price,
+                "input_price":model.spec.effective_prices().0,"output_price":model.spec.effective_prices().1,
                 "preference_rank":preference_rank,"capabilities":profile}),
             );
             if output.len() >= 200 {

@@ -9,6 +9,7 @@ const bundle = buildSync({
 });
 const {
   asLocalDateTime, parseReminderTime, reminderQuote, reminderActionBody, reminderApi, reminderPreset,
+  reminderPresetAt, reminderTimeChoices,
   saveReminderDraft, loadReminderDraft,
   listReminders, listDeliveries, unreadDelivery, usesLocalDelivery, canAcceptFollowup, followupRows, followupSnapshot,
 } = await import("data:text/javascript;base64," + Buffer.from(bundle.outputFiles[0].contents).toString("base64"));
@@ -148,6 +149,37 @@ it("offers editable local reminder times across day boundaries without shortenin
   assert.equal(reminderPreset(late, 10), "2027-01-01T00:05");
   assert.equal(reminderPreset(late + 100, 60), "2027-01-01T00:56");
   assert.equal(reminderPreset(late, "tomorrow"), "2027-01-01T09:00");
+});
+
+it("preserves the exact preset through DST folds and offers each valid local occurrence", () => {
+  const original = process.env.TZ;
+  try {
+    process.env.TZ = "America/New_York";
+    const now = Date.parse("2026-11-01T01:55-04:00");
+    const second = Date.parse("2026-11-01T01:05-05:00");
+    const first = second - 3_600_000;
+    const preset = reminderPresetAt(now, 10);
+    assert.equal(preset, second);
+    assert.equal(parseReminderTime(preset, now), second);
+    const action = reminderActionBody(item, "snooze", preset);
+    assert.equal(action.run_at_ms, second);
+    assert.equal(action.offset_minutes, -300);
+    const local = "2026-11-01T01:05";
+    assert.deepEqual(reminderTimeChoices(local), [first, second]);
+    assert.equal(parseReminderTime(local, now), second);
+    assert.equal(parseReminderTime(local, first - 1), first);
+    assert.equal(parseReminderTime(first, now), null);
+    assert.equal(parseReminderTime(local, second), null);
+    assert.equal(parseReminderTime(now + 30 * 86_400_000 + 1, now), null);
+    assert.deepEqual(reminderTimeChoices("2026-03-08T02:10"), []);
+    process.env.TZ = "Australia/Lord_Howe";
+    const fold = reminderTimeChoices("2026-04-05T01:40");
+    assert.equal(fold.length, 2);
+    assert.equal(fold[1] - fold[0], 1_800_000);
+  } finally {
+    if (original === undefined) delete process.env.TZ;
+    else process.env.TZ = original;
+  }
 });
 
 it("uses the chosen date's local offset, checks schedule limits and rejects normalized invalid dates", () => {

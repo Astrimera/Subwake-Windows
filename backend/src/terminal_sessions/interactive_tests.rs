@@ -54,6 +54,7 @@ async fn both_restricted_terminals_yield_then_finish_after_input() -> anyhow::Re
             &root,
             &detect_default_shell(),
             &mode,
+            None,
             policy,
             Arc::default(),
         )
@@ -121,6 +122,7 @@ async fn restricted_terminal_reports_writeback_conflicts_and_interruptions() -> 
                 &root,
                 &detect_default_shell(),
                 &mode,
+                None,
                 policy,
                 Arc::default(),
             )

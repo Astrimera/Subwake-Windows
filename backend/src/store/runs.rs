@@ -331,10 +331,11 @@ impl Store {
         Ok(Some(ClaimedRun { run, lane }))
     }
 
-    pub async fn apply_inputs(&self, run: &Run) -> Result<()> {
+    pub async fn apply_inputs(&self, run: &Run) -> Result<bool> {
         let mut tx = self.write().await?;
-        apply_inputs(&mut tx, run).await?;
-        self.commit(tx).await
+        let appended = apply_inputs(&mut tx, run).await?;
+        self.commit(tx).await?;
+        Ok(appended)
     }
 
     pub async fn begin_model(&self, run: &Run) -> Result<bool> {
@@ -514,19 +515,14 @@ impl Store {
 
     #[cfg(test)]
     pub async fn fail_run(&self, id: &str, message: &str) -> Result<()> {
-        self.fail_run_inner(id, message, false).await
+        self.fail_run_inner(id, message, None).await
     }
 
     pub(crate) async fn fail_run_from_error(&self, id: &str, error: &Fault) -> Result<()> {
-        self.fail_run_inner(
-            id,
-            &error.message,
-            error.code == "provider_error" || error.is_rate_limited(),
-        )
-        .await
+        self.fail_run_inner(id, &error.message, Some(error)).await
     }
 
-    async fn fail_run_inner(&self, id: &str, message: &str, provider_failure: bool) -> Result<()> {
+    async fn fail_run_inner(&self, id: &str, message: &str, failure: Option<&Fault>) -> Result<()> {
         let mut tx = self.write().await?;
         let run = require_run(&mut tx, id).await?;
         if run.state != "running" {
@@ -566,8 +562,8 @@ impl Store {
             preserve_notices(&mut tx, &run).await?;
             change_state(&mut tx, &run, "failed", Some(message)).await?;
             // An optional retry receipt must never keep the failed run active.
-            if provider_failure
-                && let Err(error) = super::model_retry::mark_failure(&mut tx, &run).await
+            if let Some(failure) = failure
+                && let Err(error) = super::model_retry::mark_failure(&mut tx, &run, failure).await
             {
                 tracing::warn!(%error, "could not record model retry eligibility");
             }

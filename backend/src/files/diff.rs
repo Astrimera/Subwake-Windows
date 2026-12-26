@@ -10,6 +10,8 @@ const MAX_DIFF_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Debug, Serialize)]
 pub struct FileDiff {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_root: Option<String>,
     pub path: String,
     pub status: String, // "added" | "modified" | "deleted"
     pub lines_added: usize,
@@ -39,6 +41,7 @@ pub fn unified_file_diff(path: &str, before: Option<&[u8]>, after: Option<&[u8]>
     let new_text = after.and_then(|b| std::str::from_utf8(b).ok());
     if (before.is_some() && old_text.is_none()) || (after.is_some() && new_text.is_none()) {
         return FileDiff {
+            workspace_root: None,
             path: path.to_owned(),
             status: status.to_owned(),
             lines_added: 0,
@@ -68,6 +71,7 @@ pub fn unified_file_diff(path: &str, before: Option<&[u8]>, after: Option<&[u8]>
                 .take_while(|(a, b)| a == b)
                 .count();
             return FileDiff {
+                workspace_root: None,
                 path: path.into(),
                 status: status.into(),
                 lines_added: n - prefix - suffix,
@@ -81,6 +85,7 @@ pub fn unified_file_diff(path: &str, before: Option<&[u8]>, after: Option<&[u8]>
 
     if old_lines == new_lines {
         return FileDiff {
+            workspace_root: None,
             path: path.to_owned(),
             status: status.to_owned(),
             lines_added: 0,
@@ -208,6 +213,7 @@ pub fn unified_file_diff(path: &str, before: Option<&[u8]>, after: Option<&[u8]>
     }
 
     FileDiff {
+        workspace_root: None,
         path: path.to_owned(),
         status: status.to_owned(),
         lines_added,

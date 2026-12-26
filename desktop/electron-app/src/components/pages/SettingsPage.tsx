@@ -1,7 +1,9 @@
+import { DEFAULT_CONTEXT_TOKENS, isAstra63 } from "../../lib/modelDefaults";
 import { languageOptions } from "../../i18n";
 import { SettingsNavigation } from "./SettingsNavigation";
 import type { SettingsSectionId, SettingsTarget } from "../../lib/settingsSearch";
 import { measureChatTitle } from "../../lib/composerDraft";
+import { createRefreshGuard } from "../../lib/chatRefresh";
 import { revealSection } from "../../lib/smoothMotion";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
@@ -13,15 +15,11 @@ import type {
   ManagedAccount,
   ManagedAccountProvider,
   ModelConnections,
-  NativeAccountInfo,
   NativeConfigLayerInfo,
   NativeExperimentalFeature,
   NativeMemoryStatus,
   NativePermissionProfile,
   DesktopUpdateStatus,
-  NativeRateLimitSnapshot,
-  NativeRateLimitWindow,
-  NativeRateLimitsResponse,
   NativeServerDiagnostics,
   NativeUsageResponse,
   NativeWindowsSandboxReadiness,
@@ -112,7 +110,6 @@ import {
   IconImage,
   IconKey,
   IconLayers,
-  IconLogOut,
   IconMoon,
   IconPlug,
   IconPlus,
@@ -195,6 +192,8 @@ export interface SettingsPageProps extends SnowControlProps {
   onOrchestrationSettingsSaved?: (settings: V1OrchestrationSettings) => void;
   v1PromptInjectionSettings?: V1PromptInjectionSettings | null;
   onPromptInjectionSettingsSaved?: (settings: V1PromptInjectionSettings) => void;
+  defaultModelId?: string | null;
+  onDefaultModelSaved?: (id: string | null) => void;
   onModelPreferencesSaved?: (slots: (string | null)[]) => void;
   onV1Refresh?: () => Promise<void> | void;
   liveCliTurns?: Record<string, V1CliStatusSnapshot>;
@@ -400,36 +399,6 @@ function formatDurationSeconds(sec: number | null | undefined): string {
   const hours = Math.floor(mins / 60);
   const remMin = mins % 60;
   return remMin > 0 ? `${hours}h ${remMin}m` : `${hours}h`;
-}
-
-function formatWindowMinutes(mins: number | null | undefined): string {
-  if (mins === null || mins === undefined || !Number.isFinite(mins) || mins <= 0) {
-    return "";
-  }
-  if (mins % 1440 === 0) return `${mins / 1440}d`;
-  if (mins % 60 === 0) return `${mins / 60}h`;
-  return `${mins}m`;
-}
-
-function formatResetTimestamp(ts: number | null | undefined, locale: string): string {
-  if (!ts || !Number.isFinite(ts)) return "";
-  try {
-    const ms = ts > 1_000_000_000_000 ? ts : ts * 1000;
-    return new Date(ms).toLocaleString(locale, {
-      month: "short",
-      day: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-    });
-  } catch {
-    return "";
-  }
-}
-
-function meterLevel(usedPercent: number): "normal" | "warn" | "high" {
-  if (usedPercent >= 90) return "high";
-  if (usedPercent >= 70) return "warn";
-  return "normal";
 }
 
 function readStringConfig(
@@ -713,6 +682,8 @@ export function SettingsPage({
   onOrchestrationSettingsSaved,
   v1PromptInjectionSettings = null,
   onPromptInjectionSettingsSaved,
+  defaultModelId,
+  onDefaultModelSaved,
   onModelPreferencesSaved,
   onV1Refresh,
   liveCliTurns,
@@ -823,22 +794,15 @@ export function SettingsPage({
   }, [section, jump]);
 
   // Account & Usage state
-  const [accountInfo, setAccountInfo] = useState<NativeAccountInfo | null>(null);
-  const [rateLimits, setRateLimits] = useState<NativeRateLimitsResponse | null>(null);
   const [usageData, setUsageData] = useState<NativeUsageResponse | null>(null);
   const [accountLoading, setAccountLoading] = useState(false);
-  const [accountBusy, setAccountBusy] = useState(false);
   const [hoveredBucketIdx, setHoveredBucketIdx] = useState<number | null>(null);
-  const [localLoginPending, setLocalLoginPending] = useState(false);
 
   // Multi-Account & Dispatch Priority Pool state
   const [accountsState, setAccountsState] = useState<AccountsState | null>(null);
   const [accountsLoading, setAccountsLoading] = useState(false);
   const [accountsBusy, setAccountsBusy] = useState(false);
-  const [activatingAccountId, setActivatingAccountId] = useState<string | null>(null);
   const [addAccountOpen, setAddAccountOpen] = useState(false);
-  const [addAccountTab, setAddAccountTab] = useState<"chatgpt" | "api">("chatgpt");
-  const [chatgptAliasInput, setChatgptAliasInput] = useState("");
   const [apiProvider, setApiProvider] = useState<ApiAccountProvider>("openai");
   const [apiLabelInput, setApiLabelInput] = useState("");
   const [apiUrlInput, setApiUrlInput] = useState("https://api.openai.com/v1");
@@ -847,8 +811,8 @@ export function SettingsPage({
     "responses"
   );
   const [apiModelInput, setApiModelInput] = useState("");
-  const [apiContextInput, setApiContextInput] = useState("128000");
-  const [apiVision, setApiVision] = useState(false);
+  const [apiContextInput, setApiContextInput] = useState(String(DEFAULT_CONTEXT_TOKENS));
+  const [apiVision, setApiVision] = useState(true);
   const [apiShowKey, setApiShowKey] = useState(false);
   const [apiAdvancedOpen, setApiAdvancedOpen] = useState(false);
   const [removingAccountId, setRemovingAccountId] = useState<string | null>(null);
@@ -935,6 +899,8 @@ export function SettingsPage({
     "unchecked" | "ready" | "offline" | "notReady" | "missingHealth" | "missingCapabilities"
   >("unchecked");
   const [v1ModelsList, setV1ModelsList] = useState<V1Model[]>(v1Models || []);
+  const modelRefresh = useMemo(createRefreshGuard, []);
+  const summaryWriting = useRef(false);
   const [v1Services, setV1Services] = useState<V1ModelService[]>([]);
   const [v1ServicesSupported, setV1ServicesSupported] = useState(
     !v1Capabilities || hasV1Feature(v1Capabilities, "model_services")
@@ -1012,30 +978,6 @@ export function SettingsPage({
   rawConfigLoadedRef.current = rawConfigLoaded;
 
   const nativeReady = false;
-  const isLoginPending = Boolean(
-    !connections?.chatgpt && (connections?.loginPending || localLoginPending)
-  );
-
-  useEffect(() => {
-    if (connections?.chatgpt) {
-      setLocalLoginPending(false);
-    }
-  }, [connections?.chatgpt]);
-
-  // Poll connections while ChatGPT OAuth flow is pending
-  useEffect(() => {
-    if (!isLoginPending) return;
-    let active = true;
-    const id = window.setInterval(() => {
-      if (active) {
-        connectionsUpdatedRef.current();
-      }
-    }, 1500);
-    return () => {
-      active = false;
-      window.clearInterval(id);
-    };
-  }, [isLoginPending]);
 
   // Load Desktop Preferences (tray & notifications) once on mount
   useEffect(() => {
@@ -1151,28 +1093,32 @@ export function SettingsPage({
     setMemoryLoading(false);
   }, []);
 
-  // Keep local Rust v1 state synced with incoming props
-  useEffect(() => {
+  // Invalidate only the corresponding pending read on each external update.
+  // A models push must not discard the first (and only) service list response.
+  React.useLayoutEffect(() => {
+    modelRefresh.begin("services");
     if (v1Capabilities) {
       setLocalV1Caps(v1Capabilities);
       setV1BackendAvailable(true);
       setV1ServicesSupported(hasV1Feature(v1Capabilities, "model_services"));
       setV1CapsSupported(hasV1Feature(v1Capabilities, "model_capabilities"));
     }
-  }, [v1Capabilities]);
+  }, [v1Capabilities, modelRefresh]);
 
-  useEffect(() => {
+  React.useLayoutEffect(() => {
+    modelRefresh.begin("models");
     if (v1Models) {
       setV1ModelsList(v1Models);
       setV1BackendAvailable(true);
     }
-  }, [v1Models]);
+  }, [v1Models, modelRefresh]);
 
-  useEffect(() => {
+  React.useLayoutEffect(() => {
+    modelRefresh.begin("summary");
     if (summarySettings) {
       setV1Summary(summarySettings);
     }
-  }, [summarySettings]);
+  }, [summarySettings, modelRefresh]);
 
   const effectiveV1Caps = v1Capabilities ?? localV1Caps;
   const hasV1Bridge =
@@ -1211,6 +1157,9 @@ export function SettingsPage({
 
   const loadV1ModelsSection = useCallback(async () => {
     if (!hasV1Bridge) return;
+    const modelsCurrent = modelRefresh.begin("models");
+    const servicesCurrent = modelRefresh.begin("services");
+    const summaryCurrent = summaryWriting.current ? null : modelRefresh.begin("summary");
     const shouldFetchServices =
       !effectiveV1Caps ||
       effectiveV1Caps.features.length === 0 ||
@@ -1218,27 +1167,27 @@ export function SettingsPage({
     const [modelsRes, servicesRes, summaryRes] = await Promise.allSettled([
       v1Api.listModels(),
       shouldFetchServices ? v1Api.listModelServices() : Promise.resolve(null),
-      v1Api.getSummarySettings(),
+      summaryCurrent ? v1Api.getSummarySettings() : Promise.resolve(null),
     ]);
-    if (modelsRes.status === "fulfilled" && Array.isArray(modelsRes.value?.models)) {
+    if (modelsCurrent() && modelsRes.status === "fulfilled" && Array.isArray(modelsRes.value?.models)) {
       setV1ModelsList(modelsRes.value.models);
       setV1BackendAvailable(true);
     }
-    if (servicesRes.status === "fulfilled" && servicesRes.value) {
+    if (servicesCurrent() && servicesRes.status === "fulfilled" && servicesRes.value) {
       setV1Services(
         Array.isArray(servicesRes.value.services) ? servicesRes.value.services : []
       );
       setV1ServicesSupported(true);
     } else if (
-      servicesRes.status === "rejected" &&
+      servicesCurrent() && servicesRes.status === "rejected" &&
       isV1NotFoundError(servicesRes.reason)
     ) {
       setV1ServicesSupported(false);
     }
-    if (summaryRes.status === "fulfilled" && summaryRes.value) {
+    if (summaryCurrent?.() && summaryRes.status === "fulfilled" && summaryRes.value) {
       setV1Summary(summaryRes.value);
     }
-  }, [hasV1Bridge, effectiveV1Caps]);
+  }, [hasV1Bridge, effectiveV1Caps, modelRefresh]);
 
   // Consumers of a new capabilities object must not trigger another check.
   const haveCapabilities = Boolean(effectiveV1Caps);
@@ -1292,47 +1241,6 @@ export function SettingsPage({
     loadAccountsPool,
   ]);
 
-  // Poll accounts list gently while a new ChatGPT OAuth add is pending
-  useEffect(() => {
-    if (!accountsState?.pendingChatgptAdd || !hasDesktopBridge()) return;
-    let active = true;
-    const id = window.setInterval(() => {
-      if (!active) return;
-      void desktopBridge
-        .listAccounts()
-        .then((next) => {
-          if (active && next) setAccountsState(next);
-        })
-        .catch(() => {});
-    }, 2000);
-    return () => {
-      active = false;
-      window.clearInterval(id);
-    };
-  }, [accountsState?.pendingChatgptAdd]);
-
-  // Refresh connections & close add panel automatically when pending ChatGPT add finishes
-  const prevPendingChatgptAddRef = useRef(false);
-  const prevAccountCountRef = useRef(0);
-  useEffect(() => {
-    const pending = Boolean(accountsState?.pendingChatgptAdd);
-    const count = accountsState?.accounts.length ?? 0;
-    if (prevPendingChatgptAddRef.current && !pending) {
-      connectionsUpdatedRef.current();
-      void loadAccountSection();
-      if (count > prevAccountCountRef.current) {
-        setAddAccountOpen(false);
-      }
-    }
-    prevPendingChatgptAddRef.current = pending;
-    prevAccountCountRef.current = count;
-  }, [
-    accountsState?.pendingChatgptAdd,
-    accountsState?.accounts.length,
-    loadAccountSection,
-  ]);
-
-  // Load permissions config.toml when navigating to Permissions section
   useEffect(() => {
     if (section === "permissions" && hasDesktopBridge()) {
       void loadPermissionsSection();
@@ -1367,36 +1275,6 @@ export function SettingsPage({
   }, []);
 
   /* ------------------------------------------------------------------------ */
-  /* Account Actions                                                          */
-  /* ------------------------------------------------------------------------ */
-
-  const handleChatGptAction = useCallback(
-    async (action: "start" | "cancel") => {
-      setAccountBusy(true);
-      setModelsBusy(true);
-      try {
-        await apiRequest("/api/model-connections/chatgpt", { action });
-        setLocalLoginPending(action === "start");
-        connectionsUpdatedRef.current();
-      } catch (err) {
-        notifyRef.current?.(errorMessage(err), "error");
-        if (action === "start") {
-          setLocalLoginPending(false);
-        }
-      } finally {
-        setAccountBusy(false);
-        setModelsBusy(false);
-      }
-    },
-    []
-  );
-
-  const handleSignOut = useCallback(async () => {
-    setAccountInfo((prev) => (prev ? { ...prev, account: null } : null));
-    setRateLimits(null);
-  }, []);
-
-  /* ------------------------------------------------------------------------ */
   /* Multi-Account Pool Actions                                               */
   /* ------------------------------------------------------------------------ */
 
@@ -1407,8 +1285,8 @@ export function SettingsPage({
     setApiKeyInput("");
     setApiProtocol("responses");
     setApiModelInput("");
-    setApiContextInput("128000");
-    setApiVision(false);
+    setApiContextInput(String(DEFAULT_CONTEXT_TOKENS));
+    setApiVision(true);
     setApiShowKey(false);
     setApiAdvancedOpen(false);
   }, []);
@@ -1430,38 +1308,6 @@ export function SettingsPage({
       setAccountsBusy(false);
     }
   }, [accountsBusy, accountsState?.autoManage]);
-
-  const handleStartAddChatgptAccount = useCallback(async () => {
-    if (accountsBusy || !hasDesktopBridge()) return;
-    setAccountsBusy(true);
-    try {
-      const alias = chatgptAliasInput.trim() || undefined;
-      const res = await desktopBridge.addChatgptAccount(alias);
-      if (res?.state) {
-        setAccountsState(res.state);
-      }
-      setChatgptAliasInput("");
-    } catch (err) {
-      notifyRef.current?.(errorMessage(err), "error");
-    } finally {
-      setAccountsBusy(false);
-    }
-  }, [accountsBusy, chatgptAliasInput]);
-
-  const handleCancelAddChatgptAccount = useCallback(async () => {
-    if (accountsBusy || !hasDesktopBridge()) return;
-    setAccountsBusy(true);
-    try {
-      const res = await desktopBridge.cancelChatgptAccountAdd();
-      if (res?.state) {
-        setAccountsState(res.state);
-      }
-    } catch (err) {
-      notifyRef.current?.(errorMessage(err), "error");
-    } finally {
-      setAccountsBusy(false);
-    }
-  }, [accountsBusy]);
 
   const handleSelectApiProvider = useCallback((nextProvider: ApiAccountProvider) => {
     setApiProvider(nextProvider);
@@ -1641,30 +1487,6 @@ export function SettingsPage({
     setDropTarget(null);
   }, []);
 
-  const handleActivateAccount = useCallback(
-    async (account: ManagedAccount) => {
-      if (accountsBusy || !hasDesktopBridge()) return;
-      setAccountsBusy(true);
-      setActivatingAccountId(account.id);
-      try {
-        const updated = await desktopBridge.activateAccount(account.id);
-        setAccountsState(updated);
-        connectionsUpdatedRef.current();
-        void loadAccountSection();
-        notifyRef.current?.(
-          t("settings.accountsSwitchedToast", { name: account.label }),
-          "success"
-        );
-      } catch (err) {
-        notifyRef.current?.(errorMessage(err), "error");
-      } finally {
-        setAccountsBusy(false);
-        setActivatingAccountId(null);
-      }
-    },
-    [accountsBusy, loadAccountSection, t]
-  );
-
   const handleToggleAccountEnabled = useCallback(
     async (account: ManagedAccount) => {
       if (accountsBusy || !hasDesktopBridge()) return;
@@ -1738,6 +1560,20 @@ export function SettingsPage({
     () => preferenceSlots.some((id, idx) => id !== savedPreferences[idx]),
     [preferenceSlots, savedPreferences]
   );
+
+  const saveChatDefault = async (value: string) => {
+    if (modelsBusy || (defaultModelId || "") === value) return;
+    setModelsBusy(true);
+    try {
+      const saved = await v1Api.setDefaultModel(value || null);
+      onDefaultModelSaved?.(saved.model_id);
+      notifyRef.current?.(t("models.savedBadge"), "success");
+    } catch (err) {
+      notifyRef.current?.(errorMessage(err), "error");
+    } finally {
+      setModelsBusy(false);
+    }
+  };
 
   const summaryModel = connections?.promptSummaryModel || "";
 
@@ -1845,25 +1681,31 @@ export function SettingsPage({
 
   const handleUpdateV1Summary = useCallback(
     async (next: V1SummarySettings) => {
+      if (summaryWriting.current) return;
+      summaryWriting.current = true;
+      const current = modelRefresh.begin("summary");
       setModelsBusy(true);
       setSummarySaved(false);
       const prev = v1Summary;
+      let committed = false;
       setV1Summary(next);
       try {
         const saved = await v1Api.setSummarySettings(next);
-        setV1Summary(saved);
+        committed = true;
+        if (current()) setV1Summary(saved);
         setSummarySaved(true);
         await onV1RefreshRef.current?.();
         connectionsUpdatedRef.current();
         notifyRef.current?.(t("models.savedBadge"), "success");
       } catch (err) {
-        setV1Summary(prev);
+        if (!committed && current()) setV1Summary(prev);
         notifyRef.current?.(errorMessage(err), "error");
       } finally {
+        summaryWriting.current = false;
         setModelsBusy(false);
       }
     },
-    [v1Summary, t]
+    [v1Summary, modelRefresh, t]
   );
 
   useEffect(() => {
@@ -2184,9 +2026,9 @@ export function SettingsPage({
             model: upstreamId,
             url: svc.url,
             wire: svcDiscoverWire,
-            context_tokens: 64000,
+            context_tokens: DEFAULT_CONTEXT_TOKENS,
             efforts: normalizeImportedReasoningEfforts(efforts),
-            image_input: false,
+            image_input: true,
             stream: true,
           },
         });
@@ -2608,46 +2450,6 @@ export function SettingsPage({
   /* Derived Render Data                                                      */
   /* ------------------------------------------------------------------------ */
 
-  const rateLimitSnapshots = useMemo<
-    Array<{ key: string; title: string | null; snapshot: NativeRateLimitSnapshot }>
-  >(() => {
-    if (!rateLimits) return [];
-    const list: Array<{
-      key: string;
-      title: string | null;
-      snapshot: NativeRateLimitSnapshot;
-    }> = [];
-    const seenIds = new Set<string>();
-
-    const primarySnap = rateLimits.rateLimits;
-    if (
-      primarySnap &&
-      (primarySnap.primary || primarySnap.secondary || primarySnap.credits?.hasCredits)
-    ) {
-      if (primarySnap.limitId) seenIds.add(primarySnap.limitId);
-      list.push({
-        key: primarySnap.limitId || "default",
-        title: primarySnap.limitName || primarySnap.limitId || null,
-        snapshot: primarySnap,
-      });
-    }
-
-    if (rateLimits.rateLimitsByLimitId) {
-      for (const [id, snap] of Object.entries(rateLimits.rateLimitsByLimitId)) {
-        if (!snap || seenIds.has(id)) continue;
-        if (!snap.primary && !snap.secondary && !snap.credits?.hasCredits) continue;
-        seenIds.add(id);
-        list.push({
-          key: id,
-          title: snap.limitName || snap.normalModelSlug || id,
-          snapshot: snap,
-        });
-      }
-    }
-
-    return list;
-  }, [rateLimits]);
-
   const dailyBuckets = useMemo(() => {
     const raw = usageData?.dailyUsageBuckets || [];
     return raw.slice(-30);
@@ -2709,9 +2511,6 @@ export function SettingsPage({
 
 
   const developerModeEnabled = Boolean(v1PromptInjectionSettings?.developer_mode);
-  useEffect(() => {
-    if (!developerModeEnabled) trackDraft("prompts", false);
-  }, [developerModeEnabled, trackDraft]);
   const [devModeBusy, setDevModeBusy] = useState(false);
 
   const handleToggleDeveloperMode = useCallback(async () => {
@@ -2845,66 +2644,14 @@ export function SettingsPage({
       </div>
     ) : null;
 
-  const renderRateWindow = (
-    label: string,
-    win: NativeRateLimitWindow | null
-  ) => {
-    if (!win) return null;
-    const pct = Math.max(0, Math.min(100, Math.round(win.usedPercent)));
-    const level = meterLevel(pct);
-    const durationTag = formatWindowMinutes(win.windowDurationMins);
-    const resetText = formatResetTimestamp(win.resetsAt, locale);
-
-    return (
-      <div className="cy-meter-block">
-        <div className="cy-meter-head">
-          <span className="cy-meter-label">
-            <span>{label}</span>
-            {durationTag && (
-              <span className="cy-meter-window-tag cy-mono">{durationTag}</span>
-            )}
-          </span>
-          <span className="cy-meter-pct cy-tabular" data-level={level}>
-            {t("settings.rateLimitsUsed", { pct })}
-          </span>
-        </div>
-        <div
-          className="cy-meter-track"
-          role="progressbar"
-          aria-valuenow={pct}
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-label={label}
-        >
-          <div
-            className="cy-meter-fill"
-            data-level={level}
-            style={{ width: `${pct}%` }}
-          />
-        </div>
-        {resetText && (
-          <div className="cy-meter-foot cy-tabular">
-            <span>{t("settings.rateLimitsResets", { time: resetText })}</span>
-          </div>
-        )}
-      </div>
-    );
-  };
-
   /* ------------------------------------------------------------------------ */
-  /* Section 1: Account & Quota                                               */
+  /* Section 1: Accounts and usage                                            */
   /* ------------------------------------------------------------------------ */
 
   const renderAccountSection = () => {
-    const acct = accountInfo?.account ?? null;
-    const isSignedIn = Boolean(acct);
     const managedAccounts = accountsState?.accounts ?? [];
     const autoManage = accountsState?.autoManage ?? false;
-    const pendingChatgptAdd = Boolean(accountsState?.pendingChatgptAdd);
     const lastAutoSwitch = accountsState?.lastAutoSwitch ?? null;
-    const hasActiveChatgptRow = managedAccounts.some(
-      (item) => item.kind === "chatgpt" && item.status === "active"
-    );
     const currentApiPreset =
       API_PROVIDER_PRESETS.find((item) => item.id === apiProvider) ??
       API_PROVIDER_PRESETS[0];
@@ -2968,17 +2715,6 @@ export function SettingsPage({
             </div>
 
             <div className="cy-page-card-actions">
-              {isSignedIn && nativeReady && !hasActiveChatgptRow && (
-                <button
-                  type="button"
-                  className="cy-btn cy-btn-ghost cy-btn-sm"
-                  disabled={accountBusy || accountsBusy}
-                  onClick={() => void handleSignOut()}
-                >
-                  <IconLogOut size={13} />
-                  <span>{t("settings.accountSignOut")}</span>
-                </button>
-              )}
               <button
                 type="button"
                 className={cn(
@@ -3058,110 +2794,6 @@ export function SettingsPage({
                   </button>
                 </div>
 
-                <div
-                  className="cy-accounts-tabs"
-                  role="tablist"
-                  aria-label={t("settings.accountsAddModalTitle")}
-                >
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={addAccountTab === "chatgpt"}
-                    className={cn(
-                      "cy-accounts-tab",
-                      addAccountTab === "chatgpt" && "is-active"
-                    )}
-                    onClick={() => setAddAccountTab("chatgpt")}
-                  >
-                    <IconSparkles size={13} />
-                    <span>{t("settings.accountsTabChatgpt")}</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="tab"
-                    aria-selected={addAccountTab === "api"}
-                    className={cn(
-                      "cy-accounts-tab",
-                      addAccountTab === "api" && "is-active"
-                    )}
-                    onClick={() => setAddAccountTab("api")}
-                  >
-                    <IconCpu size={13} />
-                    <span>{t("settings.accountsTabApi")}</span>
-                  </button>
-                </div>
-
-                {addAccountTab === "chatgpt" ? (
-                  <div className="cy-accounts-tab-body" role="tabpanel">
-                    <div className="cy-accounts-preserve-note">
-                      <IconShield size={14} />
-                      <span>{t("settings.accountsChatgptPreserveNote")}</span>
-                    </div>
-
-                    <label className="cy-field">
-                      <span className="cy-field-label">
-                        {t("settings.accountsChatgptLabelInput")}
-                      </span>
-                      <input
-                        type="text"
-                        className="cy-input"
-                        maxLength={80}
-                        placeholder={t("settings.accountsChatgptLabelPlaceholder")}
-                        value={chatgptAliasInput}
-                        disabled={accountsBusy || pendingChatgptAdd}
-                        onChange={(e) => setChatgptAliasInput(e.target.value)}
-                      />
-                    </label>
-
-                    <div className="cy-accounts-add-actions">
-                      {pendingChatgptAdd ? (
-                        <>
-                          <span
-                            className="cy-accounts-pending-note"
-                            role="status"
-                          >
-                            <IconRefresh size={13} className="cy-spin" />
-                            <span>{t("settings.accountsChatgptPending")}</span>
-                          </span>
-                          <button
-                            type="button"
-                            className="cy-btn cy-btn-sm"
-                            disabled={accountsBusy}
-                            onClick={() => void handleCancelAddChatgptAccount()}
-                          >
-                            <span>{t("settings.accountsChatgptCancel")}</span>
-                          </button>
-                        </>
-                      ) : (
-                        <>
-                          <button
-                            type="button"
-                            className="cy-btn cy-btn-ghost cy-btn-sm"
-                            disabled={accountsBusy}
-                            onClick={() => setAddAccountOpen(false)}
-                          >
-                            {t("app.cancel")}
-                          </button>
-                          <button
-                            type="button"
-                            className="cy-btn cy-btn-primary cy-btn-sm"
-                            disabled={accountsBusy}
-                            onClick={() => void handleStartAddChatgptAccount()}
-                          >
-                            {accountsBusy ? (
-                              <IconRefresh size={13} className="cy-spin" />
-                            ) : (
-                              <IconSparkles size={13} />
-                            )}
-                            <span>
-                              {t("settings.accountsChatgptStartOauth")}
-                            </span>
-                          </button>
-                        </>
-                      )}
-                    </div>
-                  </div>
-                ) : (
                   <form
                     className="cy-accounts-tab-body"
                     role="tabpanel"
@@ -3380,7 +3012,6 @@ export function SettingsPage({
                       </button>
                     </div>
                   </form>
-                )}
               </div>
             </div>
           </div>
@@ -3401,7 +3032,6 @@ export function SettingsPage({
                 {managedAccounts.map((account, index) => {
                   const statusMeta = getAccountStatusMeta(account.status);
                   const isRemoving = removingAccountId === account.id;
-                  const isActivating = activatingAccountId === account.id;
                   const isDragging = draggingAccountId === account.id;
                   const isDropBefore =
                     dropTarget?.id === account.id &&
@@ -3418,13 +3048,8 @@ export function SettingsPage({
                       : [];
                   const visibleModels = resolvedModels.slice(0, 3);
                   const overflowCount = Math.max(0, resolvedModels.length - 3);
-                  const shortQuota = account.quota?.primaryUsedPercent ?? null;
-                  const weeklyQuota =
-                    account.quota?.secondaryUsedPercent ?? null;
                   const hostText = formatAccountHost(account.baseUrl);
                   const hasDetailRow =
-                    (account.kind === "chatgpt" &&
-                      (shortQuota !== null || weeklyQuota !== null)) ||
                     (account.kind === "api" &&
                       (visibleModels.length > 0 || Boolean(hostText)));
 
@@ -3522,46 +3147,6 @@ export function SettingsPage({
 
                         {hasDetailRow && (
                           <div className="cy-account-row-detail">
-                            {account.kind === "chatgpt" ? (
-                              <div className="cy-account-quota-strip">
-                                {shortQuota !== null && (
-                                  <div className="cy-account-mini-meter">
-                                    <span className="cy-account-mini-label cy-tabular">
-                                      {t("settings.accountsQuotaShort", {
-                                        pct: Math.round(shortQuota),
-                                      })}
-                                    </span>
-                                    <span className="cy-account-mini-track">
-                                      <span
-                                        className="cy-account-mini-fill"
-                                        data-level={meterLevel(shortQuota)}
-                                        style={{
-                                          width: `${Math.max(0, Math.min(100, Math.round(shortQuota)))}%`,
-                                        }}
-                                      />
-                                    </span>
-                                  </div>
-                                )}
-                                {weeklyQuota !== null && (
-                                  <div className="cy-account-mini-meter">
-                                    <span className="cy-account-mini-label cy-tabular">
-                                      {t("settings.accountsQuotaWeekly", {
-                                        pct: Math.round(weeklyQuota),
-                                      })}
-                                    </span>
-                                    <span className="cy-account-mini-track">
-                                      <span
-                                        className="cy-account-mini-fill"
-                                        data-level={meterLevel(weeklyQuota)}
-                                        style={{
-                                          width: `${Math.max(0, Math.min(100, Math.round(weeklyQuota)))}%`,
-                                        }}
-                                      />
-                                    </span>
-                                  </div>
-                                )}
-                              </div>
-                            ) : (
                               <div className="cy-account-api-meta">
                                 {visibleModels.map((modelName, mIdx) => (
                                   <span
@@ -3589,7 +3174,6 @@ export function SettingsPage({
                                   </span>
                                 )}
                               </div>
-                            )}
                           </div>
                         )}
                       </div>
@@ -3646,43 +3230,12 @@ export function SettingsPage({
                               </button>
                             </div>
 
-                            {account.kind === "chatgpt" &&
-                              account.status !== "active" &&
-                              account.enabled && (
-                                <button
-                                  type="button"
-                                  className="cy-btn cy-btn-sm cy-account-activate-btn"
-                                  disabled={accountsBusy}
-                                  onClick={() =>
-                                    void handleActivateAccount(account)
-                                  }
-                                >
-                                  {isActivating && (
-                                    <IconRefresh size={12} className="cy-spin" />
-                                  )}
-                                  <span>
-                                    {isActivating
-                                      ? t("settings.accountsSwitching")
-                                      : t("settings.accountsSwitchNow")}
-                                  </span>
-                                </button>
-                              )}
-
-                            {account.kind === "chatgpt" &&
-                              account.status === "active" &&
-                              nativeReady && (
-                                <button
-                                  type="button"
-                                  className="cy-icon-btn cy-account-logout-btn"
-                                  disabled={accountBusy || accountsBusy}
-                                  aria-label={t("settings.accountSignOut")}
-                                  title={t("settings.accountSignOut")}
-                                  onClick={() => void handleSignOut()}
-                                >
-                                  <IconLogOut size={13} />
-                                </button>
-                              )}
-
+                            {account.kind === "chatgpt" && (
+                              <button type="button" className="cy-btn cy-btn-sm"
+                                onClick={() => setSection("models")}>
+                                {t("models.planReauth")}
+                              </button>
+                            )}
                             <button
                               type="button"
                               role="switch"
@@ -3727,63 +3280,11 @@ export function SettingsPage({
           </div>
         </section>
 
-        {/* Rate Limits Card */}
-        <section className="cy-page-card">
-          <div className="cy-page-card-head">
-            <div className="cy-page-card-title-row">
-              <span className="cy-page-card-icon">
-                <IconGauge size={15} />
-              </span>
-              <h2 className="cy-page-card-title">
-                {t("settings.rateLimitsTitle")}
-              </h2>
-            </div>
-          </div>
-
-          {rateLimitSnapshots.length === 0 ? (
-            <div className="cy-page-empty-box">
-              <p>{t("settings.rateLimitsEmpty")}</p>
-            </div>
-          ) : (
-            <div className="cy-rate-limit-group">
-              {rateLimitSnapshots.map(({ key, title, snapshot }) => (
-                <div key={key} className="cy-rate-limit-bucket">
-                  {(title || snapshot.planType) &&
-                    rateLimitSnapshots.length > 1 && (
-                      <div className="cy-rate-limit-bucket-head">
-                        <span className="cy-rate-limit-bucket-title cy-mono">
-                          {title || key}
-                        </span>
-                        {snapshot.planType && (
-                          <span className="cy-pill">{snapshot.planType}</span>
-                        )}
-                      </div>
-                    )}
-
-                  {renderRateWindow(
-                    t("settings.rateLimitsPrimary"),
-                    snapshot.primary
-                  )}
-                  {renderRateWindow(
-                    t("settings.rateLimitsSecondary"),
-                    snapshot.secondary
-                  )}
-
-                  {snapshot.credits?.hasCredits && (
-                    <div className="cy-credits-strip">
-                      <span>{t("settings.rateLimitsCredits")}</span>
-                      <span className="cy-credits-value cy-tabular">
-                        {snapshot.credits.unlimited
-                          ? t("settings.rateLimitsUnlimited")
-                          : snapshot.credits.balance || "—"}
-                      </span>
-                    </div>
-                  )}
-                </div>
-              ))}
-            </div>
-          )}
-        </section>
+        <button type="button" className="cy-btn cy-btn-sm"
+          onClick={() => void desktopBridge.openChatgptUsage()
+            .catch(err => notifyRef.current?.(errorMessage(err), "error"))}>
+          {t("models.planUsage")} ↗
+        </button>
 
         {/* Usage Stats Card */}
         <section className="cy-page-card">
@@ -3920,7 +3421,37 @@ export function SettingsPage({
         </button>
       </header>
 
-      {/* Native ChatGPT Subscription (OAuth Login, One-Click Codex Import & Live Quota) */}
+      {hasV1Bridge && hasV1Feature(effectiveV1Caps, "default_chat_model") && (
+        <section className="cy-page-card cy-chat-default-card">
+          <div className="cy-page-card-head">
+            <div>
+              <h2 className="cy-page-card-title" data-setting="chat-default">{t("models.chatDefaultTitle")}</h2>
+              <p className="cy-page-card-desc">{t("models.chatDefaultHint")}</p>
+            </div>
+          </div>
+          <CustomSelect
+            value={defaultModelId || ""}
+            ariaLabel={t("models.chatDefaultTitle")}
+            disabled={modelsBusy || (!v1ModelsList.length && !defaultModelId)}
+            options={[
+              { value: "", label: [t("models.chatDefaultAuto"), v1ModelsList[0] && modelLabel(
+                v1ModelsList[0], false, v1ServicesById.get(v1ModelsList[0].service_id || "")?.name
+              )].filter(Boolean).join(" · ") },
+              ...(defaultModelId && !v1ModelsList.some((m) => m.id === defaultModelId)
+                ? [{ value: defaultModelId, label: t("models.unavailableModel", { id: defaultModelId }), disabled: true }]
+                : []),
+              ...v1ModelsList.map((m) => ({
+                value: m.id,
+                label: modelLabel(m, true, v1ServicesById.get(m.service_id || "")?.name),
+                description: m.spec.auth === "chatgpt" ? t("models.sourceChatgpt") : "API",
+              })),
+            ]}
+            onChange={(value) => void saveChatDefault(value)}
+          />
+        </section>
+      )}
+
+      {/* Sign in with ChatGPT and plan usage */}
       {hasV1Bridge && (
         <ChatgptSubscriptionCard
           initialStatus={v1ChatgptAuth}
@@ -5059,163 +4590,6 @@ export function SettingsPage({
         )}
       </section>
 
-      {/* Legacy Subwake custom-models.json Quick-Import Card */}
-      {hasV1Bridge && (
-        <section className="cy-page-card">
-          <div className="cy-page-card-head">
-            <div className="cy-page-card-title-row">
-              <span className="cy-page-card-icon">
-                <IconDownload size={15} />
-              </span>
-              <div>
-                <h2 data-setting="legacy" className="cy-page-card-title">
-                  {bi(
-                    "导入旧版 Subwake 自定义 API 模型",
-                    "Import Legacy Subwake Custom API Models"
-                  )}
-                </h2>
-                <p className="cy-page-card-desc">
-                  {bi(
-                    "从旧版 Subwake 的 custom-models.json 导入自定义 API 模型。",
-                    "Import custom API models from a legacy custom-models.json file."
-                  )}
-                </p>
-              </div>
-            </div>
-            <div className="cy-page-card-actions">
-              <button
-                type="button"
-                className="cy-btn cy-btn-sm"
-                disabled={legacyBusy}
-                onClick={() => void handlePickLegacyImport("models")}
-              >
-                {legacyBusy ? (
-                  <IconRefresh size={13} className="cy-spin" />
-                ) : (
-                  <IconDownload size={13} />
-                )}
-                <span>{t("v1.legacyPickModels")}</span>
-              </button>
-            </div>
-          </div>
-
-          <p className="cy-page-card-desc">{t("v1.legacyKeyNotice")}</p>
-
-          {legacyError && (
-            <div className="cy-alert" role="alert">
-              <span className="cy-alert-inline">
-                <IconAlert size={14} />
-                <span>{legacyError}</span>
-              </span>
-              <button
-                type="button"
-                className="cy-icon-btn"
-                aria-label={t("app.close")}
-                onClick={() => setLegacyError("")}
-              >
-                <IconX size={13} />
-              </button>
-            </div>
-          )}
-
-          {legacyPreview && legacyPreview.kind === "models" && (
-            <div className="cy-legacy-preview-box">
-              <div className="cy-legacy-preview-head">
-                <div className="cy-legacy-preview-meta">
-                  <span className="cy-legacy-preview-title">
-                    {t("v1.legacyPreviewTitle")}
-                  </span>
-                  <span
-                    className="cy-pill"
-                    data-tone={legacyPreview.committed ? "done" : "active"}
-                  >
-                    {legacyPreview.committed
-                      ? t("v1.legacyStatusImported")
-                      : "custom-models.json"}
-                  </span>
-                  <span className="cy-pill cy-tabular">
-                    {legacyPreview.response.entries.length}
-                  </span>
-                </div>
-                <button
-                  type="button"
-                  className="cy-icon-btn"
-                  aria-label={t("app.close")}
-                  onClick={() => setLegacyPreview(null)}
-                >
-                  <IconX size={13} />
-                </button>
-              </div>
-              <div
-                className="cy-legacy-preview-path cy-mono"
-                title={legacyPreview.file}
-              >
-                {legacyPreview.file}
-              </div>
-              {legacyPreview.response.entries.length > 0 && (
-                <div className="cy-legacy-table-wrap">
-                  <table className="cy-legacy-table">
-                    <thead>
-                      <tr>
-                        <th>{bi("名称", "Name")}</th>
-                        <th>{bi("状态", "Status")}</th>
-                        <th>{bi("说明", "Detail")}</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {legacyPreview.response.entries.map((entry, idx) => {
-                        const meta = legacyStatusMeta(entry.status);
-                        return (
-                          <tr key={`${entry.name}-${idx}`}>
-                            <td className="cy-legacy-cell-name cy-mono">
-                              {entry.name}
-                            </td>
-                            <td>
-                              <span className="cy-pill" data-tone={meta.tone}>
-                                {meta.label}
-                              </span>
-                            </td>
-                            <td className="cy-legacy-cell-detail">
-                              {entry.detail || "—"}
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-              {!legacyPreview.committed && (
-                <div className="cy-legacy-preview-footer">
-                  <button
-                    type="button"
-                    className="cy-btn cy-btn-ghost cy-btn-sm"
-                    disabled={legacyBusy}
-                    onClick={() => setLegacyPreview(null)}
-                  >
-                    {t("app.cancel")}
-                  </button>
-                  <button
-                    type="button"
-                    className="cy-btn cy-btn-primary cy-btn-sm"
-                    disabled={
-                      legacyBusy || legacyPreview.response.entries.length === 0
-                    }
-                    onClick={() => void handleCommitLegacyImport()}
-                  >
-                    {legacyBusy ? (
-                      <IconRefresh size={12} className="cy-spin" />
-                    ) : (
-                      <IconCheck size={12} />
-                    )}
-                    <span>{t("v1.legacyCommitBtn")}</span>
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
-        </section>
-      )}
     </>
   );
 
@@ -7398,6 +6772,7 @@ export function SettingsPage({
             {(section === "intensity" || edited.intensity) && (
               <div style={{ display: section === "intensity" ? "contents" : "none" }}>
                 <IntensitySettingsSection
+                  developerMode={developerModeEnabled}
                   onDraft={trackDraft}
                   v1Capabilities={effectiveV1Caps}
                   v1Models={v1Models}
@@ -7426,8 +6801,8 @@ export function SettingsPage({
                 <AgentArchitectureSettingsSection onDraft={trackDraft} />
               </div>
             )}
-            {developerModeEnabled && (section === "prompts" || edited.prompts) && (
-              <div style={{ display: section === "prompts" ? "contents" : "none" }}>
+            {((developerModeEnabled && section === "prompts") || edited.prompts) && (
+              <div style={{ display: developerModeEnabled && section === "prompts" ? "contents" : "none" }}>
                 <PromptInjectionSettingsSection
                   onDraft={trackDraft}
                   promptInjectionSettings={v1PromptInjectionSettings}

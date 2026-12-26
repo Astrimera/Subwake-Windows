@@ -1,881 +1,1316 @@
+//! Exercise the desktop client against a local OpenID issuer and a public-shaped
+//! Responses endpoint. No shared credentials and no requests to production.
+#![cfg(all(windows, debug_assertions))]
 mod support;
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use axum::{
-    Json, Router,
-    body::Bytes,
+    Form, Json, Router,
     extract::State,
-    http::{HeaderMap, StatusCode, header},
-    response::IntoResponse,
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD as B64};
+use ring::{
+    rand::SystemRandom,
+    signature::{RSA_PKCS1_SHA256, RsaKeyPair},
+};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use std::sync::{Arc, Mutex};
-use support::{Backend, Server, array};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+};
+use support::{Answer, Backend, Server, responses_sse};
 
-fn fake_jwt(payload: Value) -> String {
-    let hdr = URL_SAFE_NO_PAD.encode(r#"{"alg":"RS256","typ":"JWT"}"#);
-    let body = URL_SAFE_NO_PAD.encode(payload.to_string());
-    format!("{hdr}.{body}.sig")
+type Map = HashMap<String, String>;
+const SCOPE: &str = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
+const RESOURCE: &str = "https://api.openai.com/v1";
+
+struct Issuer {
+    url: String,
+    key: RsaKeyPair,
+    jwk: Value,
+    authorize: Map,
+    exchanges: usize,
+    refreshes: usize,
+    revocations: usize,
+    mode: &'static str,
+    calls: Vec<(String, Value)>,
+    routes: Vec<(String, String, String)>,
+    violations: Vec<String>,
+}
+type Shared = Arc<Mutex<Issuer>>;
+
+fn issuer() -> Result<Shared> {
+    // Generate an ephemeral key using Node (the desktop build dependency)
+    // instead of checking a long-lived private fixture into the repository.
+    let output = std::process::Command::new("node")
+        .args([
+            "-e",
+            r#"
+        const {generateKeyPairSync} = require("node:crypto")
+        const pair=generateKeyPairSync("rsa",{modulusLength:2048})
+        console.log(JSON.stringify({
+          key:pair.privateKey.export({format:"der",type:"pkcs8"}).toString("base64url"),
+          jwk:{...pair.publicKey.export({format:"jwk"}),alg:"RS256",kid:"fixture",use:"sig"}
+        }))
+    "#,
+        ])
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "could not create local identity fixture"
+    );
+    let fixture: Value = serde_json::from_slice(&output.stdout)?;
+    let key = RsaKeyPair::from_pkcs8(&B64.decode(fixture["key"].as_str().unwrap())?).unwrap();
+    Ok(Arc::new(Mutex::new(Issuer {
+        url: String::new(),
+        key,
+        jwk: fixture["jwk"].clone(),
+        authorize: Map::new(),
+        exchanges: 0,
+        refreshes: 0,
+        revocations: 0,
+        mode: "ok",
+        calls: vec![],
+        routes: vec![],
+        violations: vec![],
+    })))
+}
+fn token(s: &Issuer, client: &str) -> String {
+    let clock = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let profile = if s.mode == "different-subject" {
+        "unrelated"
+    } else {
+        client
+    };
+    let nonce = if s.mode == "bad-nonce" {
+        "wrong"
+    } else {
+        &s.authorize["nonce"]
+    };
+    let payload = json!({"iss":s.url,"aud":client,"sub":profile,"email":"test@example.invalid",
+        "nonce":nonce,"iat":clock,"exp":clock+3600});
+    let signed = format!(
+        "{}.{}",
+        B64.encode(br#"{"alg":"RS256","kid":"fixture"}"#),
+        B64.encode(payload.to_string())
+    );
+    let mut sig = vec![0; s.key.public().modulus_len()];
+    s.key
+        .sign(
+            &RSA_PKCS1_SHA256,
+            &SystemRandom::new(),
+            signed.as_bytes(),
+            &mut sig,
+        )
+        .unwrap();
+    if s.mode == "bad-signature" {
+        sig[0] ^= 1
+    }
+    format!("{signed}.{}", B64.encode(sig))
 }
 
-#[derive(Default)]
-struct MockState {
-    expected_challenge: Mutex<Option<String>>,
-    refresh_count: Mutex<u32>,
-    responses_attempts: Mutex<u32>,
-    chatgpt_tiers_seen: Mutex<Vec<Option<String>>>,
-    api_tiers_seen: Mutex<Vec<Option<String>>>,
-}
-
-#[cfg(windows)]
-#[tokio::test]
-async fn subscription_refresh_tracks_stable_cli_releases_and_keeps_a_working_catalog() -> Result<()>
-{
-    use axum::extract::Query;
-    use std::collections::HashMap;
-
-    #[derive(Default)]
-    struct Catalog {
-        npm: Option<&'static str>,
-        github: Option<&'static str>,
-        empty: bool,
-        versions: Vec<String>,
-    }
-
-    type Shared = Arc<Mutex<Catalog>>;
-    async fn release(
-        State(state): State<Shared>,
-        axum::extract::Path(source): axum::extract::Path<String>,
-        headers: HeaderMap,
-    ) -> axum::response::Response {
-        assert!(!headers.contains_key(header::AUTHORIZATION));
-        assert!(!headers.contains_key("ChatGPT-Account-ID"));
-        let state = state.lock().unwrap();
-        let version = match source.as_str() {
-            "npm" => state
-                .npm
-                .map(|v| json!({"name":"@openai/codex","version":v})),
-            "github" => state
-                .github
-                .map(|v| json!({"tag_name":format!("rust-v{v}"),"draft":false,"prerelease":false})),
-            _ => None,
-        };
-        match version {
-            Some(body) => Json(body).into_response(),
-            None => StatusCode::SERVICE_UNAVAILABLE.into_response(),
-        }
-    }
-
-    async fn models(
-        State(state): State<Shared>,
-        Query(params): Query<HashMap<String, String>>,
-        headers: HeaderMap,
-    ) -> Json<Value> {
-        let version = &params["client_version"];
+async fn exchange(State(shared): State<Shared>, Form(data): Form<Map>) -> Response {
+    let mut s = shared.lock().unwrap();
+    let client = &data["client_id"];
+    assert_ne!(client, "dynamic_agent_client");
+    assert_eq!(data["resource"], RESOURCE);
+    assert!(!data.contains_key("client_secret"));
+    let mut response = json!({"token_type":"Bearer","expires_in":3600,"scope":SCOPE});
+    if data["grant_type"] == "authorization_code" {
+        s.exchanges += 1;
+        assert_eq!(data["code"], "fixture-code");
+        assert_eq!(data["redirect_uri"], s.authorize["redirect_uri"]);
         assert_eq!(
-            headers[header::USER_AGENT],
-            format!("codex_cli_rs/{version}")
+            B64.encode(Sha256::digest(data["code_verifier"].as_bytes())),
+            s.authorize["code_challenge"]
         );
-        let mut state = state.lock().unwrap();
-        state.versions.push(version.clone());
-        if state.empty || version == "42.3.0" {
-            return Json(json!({"models":[]}));
+        if s.mode == "expired-code" {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"invalid_grant"})),
+            )
+                .into_response();
         }
-        let mut models = vec![json!({"slug":"older","base_instructions":"existing instructions"})];
-        if version == "42.2.0" {
-            models.push(json!({"slug":"gpt-6.3-astra","visibility":"list",
-                "context_window":272000, "max_context_window":872000,
-                "effective_context_window_percent":95,
-                "supported_reasoning_levels":[{"effort":"medium"},{"effort":"ultra"}]}));
+        response["id_token"] = json!(token(&s, client));
+        if s.mode == "no-consent" {
+            response["scope"] = json!("openid profile email offline_access")
         }
-        Json(json!({"models":models}))
+        response["access_token"] = json!(format!("access-{client}"));
+        response["refresh_token"] = json!(format!("renew-{client}"));
+    } else {
+        assert_eq!(data["grant_type"], "refresh_token");
+        assert!(!data.contains_key("scope"));
+        s.refreshes += 1;
+        if s.mode == "expired-grant" {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":"invalid_grant"})),
+            )
+                .into_response();
+        }
+        assert_eq!(data["refresh_token"], format!("renew-{client}"));
+        response["access_token"] = json!(format!("rotated-{client}"));
+        response["refresh_token"] = json!(format!("renew-rotated-{client}"));
     }
+    Json(response).into_response()
+}
 
-    let shared = Shared::default();
-    shared.lock().unwrap().npm = Some("42.1.0");
+async fn revoke(State(shared): State<Shared>, Form(data): Form<Map>) -> StatusCode {
+    let mut s = shared.lock().unwrap();
+    assert_eq!(data["token_type_hint"], "refresh_token");
+    assert!(data["token"].ends_with(&data["client_id"]));
+    if data["client_id"] == "app-a" && s.refreshes > 0 {
+        assert_eq!(data["token"], "renew-rotated-app-a");
+    }
+    s.revocations += 1;
+    if s.mode == "revoke-unavailable" {
+        StatusCode::SERVICE_UNAVAILABLE
+    } else {
+        StatusCode::OK
+    }
+}
+fn bearer(headers: &HeaderMap) -> String {
+    for h in [
+        "chatgpt-account-id",
+        "originator",
+        "session_id",
+        "x-codex-turn-state",
+        "openai-beta",
+    ] {
+        assert!(!headers.contains_key(h))
+    }
+    headers["authorization"]
+        .to_str()
+        .unwrap()
+        .strip_prefix("Bearer ")
+        .unwrap()
+        .to_string()
+}
+async fn models(State(shared): State<Shared>, headers: HeaderMap) -> Response {
+    let auth = bearer(&headers);
+    let mut s = shared.lock().unwrap();
+    if s.mode == "expired-grant" || s.mode == "refresh-models" && auth.starts_with("access-") {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":{"code":"token_expired"}})),
+        )
+            .into_response();
+    }
+    if s.mode == "blocked" {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"error":{"code":"subscription_sharing_user_not_eligible"}})),
+        )
+            .into_response();
+    }
+    let all = if auth.ends_with("app-b") {
+        json!([{"slug":"second","visibility":"list","input_modalities":["text"]}])
+    } else {
+        json!([
+            {"slug":"hidden","visibility":"hide"},{"slug":"missing-visibility"},
+            {"slug":"gpt-6.3-astra","display_name":"Astra","context_window":272000,"visibility":"list",
+                "input_modalities":["text","image","audio","video"],"additional_speed_tiers":["fast"],
+                "supported_reasoning_levels":["low","medium","high","max"]},
+            {"slug":"other","visibility":"list","supported_reasoning_levels":["medium"]}
+        ])
+    };
+    s.calls.push((auth, json!("models")));
+    Json(json!({"models":all})).into_response()
+}
+
+async fn inference(
+    State(shared): State<Shared>,
+    headers: HeaderMap,
+    Json(request): Json<Value>,
+) -> Response {
+    let auth = bearer(&headers);
+    let mut s = shared.lock().unwrap();
+    s.calls.push((auth.clone(), request.clone()));
+    let id = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|s| s.to_str().ok())
+            .unwrap_or_default()
+            .to_owned()
+    };
+    s.routes
+        .push((id("session-id"), id("thread-id"), id("x-client-request-id")));
+    if s.mode == "expired-grant" || s.mode == "refresh" && auth.starts_with("access-") {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error":{"code":"token_expired"}})),
+        )
+            .into_response();
+    }
+    if let Some((status, code)) = match s.mode {
+        "unsupported" => Some((
+            StatusCode::BAD_REQUEST,
+            "subscription_sharing_unsupported_capability",
+        )),
+        "invalid-user" => Some((
+            StatusCode::UNAUTHORIZED,
+            "subscription_sharing_invalid_user",
+        )),
+        "usage-unavailable" => Some((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "subscription_sharing_usage_unavailable",
+        )),
+        _ => None,
+    } {
+        return (
+            status,
+            [("x-request-id", "req_fixture_error")],
+            Json(json!({"error":{"code":code,"param":"service_tier"}})),
+        )
+            .into_response();
+    }
+    if s.mode == "revoked-stream" {
+        return support::stream(
+            vec![
+                json!({"type":"response.failed","response":{"error":{"type":"app_disconnected"}}}),
+            ],
+            false,
+        );
+    }
+    if s.mode == "limit" {
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [("x-request-id", "req_fixture_limit")],
+            Json(json!({"error":{"code":"subscription_sharing_usage_limit_exceeded"}})),
+        )
+            .into_response();
+    }
+    if s.mode == "failed" {
+        return support::stream(
+            vec![
+                json!({"type":"response.failed","response":{"error":{"code":"subscription_sharing_usage_limit_exceeded"}}}),
+            ],
+            false,
+        );
+    }
+    if s.mode == "tool" {
+        let second =
+            request["input"].as_array().unwrap().iter().any(|item| {
+                item["type"] == "function_call_output" && item["call_id"] == "plan-time"
+            });
+        let (item, cached) = if second {
+            (
+                json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"Tool worked"}]}),
+                2048,
+            )
+        } else {
+            (
+                json!({"type":"function_call","namespace":"subwake","name":"current_time","arguments":"{}","call_id":"plan-time"}),
+                0,
+            )
+        };
+        return support::stream(
+            vec![
+                json!({"type":"response.output_item.done","item":item}),
+                json!({"type":"response.completed","response":{"status":"completed","output":[item],"usage":{"input_tokens":4096,"output_tokens":8,"input_tokens_details":{"cached_tokens":cached}}}}),
+            ],
+            false,
+        );
+    }
+    if s.mode == "cut-on-accept" {
+        // The handler has read the whole POST. Fail before yielding a single
+        // byte of the body, possibly before the HTTP headers reach the client.
+        let reset = futures::stream::once(async {
+            Err::<bytes::Bytes, _>(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+        });
+        return (
+            [("content-type", "text/event-stream")],
+            axum::body::Body::from_stream(reset),
+        ).into_response();
+    }
+    if matches!(s.mode, "cut-after-create" | "cut-after-tool") {
+        let event = if s.mode == "cut-after-create" {
+            json!({"type":"response.created","response":{"id":"resp_started"}})
+        } else {
+            json!({"type":"response.function_call_arguments.delta","delta":"{"})
+        };
+        // Truncate the next SSE event. A clean EOF already takes a separate
+        // non-retryable path and would not exercise the transport failure.
+        return (
+            [("content-type", "text/event-stream")],
+            format!("data: {event}\n\ndata: {{"),
+        ).into_response();
+    }
+    if s.mode == "partial" {
+        return support::stream(
+            vec![json!({"type":"response.output_text.delta","delta":"partial output"})],
+            true,
+        );
+    }
+    if s.mode == "refresh" {
+        // The plan can accept priority but report standard processing at completion.
+        let item = json!({"type":"message","role":"assistant","content":[{"type":"output_text","text":"Mock success"}]});
+        return support::stream(
+            vec![
+                json!({"type":"response.output_item.done","item":item}),
+                json!({"type":"response.completed","response":{"status":"completed","service_tier":"default","output":[item],"usage":{"input_tokens":9,"output_tokens":2}}}),
+            ],
+            false,
+        );
+    }
+    responses_sse(Answer::Text("Mock success"))
+}
+
+async fn start(s: &Shared) -> Result<Server> {
     let server = Server::start(
         Router::new()
-            .route("/codex-version/{source}", get(release))
-            .route("/codex/models", get(models))
-            .with_state(shared.clone()),
+            .route(
+                "/.well-known/openid-configuration",
+                get(|State(s): State<Shared>| async move {
+                    let s = s.lock().unwrap();
+                    Json(
+                        json!({"issuer":s.url,"jwks_uri":format!("{}/.well-known/jwks.json",s.url),
+              "revocation_endpoint":format!("{}/api/accounts/oauth/revoke",s.url),
+              "token_endpoint":format!("{}/api/accounts/oauth/token",s.url)}),
+                    )
+                }),
+            )
+            .route(
+                "/.well-known/jwks.json",
+                get(|State(s): State<Shared>| async move {
+                    Json(json!({"keys":[s.lock().unwrap().jwk]}))
+                }),
+            )
+            .route("/api/accounts/oauth/token", post(exchange))
+            .route("/api/accounts/oauth/revoke", post(revoke))
+            .route("/v1/models", get(models))
+            .route("/v1/responses", post(inference))
+            .fallback(
+                |State(shared): State<Shared>, uri: axum::http::Uri| async move {
+                    shared
+                        .lock()
+                        .unwrap()
+                        .violations
+                        .push(uri.path().to_owned());
+                    StatusCode::NOT_FOUND
+                },
+            )
+            .with_state(s.clone()),
     )
     .await?;
-    let temp = tempfile::tempdir()?;
-    let data = temp.path().join("data");
-    let home = temp.path().join("home");
-    std::fs::create_dir(&home)?;
-    let env = [("SUBWAKE_TEST_CHATGPT_API_BASE", server.url.as_str())];
-    let backend = Backend::start_with_env(&data, &home, &env).await?;
-    std::fs::write(
-        home.join("auth.json"),
-        serde_json::to_vec(&json!({
-            "auth_mode":"chatgpt","tokens":{
-                "account_id":"fixture","access_token":fake_jwt(json!({"exp":4102444800_i64})),
-                "refresh_token":"fixture"
-            }
-        }))?,
-    )?;
-    let imported = backend
-        .post("/auth/chatgpt/import-codex", json!({}))
-        .await?;
-    assert_eq!(imported["models_synced"], 1);
-    assert_eq!(shared.lock().unwrap().versions, ["42.1.0"]);
-    backend.stop().await?;
-
-    {
-        let mut state = shared.lock().unwrap();
-        state.npm = Some("42.3.0-alpha.1");
-        state.github = Some("42.2.0");
-    }
-    let backend = Backend::start_with_env(&data, &home, &env).await?;
-    let refreshed = backend
-        .poll("/models", |v| array(&v["models"]).len() == 2)
-        .await?;
-    let astra = array(&refreshed["models"])
-        .iter()
-        .find(|m| m["spec"]["model"] == "gpt-6.3-astra")
-        .unwrap();
-    assert_eq!(astra["spec"]["efforts"], json!(["medium", "ultra"]));
-    assert_eq!(shared.lock().unwrap().versions, ["42.1.0", "42.2.0"]);
-
-    let path = format!("/models/{}", astra["id"].as_str().unwrap());
-    assert_eq!(astra["spec"]["context_tokens"], 272000);
-    assert_eq!(astra["spec"]["context_policy"]["max_tokens"], 872000);
-    let mut spec = astra["spec"].clone();
-    spec["context_policy"]["max_tokens"] = json!(9999999);
-    assert!(
-        backend
-            .put(
-                &path,
-                json!({"spec":spec,"context_selection":{"mode":"custom","tokens":872001}})
-            )
-            .await
-            .is_err()
-    );
-    let maximum = backend
-        .put(
-            &path,
-            json!({"spec":spec,"context_selection":{"mode":"maximum"}}),
-        )
-        .await?;
-    assert_eq!(maximum["spec"]["context_tokens"], 872000);
-    assert_eq!(maximum["spec"]["context_policy"]["max_tokens"], 872000);
-    let sync = "/auth/chatgpt/models/sync";
-    shared.lock().unwrap().npm = Some("42.3.0");
-    let retried = backend.post(sync, json!({})).await?;
-    assert_eq!(retried["client_version"], "42.2.0");
-    let synced = array(&retried["models"])
-        .iter()
-        .find(|m| m["id"] == astra["id"])
-        .unwrap();
-    assert_eq!(synced["spec"]["context_tokens"], 872000);
-    let custom = backend
-        .put(
-            &path,
-            json!({"spec":spec,"context_selection":{"mode":"custom","tokens":400000}}),
-        )
-        .await?;
-    assert_eq!(custom["spec"]["context_tokens"], 400000);
-    {
-        let mut state = shared.lock().unwrap();
-        assert_eq!(state.versions, ["42.1.0", "42.2.0", "42.3.0", "42.2.0"]);
-        state.npm = None;
-        state.github = None;
-    }
-    let cached = backend.post(sync, json!({})).await?;
-    assert_eq!(cached["client_version"], "42.2.0");
-    let synced = array(&cached["models"])
-        .iter()
-        .find(|m| m["id"] == astra["id"])
-        .unwrap();
-    assert_eq!(synced["spec"]["context_tokens"], 400000);
-    let reset = backend
-        .put(
-            &path,
-            json!({"spec":spec,"context_selection":{"mode":"default"}}),
-        )
-        .await?;
-    assert_eq!(reset["spec"]["context_tokens"], 272000);
-    shared.lock().unwrap().empty = true;
-    assert!(backend.post(sync, json!({})).await.is_err());
-    let preserved = backend.get("/models").await?;
-    assert!(
-        array(&preserved["models"])
-            .iter()
-            .any(|m| m["id"] == astra["id"])
-    );
-    backend.stop().await
+    s.lock().unwrap().url = server.url.clone();
+    Ok(server)
 }
 
-#[cfg(windows)]
-#[tokio::test]
-async fn chatgpt_oauth_login_codex_import_quota_and_inference_with_401_refresh() -> Result<()> {
-    let now_secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_secs() as i64;
-    let initial_access = fake_jwt(json!({
-        "iss": "https://auth.openai.com",
-        "sub": "user-123",
-        "exp": now_secs + 3600,
-        "https://api.openai.com/auth": {
-            "chatgpt_account_id": "acct-pro-001",
-            "chatgpt_plan_type": "pro",
-            "chatgpt_user_id": "user-123"
-        },
-        "https://api.openai.com/profile": {
-            "email": "pro@example.test"
-        }
-    }));
-    let refreshed_access = fake_jwt(json!({
-        "iss": "https://auth.openai.com",
-        "sub": "user-123",
-        "exp": now_secs + 7200,
-        "https://api.openai.com/auth": {
-            "chatgpt_account_id": "acct-pro-001",
-            "chatgpt_plan_type": "pro",
-            "chatgpt_user_id": "user-123"
-        },
-        "https://api.openai.com/profile": {
-            "email": "pro@example.test"
-        }
-    }));
-    let id_token = fake_jwt(json!({
-        "iss": "https://auth.openai.com",
-        "sub": "user-123",
-        "email": "pro@example.test",
-        "https://api.openai.com/auth": {
-            "chatgpt_account_id": "acct-pro-001",
-            "chatgpt_plan_type": "pro",
-            "chatgpt_user_id": "user-123"
-        }
-    }));
-
-    let state = Arc::new(MockState::default());
-    let init_tok = initial_access.clone();
-    let ref_tok = refreshed_access.clone();
-    let id_tok = id_token.clone();
-
-    let changes_catalog = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let catalog_switch = changes_catalog.clone();
-    let mock_router = Router::new()
-        .route(
-            "/oauth/token",
-            post({
-                let state = state.clone();
-                let init_tok = init_tok.clone();
-                let ref_tok = ref_tok.clone();
-                let id_tok = id_tok.clone();
-                move |headers: HeaderMap, body: Bytes| {
-                    let state = state.clone();
-                    let init_tok = init_tok.clone();
-                    let ref_tok = ref_tok.clone();
-                    let id_tok = id_tok.clone();
-                    async move {
-                        let ct = headers
-                            .get(header::CONTENT_TYPE)
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("");
-                        if ct.contains("application/x-www-form-urlencoded") {
-                            let text = String::from_utf8_lossy(&body);
-                            let mut verifier = None;
-                            let mut grant = None;
-                            for (k, v) in reqwest::Url::parse(&format!("http://x/?{text}"))
-                                .unwrap()
-                                .query_pairs()
-                            {
-                                if k == "code_verifier" {
-                                    verifier = Some(v.into_owned());
-                                } else if k == "grant_type" {
-                                    grant = Some(v.into_owned());
-                                }
-                            }
-                            assert_eq!(grant.as_deref(), Some("authorization_code"));
-                            let verifier = verifier.expect("missing code_verifier");
-                            let actual_challenge =
-                                URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
-                            let expected = state.expected_challenge.lock().unwrap().clone();
-                            assert_eq!(Some(actual_challenge), expected);
-                            return (
-                                StatusCode::OK,
-                                Json(json!({
-                                    "access_token": init_tok,
-                                    "refresh_token": "rt_initial_001",
-                                    "id_token": id_tok,
-                                })),
-                            )
-                                .into_response();
-                        }
-                        let payload: Value = serde_json::from_slice(&body).unwrap();
-                        assert_eq!(payload["grant_type"], "refresh_token");
-                        *state.refresh_count.lock().unwrap() += 1;
-                        (
-                            StatusCode::OK,
-                            Json(json!({
-                                "access_token": ref_tok,
-                                "refresh_token": "rt_rotated_002",
-                                "id_token": id_tok,
-                            })),
-                        )
-                            .into_response()
-                    }
-                }
-            }),
-        )
-        .route(
-            "/codex/models",
-            get(move |headers: HeaderMap| {
-                let slug = if catalog_switch.load(std::sync::atomic::Ordering::SeqCst) { "replacement" } else { "gpt-5.4" };
-                async move {
-                assert_eq!(
-                    headers
-                        .get("ChatGPT-Account-ID")
-                        .and_then(|v| v.to_str().ok()),
-                    Some("acct-pro-001")
-                );
-                assert_eq!(
-                    headers.get("originator").and_then(|v| v.to_str().ok()),
-                    Some("codex_cli_rs")
-                );
-                Json(json!({
-                    "models": [
-                        {
-                            "slug": slug,
-                            "display_name": "GPT-5.4",
-                            "visibility": "list",
-                            "context_window": 272000,
-                            "supported_reasoning_levels": [{"effort":"low"},{"effort":"medium"},{"effort":"high"}],
-                            "service_tiers": [
-                                {"id": "priority", "name": "Fast", "description": "2x speed"},
-                                {"id": "ultrafast", "name": "Ultrafast", "description": "Fastest responses"}
-                            ],
-                            "input_modalities": ["text","image"]
-                        },
-                        {
-                            "slug": "hidden-model",
-                            "display_name": "Hidden",
-                            "visibility": "hide"
-                        }
-                    ]
-                }))
-            }}),
-        )
-        .route(
-            "/wham/usage",
-            get(|headers: HeaderMap| async move {
-                let (plan, used) = match headers
-                    .get("ChatGPT-Account-ID")
-                    .and_then(|v| v.to_str().ok())
-                {
-                    Some("acct-pro-001") => ("pro", 12),
-                    Some("acct-plus-002") => ("plus", 27),
-                    _ => panic!("missing or unknown quota account"),
-                };
-                Json(json!({
-                    "plan_type": plan,
-                    "rate_limit": {
-                        "allowed": true,
-                        "limit_reached": false,
-                        "primary_window": {
-                            "used_percent": used,
-                            "limit_window_seconds": 18000,
-                            "reset_at": 1800000000
-                        },
-                        "secondary_window": {
-                            "used_percent": 34,
-                            "limit_window_seconds": 604800,
-                            "reset_at": 1800500000
-                        }
-                    },
-                    "credits": {
-                        "has_credits": true,
-                        "unlimited": false,
-                        "balance": "15.00"
-                    }
-                }))
-            }),
-        )
-        .route(
-            "/codex/responses",
-            post({
-                let state = state.clone();
-                let ref_tok = ref_tok.clone();
-                move |State(_): State<()>, headers: HeaderMap, Json(body): Json<Value>| {
-                    let state = state.clone();
-                    let ref_tok = ref_tok.clone();
-                    async move {
-                        assert_eq!(body["stream"], true);
-                        assert_eq!(body["store"], false);
-                        assert_eq!(
-                            headers
-                                .get("ChatGPT-Account-ID")
-                                .and_then(|v| v.to_str().ok()),
-                            Some("acct-pro-001")
-                        );
-                        let mut attempts = state.responses_attempts.lock().unwrap();
-                        *attempts += 1;
-                        let auth_hdr = headers
-                            .get(header::AUTHORIZATION)
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("");
-                        if *attempts == 1 {
-                            return (
-                                StatusCode::UNAUTHORIZED,
-                                Json(json!({"error":{"message":"expired"}})),
-                            )
-                                .into_response();
-                        }
-                        assert_eq!(auth_hdr, format!("Bearer {ref_tok}"));
-                        state.chatgpt_tiers_seen.lock().unwrap().push(
-                            body.get("service_tier")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned),
-                        );
-                        let sse = concat!(
-                            "event: response.output_text.delta\n",
-                            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello from ChatGPT Pro!\"}\n\n",
-                            "event: response.completed\n",
-                            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello from ChatGPT Pro!\"}]}],\"usage\":{\"input_tokens\":10,\"output_tokens\":5}}}\n\n"
-                        );
-                        (
-                            StatusCode::OK,
-                            [
-                                (header::CONTENT_TYPE, "text/event-stream"),
-                                (header::HeaderName::from_static("x-codex-primary-used-percent"), "23"),
-                                (header::HeaderName::from_static("x-codex-primary-window-minutes"), "300"),
-                            ],
-                            sse,
-                        )
-                            .into_response()
-                    }
-                }
-            }),
-        )
-        .route(
-            "/v1/responses",
-            post({
-                let state = state.clone();
-                move |Json(body): Json<Value>| {
-                    let state = state.clone();
-                    async move {
-                        state.api_tiers_seen.lock().unwrap().push(
-                            body.get("service_tier")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned),
-                        );
-                        Json(json!({
-                            "status": "completed",
-                            "output": [{
-                                "type": "message",
-                                "role": "assistant",
-                                "content": [{"type": "output_text", "text": "Hello from API model!"}]
-                            }],
-                            "usage": {"input_tokens": 5, "output_tokens": 4}
-                        }))
-                    }
-                }
-            }),
-        )
-        .with_state(());
-
-    let mock_server = Server::start(mock_router).await?;
-
-    let temp = tempfile::tempdir()?;
-    let data_dir = temp.path().join("data");
-    let codex_home = temp.path().join("codex-home");
-    std::fs::create_dir_all(&data_dir)?;
-    std::fs::create_dir_all(&codex_home)?;
-
-    // Place a Codex auth.json inside codex_home to verify detection & later import
-    let codex_auth_path = codex_home.join("auth.json");
-    let codex_auth_raw = serde_json::to_string_pretty(&json!({
-        "auth_mode": "chatgpt",
-        "OPENAI_API_KEY": null,
-        "tokens": {
-            "id_token": id_token,
-            "access_token": initial_access,
-            "refresh_token": "rt_codex_file_001",
-            "account_id": "acct-pro-001",
-            "oauth_provenance": {
-                "issuer": mock_server.url,
-                "client_id": "app_EMoamEEZ73f0CkXaXp7hrann"
-            }
-        }
-    }))?;
-    std::fs::write(&codex_auth_path, &codex_auth_raw)?;
-
-    let backend = Backend::start_with_env(
-        &data_dir,
-        &codex_home,
+async fn backend(dir: &tempfile::TempDir, server: &Server) -> Result<Backend> {
+    let home = dir.path().join("external");
+    std::fs::create_dir_all(&home)?;
+    Backend::start_with_env(
+        &dir.path().join("data"),
+        &home,
         &[
-            ("SUBWAKE_TEST_CHATGPT_ISSUER", &mock_server.url),
-            ("SUBWAKE_TEST_CHATGPT_API_BASE", &mock_server.url),
-            ("SUBWAKE_TEST_CHATGPT_CALLBACK_PORT", "0"),
+            ("SUBWAKE_TEST_CHATGPT_ISSUER", &server.url),
+            (
+                "SUBWAKE_TEST_CHATGPT_API_BASE",
+                &format!("{}/v1", server.url),
+            ),
+            ("SUBWAKE_RESPONSES_WS", "true"),
         ],
     )
-    .await?;
+    .await
+}
 
-    // The subscription features remain available after the supervisor migration.
-    let caps = backend.get("/capabilities").await?;
-    assert_eq!(caps["schema_version"], 26);
-    assert!(array(&caps["features"]).contains(&json!("chatgpt_auth")));
-    assert!(array(&caps["features"]).contains(&json!("chatgpt_multi_account")));
-    assert!(array(&caps["features"]).contains(&json!("chatgpt_service_tier")));
-
-    // 2. Initial disconnected status detects Codex auth.json available
-    let status0 = backend.get("/auth/chatgpt").await?;
-    assert_eq!(status0["connected"], false);
-    assert_eq!(status0["codex_import_available"], true);
-
-    // 3. Browser OAuth PKCE flow
-    let start = backend.post("/auth/chatgpt/login/start", json!({})).await?;
-    let auth_url = reqwest::Url::parse(start["authorization_url"].as_str().unwrap())?;
-    let mut state_param = None;
-    let mut redirect_uri = None;
-    let mut challenge_param = None;
-    for (k, v) in auth_url.query_pairs() {
-        if k == "state" {
-            state_param = Some(v.into_owned());
-        } else if k == "redirect_uri" {
-            redirect_uri = Some(v.into_owned());
-        } else if k == "code_challenge" {
-            challenge_param = Some(v.into_owned());
+async fn begin(b: &Backend, s: &Shared, options: Value) -> Result<Map> {
+    let res = b.post("/auth/chatgpt/login/start", options).await?;
+    let mut url = reqwest::Url::parse(res["authorization_url"].as_str().unwrap())?;
+    if url.path() == "/auth/continue" {
+        let local = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?;
+        let resp = local.get(url.clone()).send().await?;
+        assert!(resp.status().is_redirection());
+        assert_eq!(local.get(url).send().await?.status(), StatusCode::NOT_FOUND);
+        url = reqwest::Url::parse(resp.headers()["location"].to_str()?)?;
+    }
+    assert_eq!(url.path(), "/api/accounts/authorize");
+    let params: Map = url.query_pairs().into_owned().collect();
+    assert_eq!(params["resource"], RESOURCE);
+    assert_eq!(params["scope"], SCOPE);
+    assert_eq!(params["response_type"], "code");
+    assert_eq!(params["code_challenge_method"], "S256");
+    assert_eq!(
+        params["redirect_uri"],
+        format!("http://127.0.0.1:{}/auth/callback", res["callback_port"])
+    );
+    assert!(params["ext_agent_host_id"].starts_with("urn:uuid:"));
+    assert!(!params["nonce"].is_empty());
+    let mut s = s.lock().unwrap();
+    if !s.authorize.is_empty() {
+        assert_eq!(
+            s.authorize["ext_agent_host_id"],
+            params["ext_agent_host_id"]
+        );
+        for name in ["nonce", "state", "code_challenge"] {
+            assert_ne!(s.authorize[name], params[name]);
         }
     }
-    *state.expected_challenge.lock().unwrap() = challenge_param;
-    let callback_url = format!(
-        "{}?code=test-auth-code-123&state={}",
-        redirect_uri.unwrap(),
-        state_param.unwrap()
-    );
-    let cb_resp = backend.client.get(&callback_url).send().await?;
-    assert!(cb_resp.status().is_success());
-
-    // 4. Connected status + synced model + quota
-    let status1 = backend.get("/auth/chatgpt").await?;
-    assert_eq!(status1["connected"], true);
-    assert_eq!(status1["account"]["email"], "pro@example.test");
-    assert_eq!(status1["account"]["plan_type"], "pro");
-    assert_eq!(status1["account"]["source"], "oauth");
-    assert_eq!(status1["quota"]["primary"]["used_percent"], 12.0);
-    assert_eq!(status1["quota"]["secondary"]["used_percent"], 34.0);
-    assert_eq!(status1["quota"]["credits"]["balance"], "15.00");
-
-    let models = backend.get("/models").await?;
-    let model_list = array(&models["models"]);
-    assert_eq!(model_list.len(), 1);
-    assert_eq!(model_list[0]["spec"]["model"], "gpt-5.4");
-    assert_eq!(model_list[0]["spec"]["auth"], "chatgpt");
-    let tiers = array(&model_list[0]["spec"]["service_tiers"]);
-    assert_eq!(tiers.len(), 2);
-    assert_eq!(tiers[0]["id"], "priority");
-    assert_eq!(tiers[1]["id"], "ultrafast");
-    let model_id = model_list[0]["id"].as_str().unwrap().to_owned();
-
-    // 5. Run a quick chat turn with service_tier="fast" & task_intensity="deep"
-    //    -> triggers 401 refresh + retry, sends service_tier="priority", captures live header quota
-    let chat = backend
-        .post(
-            "/chats",
-            json!({
-                "mode": "quick",
-                "title": "Pro Test",
-                "settings": {
-                    "model_id": model_id,
-                    "service_tier": "fast",
-                    "task_intensity": "deep"
-                }
-            }),
-        )
-        .await?;
-    assert_eq!(chat["settings"]["service_tier"], "fast");
-    assert_eq!(chat["settings"]["task_intensity"], "deep");
-    let chat_id = chat["id"].as_str().unwrap();
-    let run = backend
-        .post(
-            &format!("/chats/{chat_id}/runs"),
-            json!({
-                "request_id": "req-chatgpt-001",
-                "input": {"text": "hi", "files": []},
-                "model_id": model_id,
-                "effort": "medium"
-            }),
-        )
-        .await?;
-    let run_id = run["id"].as_str().unwrap();
-    let final_run = backend
-        .poll(&format!("/runs/{run_id}"), |r| r["state"] == "succeeded")
-        .await?;
-    assert_eq!(final_run["state"], "succeeded");
-    assert_eq!(*state.refresh_count.lock().unwrap(), 1);
-    assert_eq!(*state.responses_attempts.lock().unwrap(), 2);
-    assert_eq!(
-        *state.chatgpt_tiers_seen.lock().unwrap(),
-        vec![Some("priority".to_owned())]
-    );
-
-    // 5b. Switch to a non-ChatGPT API model on the SAME chat (which still has service_tier="fast")
-    //     -> backend MUST NOT send service_tier to non-ChatGPT API models!
-    let api_model = backend
-        .post(
-            "/models",
-            json!({
-                "spec": {
-                    "name": "Custom API",
-                    "model": "custom-1",
-                    "url": format!("{}/v1", mock_server.url),
-                    "wire": "responses",
-                    "context_tokens": 32768,
-                    "efforts": [],
-                    "image_input": false,
-                    "stream": false
-                },
-                "api_key": "sk-test-api"
-            }),
-        )
-        .await?;
-    let api_model_id = api_model["id"].as_str().unwrap().to_owned();
-    let api_run = backend
-        .post(
-            &format!("/chats/{chat_id}/runs"),
-            json!({
-                "request_id": "req-api-001",
-                "input": {"text": "hi api", "files": []},
-                "model_id": api_model_id
-            }),
-        )
-        .await?;
-    let api_run_id = api_run["id"].as_str().unwrap();
-    let api_final = backend
-        .poll(&format!("/runs/{api_run_id}"), |r| {
-            r["state"] == "succeeded"
+    s.authorize = params.clone();
+    Ok(params)
+}
+async fn callback(b: &Backend, params: &Map, issued: Option<&str>) -> Result<StatusCode> {
+    let mut req = b
+        .client
+        .get(&params["redirect_uri"])
+        .query(&[("code", "fixture-code"), ("state", &params["state"])]);
+    if let Some(client) = issued {
+        req = req.query(&[("client_id", client)]);
+    }
+    let resp = req.send().await?;
+    let status = resp.status();
+    let html = resp.text().await?;
+    assert!(!html.contains("fixture-code") && !html.contains("renew-"));
+    Ok(status)
+}
+async fn send(b: &Backend, model: &str, tier: Option<&str>, success: bool) -> Result<Value> {
+    let chat=b.post("/chats",json!({"mode":"quick","title":"Plan integration","settings":{"model_id":model,"service_tier":tier}})).await?;
+    let run=b.post(&format!("/chats/{}/runs",chat["id"].as_str().unwrap()),
+        json!({"request_id":uuid::Uuid::new_v4().to_string(),"input":{"text":"reply OK","files":[]},"model_id":model,"effort":"medium"})).await?;
+    let finished = b
+        .poll(&format!("/runs/{}", run["id"].as_str().unwrap()), |r| {
+            matches!(
+                r["state"].as_str(),
+                Some("succeeded" | "failed" | "needs_recovery")
+            )
         })
         .await?;
-    assert_eq!(api_final["state"], "succeeded");
-    assert_eq!(*state.api_tiers_seen.lock().unwrap(), vec![None]);
+    assert_eq!(finished["state"] == "succeeded", success, "{finished}");
+    Ok(finished)
+}
 
-    let msgs = backend.get(&format!("/chats/{chat_id}/messages")).await?;
-    let last_msg = array(&msgs["messages"]).last().unwrap().clone();
-    assert_eq!(last_msg["item"]["text"], "Hello from API model!");
-
-    // Header rate-limit update was captured live
-    let status2 = backend.get("/auth/chatgpt").await?;
-    assert_eq!(status2["quota"]["primary"]["used_percent"], 23.0);
-
-    // Managed models accept a display alias, including updates from clients
-    // that omit managed fields. An unchanged sync preserves the capability epoch.
-    let managed_path = format!("/models/{model_id}");
-    let mut edits = model_list[0]["spec"].clone();
+#[tokio::test]
+async fn oauth_claims_reconsent_and_durable_registration() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let s = issuer()?;
+    let server = start(&s).await?;
+    let b = backend(&temp, &server).await?;
+    let p = begin(&b, &s, json!({})).await?;
+    assert_eq!(p["client_id"], "dynamic_agent_client");
+    assert_eq!(p["agent_name_hint"], "Subwake");
+    let mut wrong = p.clone();
+    wrong.insert("state".into(), "unrelated".into());
+    assert_eq!(
+        callback(&b, &wrong, Some("app-a")).await?,
+        StatusCode::BAD_REQUEST
+    );
+    let denied = b
+        .client
+        .get(&p["redirect_uri"])
+        .query(&[("state", &p["state"] as &str), ("error", "access_denied")])
+        .send()
+        .await?;
+    assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+    let p = begin(&b, &s, json!({})).await?;
+    assert_eq!(callback(&b, &p, None).await?, StatusCode::BAD_REQUEST);
+    assert_eq!(s.lock().unwrap().exchanges, 0);
+    s.lock().unwrap().mode = "expired-code";
+    let p = begin(&b, &s, json!({})).await?;
+    assert_eq!(
+        callback(&b, &p, Some("app-a")).await?,
+        StatusCode::BAD_REQUEST
+    );
+    let status = b.get("/auth/chatgpt").await?;
+    let account = &status["accounts"][0]["id"];
+    assert!(account.is_string());
+    b.stop().await?;
+    let b = backend(&temp, &server).await?;
+    let p = begin(&b, &s, json!({"account_id":account})).await?;
+    assert_eq!(p["client_id"], "app-a");
+    assert!(!p.contains_key("agent_name_hint"));
+    assert_eq!(
+        callback(&b, &p, Some("app-other")).await?,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(s.lock().unwrap().exchanges, 1);
+    for mode in ["bad-nonce", "bad-signature"] {
+        s.lock().unwrap().mode = mode;
+        let p = begin(&b, &s, json!({"account_id":account})).await?;
+        assert_eq!(callback(&b, &p, None).await?, StatusCode::BAD_REQUEST);
+        assert_eq!(b.get("/auth/chatgpt").await?["connected"], false);
+    }
+    s.lock().unwrap().mode = "no-consent";
+    let p = begin(&b, &s, json!({"account_id":account})).await?;
+    assert_eq!(callback(&b, &p, None).await?, StatusCode::OK);
+    let state = b.get("/auth/chatgpt").await?;
+    assert_eq!(state["accounts"][0]["status"], "consent");
     assert!(
-        backend
-            .post("/models", json!({"spec": edits}))
+        b.post("/auth/chatgpt/models/sync", json!({}))
             .await
             .is_err()
     );
-    edits.as_object_mut().unwrap().remove("auth");
-    edits.as_object_mut().unwrap().remove("service_tiers");
-    edits["name"] = json!("Local alias");
-    let renamed = backend.put(&managed_path, json!({"spec": edits})).await?;
-    assert_eq!(renamed["spec"]["auth"], "chatgpt");
+    assert!(s.lock().unwrap().calls.is_empty());
+    s.lock().unwrap().mode = "different-subject";
+    let p = begin(&b, &s, json!({"account_id":account,"consent":true})).await?;
+    assert!(p.contains_key("id_token_hint"));
+    assert_eq!(p["prompt"], "consent");
+    assert_eq!(callback(&b, &p, None).await?, StatusCode::BAD_REQUEST);
+    s.lock().unwrap().mode = "ok";
+    let p = begin(&b, &s, json!({"account_id":account,"consent":true})).await?;
+    assert_eq!(callback(&b, &p, None).await?, StatusCode::OK);
+    let state = b.poll("/auth/chatgpt", |v| v["model_count"] == 2).await?;
+    assert_eq!(state["connected"], true);
+    for key in [
+        "id_token",
+        "access_token",
+        "refresh_token",
+        "client_id",
+        "credentials",
+        "access-app",
+        "renew-app",
+        "codex_auth_path",
+        "quota",
+    ] {
+        assert!(!state.to_string().contains(key), "{key}");
+    }
+    let signout = b.delete("/auth/chatgpt").await?;
+    assert_eq!(signout["revoked"], true);
+    assert_eq!(s.lock().unwrap().revocations, 1);
     assert_eq!(
-        renamed["spec"]["service_tiers"],
-        model_list[0]["spec"]["service_tiers"]
+        b.get("/auth/chatgpt").await?["accounts"][0]["status"],
+        "signed_out"
     );
-    let db = sqlx::SqlitePool::connect_with(
-        sqlx::sqlite::SqliteConnectOptions::new().filename(data_dir.join("subwake.sqlite3")),
+    let p = begin(&b, &s, json!({"account_id":account})).await?;
+    assert_eq!(p["client_id"], "app-a");
+    assert!(!p.contains_key("id_token_hint") && !p.contains_key("prompt"));
+    b.post("/auth/chatgpt/login/cancel", json!({})).await?;
+    assert!(s.lock().unwrap().violations.is_empty());
+    b.stop().await
+}
+
+#[tokio::test]
+async fn account_switch_refresh_fast_sse_and_usage_isolation() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let s = issuer()?;
+    let server = start(&s).await?;
+    let b = backend(&temp, &server).await?;
+    // Count only the requested run. The background prompt summary is a separate turn.
+    b.put("/summary-settings", json!({"automatic":false}))
+        .await?;
+    let p = begin(&b, &s, json!({})).await?;
+    assert_eq!(callback(&b, &p, Some("app-a")).await?, StatusCode::OK);
+    let a = b.poll("/auth/chatgpt", |v| v["model_count"] == 2).await?;
+    let a = a["active_account_id"].as_str().unwrap();
+    let models = b.get("/models").await?;
+    let first = &models["models"][0];
+    let id = first["id"].as_str().unwrap();
+    assert_eq!(first["spec"]["model"], "gpt-6.3-astra");
+    assert_eq!(first["spec"]["audio_input"], false);
+    assert_eq!(first["spec"]["video_input"], false);
+    assert_eq!(first["spec"]["service_tiers"][0]["id"], "priority");
+    assert_eq!(first["spec"]["url"], format!("{}/v1", server.url));
+    let p = begin(&b, &s, json!({})).await?;
+    assert_eq!(callback(&b, &p, Some("app-b")).await?, StatusCode::OK);
+    let other = b.poll("/auth/chatgpt", |v| v["model_count"] == 1).await?;
+    assert_eq!(other["accounts"].as_array().unwrap().len(), 2);
+    let other = other["active_account_id"].as_str().unwrap();
+    assert_ne!(a, other);
+    s.lock().unwrap().mode = "blocked";
+    let activate = format!("/auth/chatgpt/accounts/{a}/activate");
+    assert!(b.post(&activate, json!({})).await.is_err());
+    assert_eq!(b.get("/auth/chatgpt").await?["active_account_id"], other);
+    s.lock().unwrap().mode = "refresh";
+    b.post(&activate, json!({})).await?;
+    assert_eq!(b.get("/models").await?["models"][0]["id"], id);
+    let finished = send(&b, id, Some("fast"), true).await?;
+    let db = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(temp.path().join("data/subwake.sqlite3"))
+        .read_only(true);
+    let pool = sqlx::SqlitePool::connect_with(db).await?;
+    let event: String =
+        sqlx::query_scalar("SELECT data FROM events WHERE kind='model.completed' AND run_id=?")
+            .bind(finished["id"].as_str().unwrap())
+            .fetch_one(&pool)
+            .await?;
+    let event: Value = serde_json::from_str(&event)?;
+    assert_eq!(
+        event["usage"]["subwake_plan_tier"],
+        json!({"requested":"priority","actual":"default"})
+    );
+    pool.close().await;
+    {
+        let state = s.lock().unwrap();
+        assert_eq!(state.refreshes, 1);
+        let requests: Vec<_> = state.calls.iter().filter(|(_, r)| r.is_object()).collect();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].0, "access-app-a");
+        assert_eq!(requests[1].0, "rotated-app-a");
+        let request = &requests[1].1;
+        assert_eq!(request["service_tier"], "priority");
+        assert_eq!(request["stream"], true);
+        assert_eq!(request["store"], false);
+        assert_eq!(request["model"], "gpt-6.3-astra");
+        assert!(request["input"].is_array());
+        assert!(request.get("prompt_cache_retention").is_none());
+        assert!(
+            request["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["type"] == "namespace")
+        );
+    }
+    for mode in ["limit", "failed"] {
+        s.lock().unwrap().mode = mode;
+        send(&b, id, None, false).await?;
+        let status = b.get("/auth/chatgpt").await?;
+        assert_eq!(status["active_account_id"], a);
+        assert_eq!(status["account"]["limited"], true);
+        let count = s.lock().unwrap().calls.len();
+        assert!(
+            b.post("/auth/chatgpt/models/sync", json!({}))
+                .await
+                .is_err()
+        );
+        assert_eq!(s.lock().unwrap().calls.len(), count);
+        s.lock().unwrap().mode = "ok";
+        b.post(&format!("/auth/chatgpt/accounts/{a}/resume"), json!({}))
+            .await?;
+    }
+    s.lock().unwrap().mode = "partial";
+    send(&b, id, None, false).await?;
+    assert_eq!(b.get("/auth/chatgpt").await?["account"]["limited"], false);
+    b.stop().await?;
+    let b = backend(&temp, &server).await?;
+    assert_eq!(b.get("/auth/chatgpt").await?["active_account_id"], a);
+    let signed_out = b.delete(&format!("/auth/chatgpt/accounts/{a}")).await?;
+    assert_eq!(signed_out["revoked"], true);
+    assert!(
+        !b.get("/auth/chatgpt").await?["connected"]
+            .as_bool()
+            .unwrap()
+    );
+    b.post(
+        &format!("/auth/chatgpt/accounts/{other}/activate"),
+        json!({}),
     )
     .await?;
-    let epoch = || {
-        sqlx::query_scalar::<_, String>("SELECT key_epoch FROM models WHERE id=?")
-            .bind(model_id.as_str())
-            .fetch_one(&db)
-    };
-    let original_epoch = epoch().await?;
-    let refreshed = backend.post("/auth/chatgpt/models/sync", json!({})).await?;
-    assert_eq!(refreshed["models"][0]["spec"]["name"], "Local alias");
-    assert_eq!(epoch().await?, original_epoch);
-    edits["url"] = json!("https://models.example.test/v1");
+    s.lock().unwrap().mode = "expired-grant";
     assert!(
-        backend
-            .put(&managed_path, json!({"spec": edits}))
+        b.post("/auth/chatgpt/models/sync", json!({}))
             .await
             .is_err()
     );
+    let status = b.get("/auth/chatgpt").await?;
+    assert_eq!(status["account"]["status"], "reauthorize");
+    assert_eq!(status["model_count"], 0);
+    assert!(s.lock().unwrap().violations.is_empty());
+    b.stop().await
+}
 
-    let saved_chat = backend
+#[tokio::test]
+async fn plan_http_disconnect_before_visible_text_does_not_replay() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let s = issuer()?;
+    let server = start(&s).await?;
+    let b = backend(&temp, &server).await?;
+    b.put("/summary-settings", json!({"automatic":false})).await?;
+    let p = begin(&b, &s, json!({})).await?;
+    assert_eq!(callback(&b, &p, Some("app-a")).await?, StatusCode::OK);
+    b.poll("/auth/chatgpt", |v| v["model_count"] == 2).await?;
+    let models = b.get("/models").await?;
+    let id = models["models"][0]["id"].as_str().unwrap();
+    for mode in ["cut-on-accept", "cut-after-create", "cut-after-tool"] {
+        let before = {
+            let mut state = s.lock().unwrap();
+            state.mode = mode;
+            state.routes.len()
+        };
+        let run = send(&b, id, None, false).await?;
+        assert_eq!(s.lock().unwrap().routes.len() - before, 1, "{mode}");
+        let error = run["error"].as_str().unwrap_or_default();
+        if mode != "cut-on-accept" {
+            assert!(error.contains("disconnected mid-event"), "{mode}: {run}");
+        }
+        assert!(error.contains("before retrying"), "{mode}: {run}");
+    }
+    assert_eq!(s.lock().unwrap().refreshes, 0);
+    b.stop().await
+}
+
+#[tokio::test]
+async fn plan_denials_do_not_rotate_credentials_and_stream_revocation_stops_usage() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let s = issuer()?;
+    let server = start(&s).await?;
+    let b = backend(&temp, &server).await?;
+    // Count only the requested run. The background prompt summary is a separate turn.
+    b.put("/summary-settings", json!({"automatic":false}))
+        .await?;
+    let p = begin(&b, &s, json!({})).await?;
+    assert_eq!(callback(&b, &p, Some("app-a")).await?, StatusCode::OK);
+    let profile = b.poll("/auth/chatgpt", |v| v["model_count"] == 2).await?;
+    let account = &profile["active_account_id"];
+    let models = b.get("/models").await?;
+    let id = models["models"][0]["id"].as_str().unwrap();
+    for mode in [
+        "unsupported",
+        "invalid-user",
+        "usage-unavailable",
+        "revoked-stream",
+    ] {
+        let before = {
+            let mut state = s.lock().unwrap();
+            state.mode = mode;
+            state.calls.len()
+        };
+        send(&b, id, None, false).await?;
+        let status = b.get("/auth/chatgpt").await?;
+        let state = s.lock().unwrap();
+        assert_eq!(state.refreshes, 0);
+        let attempts = state.calls.len() - before;
+        if mode == "usage-unavailable" {
+            assert_eq!(attempts, 3);
+        } else {
+            assert_eq!(attempts, 1, "{mode}");
+        }
+        assert_eq!(&status["active_account_id"], account);
+        if mode == "revoked-stream" {
+            assert_eq!(status["account"]["status"], "reauthorize");
+            assert_eq!(status["model_count"], 0);
+        } else {
+            assert_eq!(status["account"]["status"], "connected");
+            assert_eq!(status["model_count"], 2);
+        }
+    }
+    assert!(s.lock().unwrap().violations.is_empty());
+    b.stop().await
+}
+
+#[tokio::test]
+async fn plan_local_persistent_replays_namespaced_tools_and_accounts_for_cached_input() -> Result<()>
+{
+    let temp = tempfile::tempdir()?;
+    let s = issuer()?;
+    let server = start(&s).await?;
+    let b = backend(&temp, &server).await?;
+    // Count only the requested run. The background prompt summary is a separate turn.
+    b.put("/summary-settings", json!({"automatic":false}))
+        .await?;
+    let p = begin(&b, &s, json!({})).await?;
+    assert_eq!(callback(&b, &p, Some("app-a")).await?, StatusCode::OK);
+    b.poll("/auth/chatgpt", |v| v["model_count"] == 2).await?;
+    let models = b.get("/models").await?;
+    let first = &models["models"][0];
+    let id = first["id"].as_str().unwrap();
+    assert_eq!(first["spec"]["persistent_mode"], "local");
+    assert!(
+        first["spec"]["efforts"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("persistent"))
+    );
+    s.lock().unwrap().mode = "tool";
+    let chat=b.post("/chats",json!({"mode":"quick","title":"Tool replay","settings":{"model_id":id,"effort":"persistent"}})).await?;
+    let run=b.post(&format!("/chats/{}/runs",chat["id"].as_str().unwrap()),json!({
+        "request_id":"plan-local-tool","input":{"text":"Tell me the current time."},"effort":"persistent",
+    })).await?;
+    let run_id = run["id"].as_str().unwrap();
+    let finished = b
+        .poll(&format!("/runs/{run_id}"), |r| {
+            matches!(
+                r["state"].as_str(),
+                Some("succeeded" | "failed" | "needs_recovery")
+            )
+        })
+        .await?;
+    assert_eq!(finished["state"], "succeeded", "{finished}");
+    {
+        let state = s.lock().unwrap();
+        let sent = state
+            .calls
+            .iter()
+            .map(|(_, body)| body)
+            .filter(|b| b.is_object())
+            .collect::<Vec<_>>();
+        assert_eq!(sent.len(), 2);
+        for body in &sent {
+            assert_eq!(body["store"], false);
+            assert_eq!(body["stream"], true);
+            assert!(body["previous_response_id"].is_null());
+            assert!(body["prompt_cache_retention"].is_null());
+            assert!(body["reasoning"]["experimental"].is_null());
+            assert_ne!(body["reasoning"]["effort"], "persistent");
+            assert_ne!(body["reasoning"]["effort"], "disabled");
+            let ns = body["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["type"] == "namespace" && t["name"] == "subwake")
+                .unwrap();
+            for name in ["sleep", "current_time", "update_up_next"] {
+                assert!(
+                    ns["tools"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|t| t["name"] == name),
+                    "Missing {name}"
+                );
+            }
+        }
+        assert!(sent[0]["prompt_cache_key"].is_string());
+        assert_eq!(sent[0]["prompt_cache_key"], sent[1]["prompt_cache_key"]);
+        let items = sent[1]["input"].as_array().unwrap();
+        assert!(items.iter().any(|v| v["type"] == "function_call"
+            && v["call_id"] == "plan-time"
+            && v["namespace"] == "subwake"));
+        let result = items
+            .iter()
+            .find(|v| v["type"] == "function_call_output" && v["call_id"] == "plan-time")
+            .unwrap();
+        assert!(
+            !result["output"]
+                .to_string()
+                .to_lowercase()
+                .contains("unknown tool")
+        );
+    }
+    let db = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(temp.path().join("data/subwake.sqlite3"))
+        .read_only(true);
+    let pool = sqlx::SqlitePool::connect_with(db).await?;
+    let counters: String = sqlx::query_scalar("SELECT counters FROM run_usage WHERE run_id=?")
+        .bind(run_id)
+        .fetch_one(&pool)
+        .await?;
+    let counters: Value = serde_json::from_str(&counters)?;
+    assert_eq!(counters["totals"]["requests"], 2);
+    assert_eq!(counters["totals"]["measured_input"], 8192);
+    assert_eq!(counters["totals"]["cached"], 2048);
+    pool.close().await;
+    b.stop().await
+}
+
+#[tokio::test]
+async fn concurrent_sync_rotates_once_and_failed_revocation_still_signs_out_locally() -> Result<()>
+{
+    let temp = tempfile::tempdir()?;
+    let s = issuer()?;
+    let server = start(&s).await?;
+    let b = backend(&temp, &server).await?;
+    let p = begin(&b, &s, json!({})).await?;
+    assert_eq!(callback(&b, &p, Some("app-a")).await?, StatusCode::OK);
+    let status = b.poll("/auth/chatgpt", |v| v["model_count"] == 2).await?;
+    let id = status["active_account_id"].as_str().unwrap();
+    s.lock().unwrap().mode = "refresh-models";
+    let (a, c) = tokio::join!(
+        b.post("/auth/chatgpt/models/sync", json!({})),
+        b.post("/auth/chatgpt/models/sync", json!({}))
+    );
+    a?;
+    c?;
+    assert_eq!(s.lock().unwrap().refreshes, 1);
+    s.lock().unwrap().mode = "revoke-unavailable";
+    let result = b.delete("/auth/chatgpt").await?;
+    assert_eq!(result["revoked"], false);
+    assert_eq!(s.lock().unwrap().revocations, 3);
+    assert_eq!(b.get("/auth/chatgpt").await?["connected"], false);
+    assert!(
+        b.get("/models").await?["models"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        b.post("/auth/chatgpt/models/sync", json!({}))
+            .await
+            .is_err()
+    );
+    b.stop().await?;
+    let b = backend(&temp, &server).await?;
+    let status = b.get("/auth/chatgpt").await?;
+    assert_eq!(status["accounts"][0]["status"], "signed_out");
+    let p = begin(&b, &s, json!({"account_id":id})).await?;
+    assert_eq!(p["client_id"], "app-a");
+    assert!(!p.contains_key("id_token_hint"));
+    b.stop().await
+}
+
+#[tokio::test]
+async fn legacy_profiles_require_a_new_grant_and_restore_bindings_by_slug() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let s = issuer()?;
+    let server = start(&s).await?;
+    let b = backend(&temp, &server).await?;
+    let custom = b
+        .post(
+            "/models",
+            json!({"spec":{"name":"Keep my API","model":"custom-api","wire":"responses",
+        "url":format!("{}/v1",server.url),"context_tokens":128000}}),
+        )
+        .await?;
+    let api_id = custom["id"].as_str().unwrap();
+    let chat = b
         .post(
             "/chats",
-            json!({"settings":{"model_id":model_id,"service_tier":"priority"}}),
+            json!({"mode":"quick","title":"Preserved chat","settings":{"model_id":api_id}}),
         )
         .await?;
-    backend
-        .put(
-            "/summary-settings",
-            json!({"model_id": model_id,"automatic":false}),
-        )
+    let chat_id = chat["id"].as_str().unwrap();
+    b.stop().await?;
+    let db = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(temp.path().join("data/subwake.sqlite3"));
+    let pool = sqlx::SqlitePool::connect_with(db).await?;
+    // Synthetic pre-migration rows. The legacy placeholder is intentionally
+    // not decryptable and must never be used by the new provider.
+    sqlx::query("DELETE FROM preferences WHERE key='chatgpt_plan_v1'")
+        .execute(&pool)
         .await?;
-    changes_catalog.store(true, std::sync::atomic::Ordering::SeqCst);
-    backend.post("/auth/chatgpt/models/sync", json!({})).await?;
-    let chat_path = format!("/chats/{}", saved_chat["id"].as_str().unwrap());
-    let retained = backend.get(&chat_path).await?;
-    assert_eq!(retained["settings"]["model_id"], model_id);
-    assert_eq!(retained["settings"]["service_tier"], "priority");
-    assert_eq!(backend.get("/summary-settings").await?["model_id"], model_id);
-    assert!(array(&backend.get("/models").await?["models"]).iter().all(|m| m["id"] != model_id));
-    changes_catalog.store(false, std::sync::atomic::Ordering::SeqCst);
-    let restored = backend.post("/auth/chatgpt/models/sync", json!({})).await?;
-    assert_eq!(restored["models"][0]["id"], model_id);
-    assert_eq!(restored["models"][0]["spec"]["name"], "Local alias");
-    assert_eq!(epoch().await?, original_epoch);
-    db.close().await;
-
-    // 6. Disconnect removes account & ChatGPT models (leaves custom API model intact)
-    backend.delete("/auth/chatgpt").await?;
-    let status3 = backend.get("/auth/chatgpt").await?;
-    assert_eq!(status3["connected"], false);
-    assert!(backend.get(&chat_path).await?["settings"]["model_id"].is_null());
-    assert!(backend.get("/summary-settings").await?["model_id"].is_null());
-    assert_eq!(array(&backend.get("/models").await?["models"]).len(), 1);
-
-    // 7. One-click Codex import restores account, models, and quota without modifying Codex auth.json
-    let imported = backend
-        .post("/auth/chatgpt/import-codex", json!({}))
+    sqlx::query("INSERT INTO chatgpt_accounts(id,account_id,email,plan_type,source,tokens,expires_at,created_at,updated_at,is_active)
+        VALUES('legacy','former','qa@example.invalid','Plus','codex_import',X'00',0,1,1,1)").execute(&pool).await?;
+    sqlx::query("UPDATE models SET created_at=2 WHERE id=?")
+        .bind(api_id)
+        .execute(&pool)
         .await?;
-    assert_eq!(imported["account"]["email"], "pro@example.test");
-    assert_eq!(imported["account"]["source"], "codex_import");
-    assert_eq!(imported["models_synced"], 1);
-    assert_eq!(imported["quota"]["primary"]["used_percent"], 12.0);
-    assert_eq!(std::fs::read_to_string(&codex_auth_path)?, codex_auth_raw);
-
-    // 8. Importing a second custom auth.json ADDS a second account instead of overwriting the first
-    let second_access = fake_jwt(json!({
-        "iss": "https://auth.openai.com",
-        "sub": "user-456",
-        "exp": now_secs + 3600,
-        "https://api.openai.com/auth": {
-            "chatgpt_account_id": "acct-plus-002",
-            "chatgpt_plan_type": "plus",
-            "chatgpt_user_id": "user-456"
-        },
-        "https://api.openai.com/profile": {
-            "email": "plus@example.test"
-        }
-    }));
-    let second_id_token = fake_jwt(json!({
-        "iss": "https://auth.openai.com",
-        "sub": "user-456",
-        "email": "plus@example.test",
-        "https://api.openai.com/auth": {
-            "chatgpt_account_id": "acct-plus-002",
-            "chatgpt_plan_type": "plus",
-            "chatgpt_user_id": "user-456"
-        }
-    }));
-    let second_auth_path = temp.path().join("second-auth.json");
-    std::fs::write(
-        &second_auth_path,
-        serde_json::to_string_pretty(&json!({
-            "auth_mode": "chatgpt",
-            "tokens": {
-                "id_token": second_id_token,
-                "access_token": second_access,
-                "refresh_token": "rt_second_002",
-                "account_id": "acct-plus-002",
-                "oauth_provenance": {
-                    "issuer": mock_server.url,
-                    "client_id": "app_EMoamEEZ73f0CkXaXp7hrann"
-                }
-            }
-        }))?,
-    )?;
-    let imported2 = backend
-        .post(
-            "/auth/chatgpt/import-codex",
-            json!({"path": second_auth_path, "sync_models": false}),
-        )
-        .await?;
-    assert_eq!(imported2["account"]["email"], "plus@example.test");
-    assert_eq!(imported2["updated_existing"], false);
-    assert_eq!(imported2["account_count"], 2);
-    assert_eq!(imported2["quota"]["primary"]["used_percent"], 27.0);
-
-    let multi = backend.get("/auth/chatgpt").await?;
-    assert_eq!(multi["connected"], true);
-    assert_eq!(multi["account"]["email"], "plus@example.test");
-    let acc_list = array(&multi["accounts"]);
-    assert_eq!(acc_list.len(), 2);
-    let first_row_id = acc_list
-        .iter()
-        .find(|a| a["email"] == "pro@example.test")
-        .unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-    let second_row_id = acc_list
-        .iter()
-        .find(|a| a["email"] == "plus@example.test")
-        .unwrap()["id"]
-        .as_str()
-        .unwrap()
-        .to_owned();
-
-    // Switch back to the first account
-    let activated = backend
-        .post(
-            &format!("/auth/chatgpt/accounts/{first_row_id}/activate"),
-            json!({}),
-        )
-        .await?;
-    assert_eq!(activated["active_account_id"], first_row_id);
-    let after_switch = backend.get("/auth/chatgpt").await?;
-    assert_eq!(after_switch["account"]["email"], "pro@example.test");
-    assert_eq!(array(&after_switch["accounts"]).len(), 2);
-
-    // Removing the active account automatically promotes the remaining second account
-    let removed = backend
-        .delete(&format!("/auth/chatgpt/accounts/{first_row_id}"))
-        .await?;
-    assert_eq!(removed["connected"], true);
-    assert_eq!(removed["active_account_id"], second_row_id);
-    let after_remove = backend.get("/auth/chatgpt").await?;
-    assert_eq!(after_remove["account"]["email"], "plus@example.test");
-    assert_eq!(array(&after_remove["accounts"]).len(), 1);
-
-    // The desktop's additional file picker must leave the selected profile
-    // (and its published model catalog) alone, including duplicate imports.
-    let active_catalog = backend.get("/models").await?;
-    for existing in [false, true] {
-        let kept = backend
-            .post(
-                "/auth/chatgpt/import-codex",
-                json!({"keep_active": true, "sync_models": true}),
-            )
+    for (key, slug, ts) in [("old-a", "other", 1i64), ("old-b", "gpt-6.3-astra", 3)] {
+        let spec = json!({"model":slug,"name":"Legacy","wire":"responses","auth":"chatgpt",
+            "url":"https://previous.invalid/v1","context_tokens":100000,
+            "context_policy":{"default_tokens":272000,"max_tokens":272000,"effective_percent":95,
+                "selection":{"mode":"custom","tokens":100000}}});
+        sqlx::query("INSERT INTO models(id,spec,key_epoch,created_at) VALUES(?,?,'old',?)")
+            .bind(key)
+            .bind(spec.to_string())
+            .bind(ts)
+            .execute(&pool)
             .await?;
-        assert_eq!(kept["account"]["is_active"], false);
-        assert_eq!(kept["updated_existing"], existing);
-        assert_eq!(kept["models_synced"], 0);
-        assert_eq!(kept["quota"]["primary"]["used_percent"], 12.0);
-        let status = backend.get("/auth/chatgpt").await?;
-        assert_eq!(status["active_account_id"], second_row_id);
-        assert_eq!(status["quota"]["primary"]["used_percent"], 27.0);
-        assert_eq!(array(&status["accounts"]).len(), 2);
-        assert_eq!(backend.get("/models").await?["models"], active_catalog["models"]);
     }
-    let refreshed = backend
-        .post(
-            "/auth/chatgpt/import-codex",
-            json!({"keep_active":true, "path":second_auth_path, "sync_models":false}),
+    sqlx::query("INSERT OR REPLACE INTO preferences(key,value) VALUES('default_model_id','old-b'),('subscription_model_name:old-b','Custom Astra name')").execute(&pool).await?;
+    sqlx::query("UPDATE chats SET settings=json_set(settings,'$.model_id','old-b') WHERE id=?")
+        .bind(chat_id)
+        .execute(&pool)
+        .await?;
+    pool.close().await;
+    let b = backend(&temp, &server).await?;
+    let status = b.get("/auth/chatgpt").await?;
+    assert_eq!(status["connected"], false);
+    assert_eq!(status["accounts"][0]["status"], "legacy");
+    let available = b.get("/models").await?;
+    assert_eq!(available["models"], json!([custom]));
+    assert_eq!(b.get("/state").await?["default_model_id"], "old-b");
+    assert!(
+        b.post("/auth/chatgpt/models/sync", json!({}))
+            .await
+            .is_err()
+    );
+    assert!(s.lock().unwrap().calls.is_empty());
+    let p = begin(&b, &s, json!({"account_id":"legacy"})).await?;
+    assert_eq!(p["client_id"], "dynamic_agent_client");
+    assert!(!p.contains_key("id_token_hint"));
+    assert_eq!(callback(&b, &p, Some("app-a")).await?, StatusCode::OK);
+    let active = b.poll("/auth/chatgpt", |v| v["model_count"] == 2).await?;
+    assert_eq!(active["active_account_id"], "legacy");
+    assert_eq!(active["accounts"].as_array().unwrap().len(), 1);
+    let catalog = b.get("/models").await?;
+    let models = catalog["models"].as_array().unwrap();
+    assert_eq!(
+        models
+            .iter()
+            .map(|m| m["id"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["old-b", api_id, "old-a"]
+    );
+    assert_eq!(models[1], custom);
+    assert_eq!(models[0]["spec"]["name"], "Custom Astra name");
+    assert_eq!(models[0]["spec"]["context_tokens"], 100000);
+    let state = b.get("/state").await?;
+    assert_eq!(state["default_model_id"], "old-b");
+    let chat = state["chats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|v| v["id"] == chat_id)
+        .unwrap();
+    assert_eq!(chat["settings"]["model_id"], "old-b");
+    b.stop().await?;
+    let b = backend(&temp, &server).await?;
+    assert_eq!(
+        b.get("/auth/chatgpt").await?["accounts"][0]["status"],
+        "connected"
+    );
+    assert_eq!(b.get("/models").await?["models"], catalog["models"]);
+    b.stop().await
+}
+
+fn installed_fixture(root: &std::path::Path, enabled: bool) -> Result<std::path::PathBuf> {
+    let folder = root.join("backend");
+    let data = root.join("data");
+    std::fs::create_dir_all(&folder)?;
+    std::fs::create_dir_all(&data)?;
+    let exe = folder.join("subwake-backend.exe");
+    if !exe.exists() {
+        std::fs::copy(env!("CARGO_BIN_EXE_subwake-backend"), &exe)?;
+    }
+    let mut cfg = json!({"app":"Subwake","install_dir":root,"data_dir":data,"configured_at":10});
+    if enabled {
+        cfg["codex_consent"] = json!("codex-compat-v1");
+        cfg["codex_consent_at"] = json!(10);
+    }
+    std::fs::write(root.join("install-config.json"), cfg.to_string())?;
+    Ok(exe)
+}
+
+#[tokio::test]
+async fn plan_routing_follows_installer_without_changing_login_or_history() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let s = issuer()?;
+    let server = start(&s).await?;
+    let home = dir.path().join("external");
+    std::fs::create_dir_all(&home)?;
+    let mut chat = String::new();
+    let mut previous = None;
+    for (i, enabled) in [false, true, true, false].into_iter().enumerate() {
+        let exe = installed_fixture(dir.path(), enabled)?;
+        let b = Backend::start_binary(
+            &exe,
+            &dir.path().join("data"),
+            &home,
+            &[
+                ("SUBWAKE_TEST_CHATGPT_ISSUER", &server.url),
+                (
+                    "SUBWAKE_TEST_CHATGPT_API_BASE",
+                    &format!("{}/v1", server.url),
+                ),
+                ("SUBWAKE_RESPONSES_WS", "false"),
+            ],
+            2,
         )
         .await?;
-    assert_eq!(refreshed["updated_existing"], true);
-    assert_eq!(refreshed["account"]["is_active"], true);
-    let status = backend.get("/auth/chatgpt").await?;
-    assert_ne!(status["active_account_id"], second_row_id);
-    assert_eq!(status["active_account_id"], refreshed["account"]["id"]);
-    assert_eq!(array(&status["accounts"]).len(), 2);
-
-    backend.stop().await?;
+        assert_eq!(
+            b.get("/auth/chatgpt").await?["codex_compatibility"],
+            enabled
+        );
+        if i == 0 {
+            b.put("/summary-settings", json!({"automatic":false}))
+                .await?;
+            let p = begin(&b, &s, json!({})).await?;
+            assert_eq!(callback(&b, &p, Some("app-a")).await?, StatusCode::OK);
+            b.poll("/auth/chatgpt", |v| v["model_count"] == 2).await?;
+            let models = b.get("/models").await?;
+            let id = models["models"][0]["id"].as_str().unwrap();
+            chat = b
+                .post(
+                    "/chats",
+                    json!({"mode":"quick","title":"routing","settings":{"model_id":id}}),
+                )
+                .await?["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+        }
+        let run=b.post(&format!("/chats/{chat}/runs"),json!({
+            "request_id":format!("routing-{i}"),"input":{"text":format!("routing test {i}")},"effort":"medium"
+        })).await?;
+        let done = b
+            .poll(&format!("/runs/{}", run["id"].as_str().unwrap()), |v| {
+                matches!(v["state"].as_str(), Some("succeeded" | "failed"))
+            })
+            .await?;
+        assert_eq!(done["state"], "succeeded");
+        {
+            let st = s.lock().unwrap();
+            let (auth, body) = st.calls.iter().rev().find(|(_, b)| b.is_object()).unwrap();
+            assert_eq!(auth, "access-app-a");
+            let key = body["prompt_cache_key"].as_str().unwrap().to_owned();
+            let route = st.routes.last().unwrap();
+            if enabled {
+                uuid::Uuid::parse_str(&key)?;
+                assert_ne!(key, chat);
+                assert_eq!(route, &(key.clone(), key.clone(), key.clone()));
+                if let Some(ref old) = previous {
+                    assert_eq!(old, &key);
+                }
+                previous = Some(key);
+            } else {
+                assert_eq!(key, chat);
+                assert_eq!(route, &Default::default());
+            }
+            assert!(body["input"].to_string().contains("routing test 0"));
+        }
+        b.stop().await?;
+    }
     Ok(())
+}
+
+// Loopback-only public Responses WebSocket. Exercise the real HTTP upgrade,
+// bearer, per-chat pool and error handling through separate UI runs.
+#[tokio::test]
+async fn plan_ws_reuses_across_runs_rebuilds_rejected_prefix_and_stops_on_limit() -> Result<()> {
+    exercise_plan_ws(false).await?;
+    exercise_plan_ws(true).await
+}
+
+async fn exercise_plan_ws(enabled: bool) -> Result<()> {
+    use base64::engine::general_purpose::STANDARD;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+    };
+    async fn receive(stream: &mut TcpStream) -> Result<Value> {
+        assert_eq!(stream.read_u8().await?, 0x81);
+        let n = stream.read_u8().await?;
+        ensure!(n & 128 != 0, "client masking");
+        let len = match n & 127 {
+            126 => u64::from(stream.read_u16().await?),
+            127 => stream.read_u64().await?,
+            short => u64::from(short),
+        };
+        ensure!(len < 1024 * 1024);
+        let mut mask = [0; 4];
+        stream.read_exact(&mut mask).await?;
+        let mut data = vec![0; len as usize];
+        stream.read_exact(&mut data).await?;
+        for (i, byte) in data.iter_mut().enumerate() {
+            *byte ^= mask[i % 4];
+        }
+        let v: Value = serde_json::from_slice(&data)?;
+        assert_eq!(v["type"], "response.create");
+        assert_eq!(v["store"], false);
+        assert!(v.get("stream").is_none());
+        assert_eq!(v["model"], "gpt-6.3-astra");
+        Ok(v)
+    }
+    async fn deliver(stream: &mut TcpStream, frame: Value) -> Result<()> {
+        let data = serde_json::to_vec(&frame)?;
+        ensure!(data.len() < 65536);
+        stream.write_all(&[0x81, 126]).await?;
+        stream.write_u16(data.len() as u16).await?;
+        stream.write_all(&data).await?;
+        Ok(())
+    }
+    let temp = tempfile::tempdir()?;
+    let state = issuer()?;
+    let server = start(&state).await?;
+    let api = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}/v1", api.local_addr()?);
+    let ws = tokio::spawn(async move {
+        let (mut conn, handshake) = loop {
+            let (mut socket, _) = api.accept().await?;
+            let mut header = vec![];
+            while !header.ends_with(b"\r\n\r\n") {
+                ensure!(header.len() < 16384);
+                header.push(socket.read_u8().await?);
+            }
+            let raw = String::from_utf8(header)?;
+            let h = raw.to_ascii_lowercase();
+            ensure!(h.contains("authorization: bearer access-app-a\r\n"));
+            if h.starts_with("get /v1/models ") {
+                let body=json!({"models":[{"slug":"gpt-6.3-astra","context_window":272000,
+                    "visibility":"list","input_modalities":["text"],"supported_reasoning_levels":["medium"]}]}).to_string();
+                socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await?;
+                continue;
+            }
+            ensure!(h.starts_with("get /v1/responses ") && h.contains("upgrade: websocket"));
+            ensure!(!h.contains("openai-beta:"));
+            let key = raw
+                .lines()
+                .filter_map(|l| l.split_once(':'))
+                .find(|(k, _)| k.eq_ignore_ascii_case("sec-websocket-key"))
+                .unwrap()
+                .1
+                .trim();
+            let challenge = format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+            let accept = STANDARD.encode(ring::digest::digest(
+                &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
+                challenge.as_bytes(),
+            ));
+            socket.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").as_bytes()).await?;
+            break (socket, h);
+        };
+        let ok = |id: &str| {
+            json!({"type":"response.completed","response":{"id":id,"status":"completed","service_tier":"default",
+            "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}],
+            "usage":{"input_tokens":12288,"output_tokens":1,"input_tokens_details":{"cached_tokens":0,"cache_write_tokens":0}}}})
+        };
+        let first = receive(&mut conn).await?;
+        let session = first["prompt_cache_key"].as_str().unwrap();
+        for field in ["session-id", "thread-id", "x-client-request-id"] {
+            if enabled {
+                assert!(handshake.contains(&format!("\r\n{field}: {session}\r\n")));
+            } else {
+                assert!(!handshake.contains(&format!("\r\n{field}:")));
+            }
+        }
+        assert!(first.get("previous_response_id").is_none());
+        let count = first["input"].as_array().unwrap().len();
+        assert!(count >= 2);
+        deliver(&mut conn, ok("resp_first")).await?;
+        let next = receive(&mut conn).await?;
+        assert_eq!(next["previous_response_id"], "resp_first");
+        assert_eq!(next["input"].as_array().unwrap().len(), 1);
+        deliver(&mut conn,json!({"type":"error","status":400,"error":{"type":"invalid_request_error","code":"previous_response_not_found","message":"Mock reference expired"}})).await?;
+        let replay = receive(&mut conn).await?;
+        assert!(replay.get("previous_response_id").is_none());
+        assert_eq!(replay["input"].as_array().unwrap().len(), count + 2);
+        deliver(&mut conn, ok("resp_second")).await?;
+        let last = receive(&mut conn).await?;
+        assert_eq!(last["previous_response_id"], "resp_second");
+        deliver(&mut conn,json!({"type":"error","status":429,"error":{"type":"rate_limit_error","code":"subscription_sharing_usage_limit_exceeded","message":"Mock plan limit"}})).await?;
+        // The client must close the socket and not start another HTTP or WS request.
+        assert!(conn.read_u8().await.is_err());
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(500), api.accept())
+                .await
+                .is_err()
+        );
+        Ok::<_, anyhow::Error>(())
+    });
+    let home = temp.path().join("external");
+    std::fs::create_dir_all(&home)?;
+    let exe = installed_fixture(temp.path(), enabled)?;
+    let b = Backend::start_binary(
+        &exe,
+        &temp.path().join("data"),
+        &home,
+        &[
+            ("SUBWAKE_TEST_CHATGPT_ISSUER", &server.url),
+            ("SUBWAKE_TEST_CHATGPT_API_BASE", &url),
+            ("SUBWAKE_RESPONSES_WS", "true"),
+        ],
+        3,
+    )
+    .await?;
+    b.put("/summary-settings", json!({"automatic":false}))
+        .await?;
+    let p = begin(&b, &state, json!({})).await?;
+    assert_eq!(callback(&b, &p, Some("app-a")).await?, StatusCode::OK);
+    b.poll("/auth/chatgpt", |v| v["model_count"] == 1).await?;
+    let models = b.get("/models").await?;
+    let id = models["models"][0]["id"].as_str().unwrap();
+    let chat = b
+        .post(
+            "/chats",
+            json!({"mode":"quick","title":"Plan WS","settings":{"model_id":id}}),
+        )
+        .await?;
+    for i in 0..3 {
+        let run=b.post(&format!("/chats/{}/runs",chat["id"].as_str().unwrap()),json!({
+            "request_id":format!("plan-turn-{i}"),"input":{"text":format!("OK turn {i}"),"files":[]},"model_id":id,"effort":"medium"
+        })).await?;
+        let finished = b
+            .poll(&format!("/runs/{}", run["id"].as_str().unwrap()), |r| {
+                matches!(
+                    r["state"].as_str(),
+                    Some("succeeded" | "failed" | "needs_recovery")
+                )
+            })
+            .await?;
+        assert_eq!(finished["state"] == "succeeded", i < 2, "{finished}");
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(5), ws).await???;
+    let info = b.get("/auth/chatgpt").await?;
+    assert_eq!(info["accounts"][0]["limited"], true);
+    assert_eq!(state.lock().unwrap().refreshes, 0);
+    b.stop().await
 }

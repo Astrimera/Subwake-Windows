@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useI18n } from "../../i18n";
 import { modelLabel } from "../../lib/modelSelection";
+import { activeModal } from "../../lib/dialogFocus";
 import { desktopBridge, makeRequestId } from "../../lib/ipc";
 import { awaitingWorkReceipt, submitWorkRequest } from "../../lib/workRequests";
 import { nextWorkCalendar, workPlanIssue, workScheduleLabel, zoneName } from "../../lib/workSchedule";
@@ -978,7 +979,7 @@ export function WorkPanel({
     if (!active || !isPage || !scope || !showFilter) return;
     const find = (event: KeyboardEvent) => {
       if (!(event.metaKey || event.ctrlKey) || event.shiftKey || event.altKey || event.key.toLowerCase() !== "f"
-          || event.isComposing || event.defaultPrevented || document.querySelector("dialog[open]")) return;
+          || event.isComposing || event.defaultPrevented || activeModal()) return;
       const field = inputRef.current;
       if (!field || !field.getClientRects().length || field.closest("[inert]")) return;
       event.preventDefault();

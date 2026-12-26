@@ -6,8 +6,8 @@
 //! the box with zero additional crate dependencies.
 
 use super::{
-    DELTA_FLUSH_BYTES, DELTA_FLUSH_INTERVAL, MODEL_IDLE_TIMEOUT, Prompt, RegistryReply, Reply, chatgpt,
-    chatgpt_affinity, responses, validate_reply,
+    DELTA_FLUSH_BYTES, DELTA_FLUSH_INTERVAL, MODEL_FIRST_RESPONSE_TIMEOUT, MODEL_IDLE_TIMEOUT,
+    Prompt, RegistryReply, Reply, responses, uncertain_response, validate_reply,
 };
 use crate::error::{Fault, Result};
 use super::encoded::{Encoded, Prefix};
@@ -21,12 +21,14 @@ use std::future::Future;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::sync::oneshot;
 use uuid::Uuid;
 
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 const OPENAI_BETA_WS: &str = "responses_websockets=2026-02-06";
 const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const POOL_IDLE_TTL: Duration = Duration::from_secs(90);
+const PLAN_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
 const POOL_MAX_CONNS: usize = 16;
 const UNSUPPORTED_COOLDOWN: Duration = Duration::from_secs(5 * 60);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
@@ -37,10 +39,99 @@ struct PoolKey {
     binding: String,
     session_id: String,
     turn_id: String,
+    plan_generation: Option<String>,
+}
+
+// The plan keeps previous_response_id in memory on this exact connection.
+// While the user thinks or a tool runs, service control frames only. Dropping
+// the pool entry (sign-out, proxy change, eviction) also ends the idle task.
+enum IdleSocket<S> {
+    Direct(S),
+    Plan(oneshot::Sender<oneshot::Sender<S>>),
+}
+
+const PLAN_PING_INTERVAL: Duration = Duration::from_secs(20);
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(4);
+
+impl<S: AsyncRead + AsyncWrite + Send + Unpin + 'static> IdleSocket<S> {
+    fn park(stream: S, plan: bool) -> Self {
+        if !plan {
+            return Self::Direct(stream);
+        }
+        let (checkout, demand) = oneshot::channel();
+        tokio::spawn(maintain_plan_socket(stream, demand, PLAN_PING_INTERVAL));
+        Self::Plan(checkout)
+    }
+
+    async fn take(self) -> Option<S> {
+        match self {
+            Self::Direct(stream) => Some(stream),
+            Self::Plan(checkout) => {
+                let (tx, rx) = oneshot::channel();
+                checkout.send(tx).ok()?;
+                tokio::time::timeout(CONTROL_TIMEOUT, rx).await.ok()?.ok()
+            }
+        }
+    }
+}
+
+async fn maintain_plan_socket<S: AsyncRead + AsyncWrite + Unpin>(
+    mut stream: S,
+    mut demand: oneshot::Receiver<oneshot::Sender<S>>,
+    interval: Duration,
+) {
+    use tokio::time::{Instant, sleep_until, timeout};
+    let expiry = Instant::now() + PLAN_IDLE_TTL;
+    let mut deadline = Instant::now() + interval;
+    let mut awaiting_pong = false;
+    loop {
+        // Only the first byte is raced against checkout. Never surrender a
+        // socket with a partially read control frame to the inference reader.
+        tokio::select! {
+            biased;
+            _ = sleep_until(expiry) => return,
+            _ = sleep_until(deadline) => {
+                if awaiting_pong || write_control(&mut stream, 9, vec![]).await.is_err() {
+                    return;
+                }
+                awaiting_pong = true;
+                deadline = Instant::now() + CONTROL_TIMEOUT;
+            }
+            first = stream.read_u8() => {
+                // Close, unsolicited data, invalid/fragmented control frame:
+                // discard this connection before any more input is submitted.
+                let Ok(op @ (0x89 | 0x8a)) = first else { return };
+                let control = async {
+                    let len = stream.read_u8().await?;
+                    if len > 125 {
+                        return Err(std::io::ErrorKind::InvalidData.into());
+                    }
+                    let mut body = vec![0; usize::from(len)];
+                    stream.read_exact(&mut body).await?;
+                    if op == 0x89 {
+                        write_control(&mut stream, 10, body).await?;
+                    } else if awaiting_pong && body.is_empty() {
+                        awaiting_pong = false;
+                        deadline = Instant::now() + interval;
+                    }
+                    Ok::<_, std::io::Error>(())
+                };
+                if !matches!(timeout(CONTROL_TIMEOUT, control).await, Ok(Ok(()))) {
+                    return;
+                }
+            }
+            tx = &mut demand, if !awaiting_pong => {
+                if let Ok(tx) = tx {
+                    let _ = tx.send(stream);
+                }
+                return;
+            }
+        }
+    }
 }
 
 struct PooledWs {
-    stream: reqwest::Upgraded,
+    stream: IdleSocket<reqwest::Upgraded>,
     last_response_id: Option<String>,
     expected: Prefix,
     last_used: Instant,
@@ -52,7 +143,7 @@ static WS_COOLDOWN: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
 
 /// Outcome of attempting a Responses WebSocket turn.
 pub(super) enum WsAttempt {
-    Completed(Reply, &'static str, usize),
+    Completed(Reply, &'static str, usize, Option<&'static str>),
     /// Handshake or pre-output transport failed cleanly; caller should fall back to HTTP SSE.
     FallbackToHttp {
         reason: String,
@@ -64,6 +155,11 @@ pub(super) enum WsAttempt {
 
 /// Whether WebSocket transport should be attempted for this endpoint.
 pub(super) fn should_use(selected: &RegistryReply, endpoint: &Url) -> bool {
+    if selected.is_chatgpt()
+        && (selected.chatgpt.is_none() || endpoint.as_str() != format!("{}/responses", super::chatgpt::api_base()))
+    {
+        return false;
+    }
     if selected.model.spec.wire != super::registry::Wire::Responses {
         return false;
     }
@@ -76,10 +172,7 @@ pub(super) fn should_use(selected: &RegistryReply, endpoint: &Url) -> bool {
             return !is_in_cooldown(endpoint);
         }
     }
-    if !selected.is_chatgpt() {
-        return false;
-    }
-    !is_in_cooldown(endpoint)
+    selected.is_chatgpt() && !is_in_cooldown(endpoint)
 }
 
 fn endpoint_key(endpoint: &Url) -> String {
@@ -187,19 +280,29 @@ fn reset_ws_http1_client(endpoint: &Url) {
     }
 }
 
+pub(super) fn drop_plan_connections() {
+    if let Some(pool) = WS_POOL.get() {
+        pool.lock().unwrap_or_else(|e| e.into_inner())
+            .retain(|key,_| key.plan_generation.is_none());
+    }
+}
+
+fn keep_connection(key: &PoolKey, conn: &PooledWs) -> bool {
+    let ttl = if key.plan_generation.is_some() { PLAN_IDLE_TTL } else { POOL_IDLE_TTL };
+    conn.last_used.elapsed() < ttl
+}
+
 fn take_pooled(key: &PoolKey) -> Option<PooledWs> {
     let pool = WS_POOL.get_or_init(Default::default);
     let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
-    let now = Instant::now();
-    guard.retain(|_, conn| now.saturating_duration_since(conn.last_used) < POOL_IDLE_TTL);
+    guard.retain(|key, conn| keep_connection(key, conn));
     guard.remove(key)
 }
 
 fn put_pooled(key: PoolKey, conn: PooledWs) {
     let pool = WS_POOL.get_or_init(Default::default);
     let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
-    let now = Instant::now();
-    guard.retain(|_, entry| now.saturating_duration_since(entry.last_used) < POOL_IDLE_TTL);
+    guard.retain(|key, conn| keep_connection(key, conn));
     if guard.len() >= POOL_MAX_CONNS
         && let Some(oldest) = guard
             .iter()
@@ -211,14 +314,28 @@ fn put_pooled(key: PoolKey, conn: PooledWs) {
     guard.insert(key, conn);
 }
 
+enum HandshakeError {
+    Unavailable(String, bool),
+    Rejected(Fault),
+}
+
+use HandshakeError::{Rejected, Unavailable};
+
+async fn check_selection(selected: &RegistryReply) -> Result<()> {
+    if selected.is_chatgpt() {
+        let access = selected.chatgpt.as_ref().ok_or_else(|| Fault::invalid("Sign in with ChatGPT to continue"))?;
+        access.session_store.check_plan_selection(access, &selected.model).await?;
+    }
+    Ok(())
+}
+
 async fn connect_ws(
     endpoint: &Url,
     selected: &RegistryReply,
-    access: Option<&chatgpt::ChatgptAccess>,
-    prompt: &Prompt<'_>,
-) -> std::result::Result<reqwest::Upgraded, (String, bool)> {
+    routing: Option<&super::codex_compat::Session>,
+) -> std::result::Result<reqwest::Upgraded, HandshakeError> {
     let client = ws_http1_client(endpoint)
-        .map_err(|e| (e.message, false))?;
+        .map_err(|e| Unavailable(e.message, false))?;
     let key_bytes = *Uuid::new_v4().as_bytes();
     let ws_key = STANDARD.encode(key_bytes);
     let expected_accept = websocket_accept(&ws_key);
@@ -229,48 +346,56 @@ async fn connect_ws(
         .header(header::UPGRADE, "websocket")
         .header(header::CONNECTION, "Upgrade")
         .header("Sec-WebSocket-Key", &ws_key)
-        .header("Sec-WebSocket-Version", "13")
-        .header("OpenAI-Beta", OPENAI_BETA_WS);
+        .header("Sec-WebSocket-Version", "13");
 
-    if let Some(access) = access {
-        req = chatgpt::apply_chatgpt_headers(req, access, false);
-        req = chatgpt_affinity::apply_headers(
-            req,
-            endpoint,
-            access,
-            prompt.cache_key,
-            prompt.turn_id,
-        );
-    } else if let Some(secret) = &selected.secret {
-        req = req.bearer_auth(secret);
+    if selected.is_chatgpt() {
+        if endpoint.as_str() != format!("{}/responses", super::chatgpt::api_base()) {
+            return Err(Rejected(Fault::invalid("Invalid ChatGPT WebSocket endpoint")));
+        }
+        check_selection(selected).await.map_err(Rejected)?;
+        let access = selected.chatgpt.as_ref().ok_or_else(|| Rejected(Fault::invalid("Missing plan access")))?;
+        req = req.bearer_auth(&access.access_token);
+        if let Some(session) = routing {
+            req = req.headers(session.headers());
+        }
+    } else {
+        req = req.header("OpenAI-Beta", OPENAI_BETA_WS);
+        if let Some(secret) = &selected.secret {
+            req = req.bearer_auth(secret);
+        }
     }
 
     let response = match tokio::time::timeout(HANDSHAKE_TIMEOUT, req.send()).await {
         Err(_) => {
             reset_ws_http1_client(endpoint);
-            return Err(("WebSocket handshake timed out".to_owned(), false));
+            return Err(Unavailable("WebSocket handshake timed out".to_owned(), false));
         }
         Ok(Err(e)) => {
             reset_ws_http1_client(endpoint);
-            return Err((format!("WebSocket handshake failed: {e}"), false));
+            return Err(Unavailable(format!("WebSocket handshake failed: {e}"), false));
         }
         Ok(Ok(resp)) => resp,
     };
 
-    if let Some(access) = access {
-        chatgpt_affinity::observe_response(
-            endpoint,
-            access,
-            prompt.cache_key,
-            prompt.turn_id,
-            response.headers(),
-        );
-    }
 
     if response.status() != StatusCode::SWITCHING_PROTOCOLS {
         let code = response.status().as_u16();
         let permanent_unsupported = matches!(code, 400 | 404 | 405 | 415 | 426 | 501);
-        return Err((
+        if selected.is_chatgpt() && (400..500).contains(&code) {
+            let status = response.status();
+            let rid = super::chatgpt::plan::request_id(response.headers());
+            let body = super::read_error_body_snippet(response).await
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok()).unwrap_or(Value::Null);
+            // A rejected upgrade sent no model input. The HTTP path can refresh
+            // an expired token once; never retry quota, policy or revocation errors.
+            let error = super::chatgpt::plan::error_code(&body);
+            if (!permanent_unsupported || error.starts_with("subscription_sharing_"))
+                && !super::chatgpt::plan::should_refresh(status, error)
+            {
+                return Err(Rejected(super::chatgpt::plan_error(status, &body, rid.as_deref())));
+            }
+        }
+        return Err(Unavailable(
             format!("WebSocket upgrade rejected with HTTP {code}"),
             permanent_unsupported,
         ));
@@ -283,25 +408,41 @@ async fn connect_ws(
         .map(str::trim)
         .unwrap_or("");
     if accept != expected_accept {
-        return Err((
+        return Err(Unavailable(
             "WebSocket server returned invalid Sec-WebSocket-Accept".to_owned(),
             true,
         ));
     }
 
+    if let Some(session) = routing {
+        session.remember(response.headers());
+    }
     response
         .upgrade()
         .await
-        .map_err(|e| (format!("WebSocket stream upgrade failed: {e}"), false))
+        .map_err(|e| Unavailable(format!("WebSocket stream upgrade failed: {e}"), false))
+}
+
+fn pool_key_for(selected: &RegistryReply, binding: &str, sid: &str, turn: Option<&str>) -> PoolKey {
+    // A new user message has a new run ID. A plan continuation belongs to the
+    // same chat revision, model binding and active OAuth registration instead.
+    let access = selected.chatgpt.as_ref();
+    PoolKey {
+        account_id: access.map_or_else(|| selected.model.id.clone(), |a| a.row_id.clone()),
+        binding: binding.to_owned(),
+        session_id: sid.to_owned(),
+        turn_id: if access.is_some() { String::new() } else { turn.unwrap_or(sid).to_owned() },
+        plan_generation: access.map(|a| a.generation.clone()),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute<F, Fut, R, RFut>(
     endpoint: &Url,
     selected: &RegistryReply,
-    access: Option<&chatgpt::ChatgptAccess>,
     binding: &str,
     prompt: &Prompt<'_>,
+    routing: Option<&super::codex_compat::Session>,
     request: &Encoded,
     text: &mut F,
     reasoning: &mut R,
@@ -312,29 +453,30 @@ where
     R: FnMut(String) -> RFut,
     RFut: Future<Output = Result<()>>,
 {
-    let pool_key = prompt
-        .cache_key
-        .filter(|s| !s.is_empty())
-        .map(|sid| PoolKey {
-            account_id: access
-                .map(|a| a.account_id.clone())
-                .unwrap_or_else(|| selected.model.id.clone()),
-            binding: binding.to_owned(),
-            session_id: sid.to_owned(),
-            turn_id: prompt.turn_id.unwrap_or(sid).to_owned(),
-        });
+    let plan = selected.is_chatgpt();
+    check_selection(selected).await?;
+    let routed_id = routing.map(|session| session.id());
+    let pool_key = routed_id.as_deref().or(prompt.cache_key).filter(|s| !s.is_empty()).map(|sid| {
+        pool_key_for(selected, binding, sid, prompt.turn_id)
+    });
 
-    let pooled = pool_key.as_ref().and_then(take_pooled);
+    let pooled = match pool_key.as_ref().and_then(take_pooled) {
+        Some(conn) => conn.stream.take().await.map(|stream| {
+            (stream, conn.last_response_id, conn.expected)
+        }),
+        None => None,
+    };
     let reused_connection = pooled.is_some();
     let (mut stream, payload, incremental) = match pooled {
-        Some(conn) => {
-            let previous = conn.last_response_id.as_deref().map(|id| (id, &conn.expected));
+        Some((stream, last_response_id, expected)) => {
+            let previous = last_response_id.as_deref().map(|id| (id, &expected));
             let (payload, inc) = request.create(previous)?;
-            (conn.stream, payload, inc)
+            (stream, payload, inc)
         }
-        None => match connect_ws(endpoint, selected, access, prompt).await {
+        None => match connect_ws(endpoint, selected, routing).await {
             Ok(stream) => (stream, request.create(None)?.0, false),
-            Err((reason, unsupported)) => {
+            Err(Rejected(err)) => return Err(err),
+            Err(Unavailable(reason, unsupported)) => {
                 if unsupported {
                     mark_cooldown(endpoint);
                 }
@@ -347,28 +489,25 @@ where
         },
     };
 
+    check_selection(selected).await?;
     let mut wire_bytes = payload.len();
     let mut retried_stale_socket = false;
-    if let Err(err) = write_ws_frame(&mut stream, 0x1, payload).await {
-        let reason = format!("WebSocket write failed: {err}");
+    if let Err(err) = write_request(&mut stream, payload, plan).await {
+        if !err.is_transient_transport() {
+            return Err(err);
+        }
         if reused_connection {
             // Stale pooled socket: reconnect once cleanly before falling back to HTTP.
-            match connect_ws(endpoint, selected, access, prompt).await {
+            match connect_ws(endpoint, selected, routing).await {
                 Ok(mut fresh) => {
                     let (full_payload, _) = request.create(None)?;
                     wire_bytes = full_payload.len();
                     retried_stale_socket = true;
-                    if let Err(err2) =
-                        write_ws_frame(&mut fresh, 0x1, full_payload).await
-                    {
-                        return Ok(WsAttempt::FallbackToHttp {
-                            reason: format!("WebSocket fresh write failed: {err2}"),
-                            transient_failure: true,
-                        });
-                    }
+                    write_request(&mut fresh, full_payload, plan).await?;
                     stream = fresh;
                 }
-                Err((reason2, unsupported)) => {
+                Err(Rejected(err)) => return Err(err),
+                Err(Unavailable(reason2, unsupported)) => {
                     if unsupported {
                         mark_cooldown(endpoint);
                     }
@@ -380,13 +519,16 @@ where
             }
         } else {
             return Ok(WsAttempt::FallbackToHttp {
-                reason,
+                reason: err.message,
                 transient_failure: true,
             });
         }
     }
 
     let mut events = responses::ResponseEvents::default();
+    let mut actual_tier = None;
+    let mut plan_started = false;
+    let mut plan_completed = false;
     let mut pending_text = String::new();
     let mut pending_reasoning = String::new();
     let mut received_text = 0usize;
@@ -398,56 +540,46 @@ where
 
     loop {
         let progress_deadline = last_progress + MODEL_IDLE_TIMEOUT;
-        let msg = if pending_text.is_empty() && pending_reasoning.is_empty() {
-            tokio::select! {
-                biased;
-                msg = read_ws_message(&mut stream) => msg,
-                _ = tokio::time::sleep_until(progress_deadline) => {
-                    if !emitted_any_text {
-                        return Ok(WsAttempt::FallbackToHttp {
-                            reason: "WebSocket made no semantic progress before its idle deadline".into(),
-                            transient_failure: true,
-                        });
+        let msg = {
+            // read_exact is not cancellation-safe. Keep the same frame reader
+            // alive while flushing UI deltas, including fragmented UTF-8 frames.
+            let next = read_ws_message(&mut stream);
+            tokio::pin!(next);
+            loop {
+                let flush = match (!pending_text.is_empty(), !pending_reasoning.is_empty()) {
+                    (true, true) => last_flush.min(last_reasoning_flush),
+                    (true, false) => last_flush,
+                    (false, true) => last_reasoning_flush,
+                    _ => progress_deadline,
+                } + DELTA_FLUSH_INTERVAL;
+                tokio::select! {
+                    biased;
+                    msg = &mut next => break msg,
+                    _ = tokio::time::sleep_until(progress_deadline) => {
+                        if !plan && !emitted_any_text {
+                            return Ok(WsAttempt::FallbackToHttp {
+                                reason: "WebSocket made no semantic progress before its idle deadline".into(),
+                                transient_failure: true,
+                            });
+                        }
+                        if plan {
+                            return Err(uncertain_response("ChatGPT WebSocket stopped responding"));
+                        }
+                        return Err(Fault::upstream_transport(
+                            "upstream WebSocket made no semantic progress before its idle deadline",
+                        ));
                     }
-                    return Err(Fault::upstream_transport(
-                        "upstream WebSocket made no semantic progress before its idle deadline",
-                    ));
-                }
-            }
-        } else {
-            let next_deadline = match (!pending_text.is_empty(), !pending_reasoning.is_empty()) {
-                (true, true) => {
-                    (last_flush + DELTA_FLUSH_INTERVAL).min(last_reasoning_flush + DELTA_FLUSH_INTERVAL)
-                }
-                (true, false) => last_flush + DELTA_FLUSH_INTERVAL,
-                (false, true) => last_reasoning_flush + DELTA_FLUSH_INTERVAL,
-                (false, false) => unreachable!(),
-            };
-            tokio::select! {
-                biased;
-                msg = read_ws_message(&mut stream) => msg,
-                _ = tokio::time::sleep_until(progress_deadline) => {
-                    if !emitted_any_text {
-                        return Ok(WsAttempt::FallbackToHttp {
-                            reason: "WebSocket made no semantic progress before its idle deadline".into(),
-                            transient_failure: true,
-                        });
+                    _ = tokio::time::sleep_until(flush) => {
+                        if !pending_text.is_empty() && last_flush.elapsed() >= DELTA_FLUSH_INTERVAL {
+                            emitted_any_text = true;
+                            text(std::mem::take(&mut pending_text)).await?;
+                            last_flush = tokio::time::Instant::now();
+                        }
+                        if !pending_reasoning.is_empty() && last_reasoning_flush.elapsed() >= DELTA_FLUSH_INTERVAL {
+                            reasoning(std::mem::take(&mut pending_reasoning)).await?;
+                            last_reasoning_flush = tokio::time::Instant::now();
+                        }
                     }
-                    return Err(Fault::upstream_transport(
-                        "upstream WebSocket made no semantic progress before its idle deadline",
-                    ));
-                }
-                _ = tokio::time::sleep_until(next_deadline) => {
-                    if !pending_text.is_empty() && last_flush.elapsed() >= DELTA_FLUSH_INTERVAL {
-                        emitted_any_text = true;
-                        text(std::mem::take(&mut pending_text)).await?;
-                        last_flush = tokio::time::Instant::now();
-                    }
-                    if !pending_reasoning.is_empty() && last_reasoning_flush.elapsed() >= DELTA_FLUSH_INTERVAL {
-                        reasoning(std::mem::take(&mut pending_reasoning)).await?;
-                        last_reasoning_flush = tokio::time::Instant::now();
-                    }
-                    continue;
                 }
             }
         };
@@ -457,22 +589,30 @@ where
                 saw_any_frame = true;
                 text_frame
             }
+            // A lost acknowledgement cannot tell us whether the plan was
+            // already charged. Only explicit reference rejections can replay.
+            Ok(None) | Err(_) if plan => {
+                return Err(uncertain_response("ChatGPT WebSocket ended before response.completed"));
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
+                return Err(uncertain_response("WebSocket timed out before response.completed"));
+            }
             Ok(None) => {
                 // If a reused pooled WS socket was half-closed by upstream/proxy before returning
                 // even a single frame, reconnect once with the full payload before falling back.
                 if reused_connection && !saw_any_frame && !retried_stale_socket && !emitted_any_text {
                     retried_stale_socket = true;
-                    if let Ok(mut fresh) = connect_ws(endpoint, selected, access, prompt).await {
+                    if let Some(mut fresh) = match connect_ws(endpoint, selected, routing).await {
+                        Ok(fresh) => Some(fresh),
+                        Err(Rejected(err)) => return Err(err),
+                        Err(Unavailable(_, _)) => None,
+                    } {
                         let (full_payload, _) = request.create(None)?;
                         wire_bytes = full_payload.len();
-                        if write_ws_frame(&mut fresh, 0x1, full_payload)
-                            .await
-                            .is_ok()
-                        {
-                            stream = fresh;
-                            last_progress = tokio::time::Instant::now();
-                            continue;
-                        }
+                        write_request(&mut fresh, full_payload, plan).await?;
+                        stream = fresh;
+                        last_progress = tokio::time::Instant::now();
+                        continue;
                     }
                 }
                 if !emitted_any_text && !events.done() {
@@ -486,17 +626,17 @@ where
             Err(err) if err.kind() != std::io::ErrorKind::Other => {
                 if reused_connection && !saw_any_frame && !retried_stale_socket && !emitted_any_text {
                     retried_stale_socket = true;
-                    if let Ok(mut fresh) = connect_ws(endpoint, selected, access, prompt).await {
+                    if let Some(mut fresh) = match connect_ws(endpoint, selected, routing).await {
+                        Ok(fresh) => Some(fresh),
+                        Err(Rejected(err)) => return Err(err),
+                        Err(Unavailable(_, _)) => None,
+                    } {
                         let (full_payload, _) = request.create(None)?;
                         wire_bytes = full_payload.len();
-                        if write_ws_frame(&mut fresh, 0x1, full_payload)
-                            .await
-                            .is_ok()
-                        {
-                            stream = fresh;
-                            last_progress = tokio::time::Instant::now();
-                            continue;
-                        }
+                        write_request(&mut fresh, full_payload, plan).await?;
+                        stream = fresh;
+                        last_progress = tokio::time::Instant::now();
+                        continue;
                     }
                 }
                 if !emitted_any_text {
@@ -523,6 +663,9 @@ where
         let value: Value = match serde_json::from_str(&msg) {
             Ok(v) => v,
             Err(_) => {
+                if plan {
+                    return Err(Fault::upstream("Invalid ChatGPT WebSocket event"));
+                }
                 if !emitted_any_text {
                     return Ok(WsAttempt::FallbackToHttp {
                         reason: "WebSocket returned non-JSON frame".into(),
@@ -533,12 +676,45 @@ where
             }
         };
 
+        if plan {
+            let kind = value["type"].as_str().unwrap_or_default();
+            if let Err(err) = super::chatgpt::plan::inspect_event(&value, None) {
+                let code = super::chatgpt::plan::error_code(&value);
+                if !emitted_any_text && !plan_started && !retried_stale_socket && incremental
+                    && matches!(code, "previous_response_not_found" | "invalid_previous_response_id")
+                {
+                    // The server explicitly rejected the reference. Re-prime
+                    // this same connection once from our full local history.
+                    check_selection(selected).await?;
+                    let (full, _) = request.create(None)?;
+                    retried_stale_socket = true;
+                    wire_bytes += full.len();
+                    write_request(&mut stream, full, plan).await?;
+                    events = responses::ResponseEvents::default();
+                    last_progress = tokio::time::Instant::now();
+                    continue;
+                }
+                if !emitted_any_text && !plan_started
+                    && (code == "websocket_connection_limit_reached"
+                        || (value["status"] == 401 && super::chatgpt::plan::should_refresh(StatusCode::UNAUTHORIZED, code)))
+                {
+                    return Ok(WsAttempt::FallbackToHttp {reason:"ChatGPT WebSocket session expired".into(),transient_failure:false});
+                }
+                return Err(err);
+            }
+            if kind == "response.completed" {
+                plan_completed = true;
+                actual_tier = super::chatgpt::plan::service_tier(&value["response"]);
+            }
+            plan_started |= kind.starts_with("response.");
+        }
+
         let event = match events.push_event(value) {
             Ok(ev) => ev,
             Err(err) => {
                 // If an incremental `previous_response_id` was rejected before output started,
                 // seamlessly fall back to HTTP SSE with full history.
-                if !emitted_any_text && (incremental || reused_connection) && !err.is_rate_limited() {
+                if !plan && !emitted_any_text && (incremental || reused_connection) && !err.is_rate_limited() {
                     let transient_failure = err.is_transient_transport();
                     return Ok(WsAttempt::FallbackToHttp {
                         reason: err.message,
@@ -585,11 +761,6 @@ where
                 emitted_any_text = true;
                 last_progress = tokio::time::Instant::now();
             }
-            responses::StreamEvent::TurnState(token) => {
-                if let Some(access) = access {
-                    chatgpt_affinity::observe_turn_state(endpoint, access, prompt.turn_id, &token);
-                }
-            }
             _ => {
                 if !pending_text.is_empty() {
                     emitted_any_text = true;
@@ -615,9 +786,12 @@ where
         text(pending_text).await?;
     }
 
+    if plan && !plan_completed {
+        return Err(Fault::upstream("ChatGPT WebSocket did not complete"));
+    }
     let mut reply = match events.result(binding) {
         Ok(reply) => reply,
-        Err(err) if !emitted_any_text => {
+        Err(err) if !plan && !emitted_any_text => {
             let transient_failure = err.is_transient_transport();
             return Ok(WsAttempt::FallbackToHttp {
                 reason: err.message,
@@ -628,7 +802,7 @@ where
     };
     reply.streamed = true;
     if let Err(err) = validate_reply(&reply) {
-        if super::is_empty_reply_error(&err) {
+        if !plan && super::is_empty_reply_error(&err) {
             return Ok(WsAttempt::FallbackToHttp {
                 reason: err.message,
                 transient_failure: true,
@@ -638,7 +812,9 @@ where
     }
 
     // Save the live connection & exact next-step prefix hashes for `previous_response_id` reuse.
-    if let Some(key) = pool_key {
+    if let Some(key) = pool_key
+        && (!plan || check_selection(selected).await.is_ok())
+    {
         // A missing replay envelope gives us no way to prove that the next
         // locally reconstructed assistant turn matches the server's output.
         let replay = reply
@@ -654,7 +830,7 @@ where
         put_pooled(
             key,
             PooledWs {
-                stream,
+                stream: IdleSocket::park(stream, plan),
                 last_response_id: reply.response_id.clone(),
                 expected,
                 last_used: Instant::now(),
@@ -669,14 +845,55 @@ where
     );
     let transport = if retried_stale_socket { "ws_reconnect" }
         else if incremental { "ws_delta" } else { "ws_full" };
-    Ok(WsAttempt::Completed(reply, transport, wire_bytes))
+    Ok(WsAttempt::Completed(reply, transport, wire_bytes, actual_tier))
 }
 
 /* ============================================================================
  * Minimal RFC 6455 Client Framing + FIPS 180-4 SHA-1 (zero extra dependencies)
  * ========================================================================== */
 
-async fn write_ws_frame<W: AsyncWrite + Unpin>(
+// Bound each response.create (including a full-history replay) with one
+// deadline covering the header, payload and flush. The reader's idle timer
+// starts only after this returns. A failed send always retires this socket.
+async fn write_request<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    payload: Vec<u8>,
+    plan: bool,
+) -> Result<()> {
+    let transport = if plan { "ChatGPT WebSocket" } else { "WebSocket" };
+    let send = async {
+        write_masked_frame(writer, 1, payload).await.map_err(|err| {
+            if err.kind() == std::io::ErrorKind::TimedOut {
+                uncertain_response(format!("{transport} write timed out"))
+            } else if plan {
+                uncertain_response("ChatGPT WebSocket send interrupted")
+            } else {
+                // A compatible provider cannot parse an incomplete frame.
+                Fault::upstream_transport(format!("WebSocket write failed: {err}"))
+            }
+        })?;
+        // The complete frame may already be at the peer even if flush fails.
+        writer.flush().await.map_err(|_| {
+            uncertain_response(format!("{transport} flush failed"))
+        })
+    };
+    tokio::time::timeout(MODEL_FIRST_RESPONSE_TIMEOUT, send)
+        .await
+        .map_err(|_| uncertain_response(format!("{transport} write timed out")))?
+}
+
+async fn write_control<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    opcode: u8,
+    payload: Vec<u8>,
+) -> std::io::Result<()> {
+    tokio::time::timeout(CONTROL_TIMEOUT, async {
+        write_masked_frame(writer, opcode, payload).await?;
+        writer.flush().await
+    }).await?
+}
+
+async fn write_masked_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     opcode: u8,
     mut payload: Vec<u8>,
@@ -699,8 +916,7 @@ async fn write_ws_frame<W: AsyncWrite + Unpin>(
     for (idx, byte) in payload.iter_mut().enumerate() {
         *byte ^= mask[idx & 3];
     }
-    writer.write_all(&payload).await?;
-    writer.flush().await
+    writer.write_all(&payload).await
 }
 
 async fn read_ws_message<S: AsyncRead + AsyncWrite + Unpin>(
@@ -760,14 +976,14 @@ async fn read_ws_message<S: AsyncRead + AsyncWrite + Unpin>(
         match opcode {
             0x9 => {
                 // Control frame: Ping -> reply Pong immediately.
-                let _ = write_ws_frame(stream, 0xA, payload).await;
+                write_control(stream, 0xA, payload).await?;
             }
             0xA => {
                 // Control frame: Pong -> ignore.
             }
             0x8 => {
                 // Close frame -> acknowledge and terminate stream cleanly.
-                let _ = write_ws_frame(stream, 0x8, Vec::new()).await;
+                write_control(stream, 0x8, Vec::new()).await?;
                 return Ok(None);
             }
             0x1 => {
@@ -878,6 +1094,77 @@ fn sha1(data: &[u8]) -> [u8; 20] {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn blocked_request_write_or_flush_stops_without_replay() -> anyhow::Result<()> {
+        // With a small buffer write_all stalls. With a large buffer the
+        // complete request fits locally and only flush blocks on the peer.
+        for (plan, capacity, replay) in [(true, 16, false), (true, 8192, true), (false, 16, true)] {
+            let (client, mut peer) = tokio::io::duplex(64);
+            let mut writer = tokio::io::BufWriter::with_capacity(capacity, client);
+            if replay {
+                write_request(&mut writer, b"first".to_vec(), plan).await?;
+                assert_eq!(read_ws_message(&mut peer).await?.as_deref(), Some("first"));
+            }
+            let error = tokio::time::timeout(
+                Duration::from_secs(2),
+                write_request(&mut writer, vec![b'x'; 4096], plan),
+            ).await?.unwrap_err();
+            assert!(!error.is_transient_transport() && !error.is_rate_limited());
+            assert!(error.message.contains("write timed out"), "{error}");
+            assert!(error.message.contains("Check the reply before retrying"));
+            drop(writer);
+            let mut prefix = Vec::new();
+            peer.read_to_end(&mut prefix).await?;
+            assert_eq!(prefix.len(), 64);
+            assert_eq!(prefix[0], 0x81);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn stale_compatible_socket_can_reconnect_only_before_a_complete_write() {
+        for plan in [false, true] {
+            let (mut client, peer) = tokio::io::duplex(64);
+            drop(peer);
+            let error = write_request(&mut client, b"request".to_vec(), plan).await.unwrap_err();
+            assert_eq!(error.is_transient_transport(), !plan);
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_plan_answers_ping_and_returns_socket_on_frame_boundary() -> std::io::Result<()> {
+        let (client, mut server) = tokio::io::duplex(256);
+        let idle = IdleSocket::park(client, true);
+        server.write_all(&[0x89, 2, 42]).await?;
+        let checkout = tokio::spawn(idle.take());
+        server.write_u8(24).await?;
+        let mut pong = [0u8; 8];
+        tokio::time::timeout(Duration::from_secs(2), server.read_exact(&mut pong)).await??;
+        assert_eq!(&pong[..2], &[0x8a, 0x82]);
+        assert_eq!([pong[6] ^ pong[2], pong[7] ^ pong[3]], [42, 24]);
+        let mut client = checkout.await.unwrap().unwrap();
+        server.write_all(b"\x81\x02OK").await?;
+        assert_eq!(read_ws_message(&mut client).await?.as_deref(), Some("OK"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn idle_plan_only_sends_control_frames_and_retires_closed_sockets() -> std::io::Result<()> {
+        let (client, mut server) = tokio::io::duplex(256);
+        let (request, demand) = oneshot::channel();
+        let task = tokio::spawn(maintain_plan_socket(client, demand, Duration::from_millis(15)));
+        let mut ping = [0u8; 6];
+        tokio::time::timeout(Duration::from_secs(2), server.read_exact(&mut ping)).await??;
+        assert_eq!(&ping[..2], &[0x89, 0x80]);
+        server.write_all(b"\x8a\x00\x88\x00").await?;
+        tokio::time::timeout(Duration::from_secs(2), task).await?.unwrap();
+        assert!(IdleSocket::Plan(request).take().await.is_none());
+        let (client, mut server) = tokio::io::duplex(256);
+        drop(IdleSocket::park(client, true));
+        assert_eq!(tokio::time::timeout(Duration::from_secs(2), server.read_u8()).await?.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+        Ok(())
+    }
+
     #[test]
     fn rfc6455_websocket_accept_vector_matches() {
         assert_eq!(
@@ -887,7 +1174,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ws_framing_roundtrips_fragmented_messages_and_handles_ping() -> std::io::Result<()> {
+    async fn ws_framing_roundtrips_fragmented_messages_and_handles_ping() -> anyhow::Result<()> {
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
 
         let srv = tokio::spawn(async move {
@@ -909,7 +1196,7 @@ mod tests {
             Ok::<_, std::io::Error>(())
         });
 
-        write_ws_frame(&mut client, 0x1, b"hello-codex-ws".to_vec()).await?;
+        write_request(&mut client, b"hello-codex-ws".to_vec(), false).await?;
         let reply = read_ws_message(&mut client).await?.expect("server reply");
         assert_eq!(reply, "part1-part2");
         srv.await.unwrap()?;
@@ -938,7 +1225,7 @@ mod tests {
                 .expect("sec-websocket-key header");
             let accept = websocket_accept(&key);
             let resp = format!(
-                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nx-codex-turn-state: ts-ws-1\r\n\r\n"
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
             );
             sock.write_all(resp.as_bytes()).await?;
             sock.flush().await?;
@@ -1035,9 +1322,9 @@ mod tests {
         let res1 = execute(
             &endpoint,
             &selected,
-            None,
             binding,
             &prompt,
+            None,
             &Encoded::new(req1.clone(), true)?,
             &mut |d| {
                 texts1.push(d);
@@ -1080,9 +1367,9 @@ mod tests {
         let res2 = execute(
             &endpoint,
             &selected,
-            None,
             binding,
             &prompt,
+            None,
             &Encoded::new(req2.clone(), true)?,
             &mut |d| {
                 texts2.push(d);

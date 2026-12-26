@@ -20,9 +20,7 @@ use super::context::{
 use super::environment::{DetectedShell, detect_default_shell};
 use super::mcp::CodexMcpManager;
 use super::prompts::render_base_instructions;
-use super::skills::{
-    build_explicit_skill_injection_items, discover_skills, render_skills_catalog_fragment,
-};
+use super::skills::{discover_skills, render_skills_catalog_fragment};
 use super::tools::{
     CodexExecPool, build_codex_wire_tools, execute_codex_multi_agent,
     execute_codex_update_plan, execute_view_image,
@@ -84,9 +82,10 @@ struct PreparedTurnContext {
     truncation: TruncationPolicy,
     checkpoint_key: String,
     selected: RegistryReply,
+    configured_binding: String,
     binding: String,
     qq_bridge_enabled: bool,
-    persistent_controls: bool,
+    tools_enabled: bool,
     project_chat_tools: Vec<crate::provider::Definition>,
 }
 
@@ -145,7 +144,7 @@ impl Service {
             let chat = self.store.chat(&run.chat_id).await?;
             let rev = self.store.codex_context_revision().await?;
             let chat_cfg_digest = crate::types::digest(
-                &serde_json::to_vec(&(&chat.settings, &chat.project_id, &chat.mode))
+                &serde_json::to_vec(&(&chat.settings, &chat.project_id, &chat.mode, &run.effort))
                     .unwrap_or_default(),
             );
             let cache_key = (chat_cfg_digest, run.model_id.clone(), rev);
@@ -163,7 +162,7 @@ impl Service {
                 .await;
 
             // Sync Codex MCP servers (reusing live connections & cached tool catalogs)
-            {
+            if prep.tools_enabled {
                 let mut sess = session_arc.lock().await;
                 if prep.mcp_policy.is_cancelled() {
                     cached_prep = None;
@@ -189,6 +188,9 @@ impl Service {
 
             let pending = self.store.pending_calls(&run, 24).await?;
             if !pending.is_empty() {
+                if !prep.tools_enabled || !self.store.capabilities(&run.model_id).await?.tools_enabled() {
+                    return Err(Fault::invalid("tools are disabled for this model"));
+                }
                 if self
                     .codex_execute_tool_batch(
                         &run,
@@ -244,7 +246,7 @@ impl Service {
             }
 
             // Drain mid-turn steered user inputs before sampling
-            self.store.apply_inputs(&run).await?;
+            let appended = self.store.apply_inputs(&run).await?;
             let current_run = self.store.run(&run_id).await?;
             if current_run.max_steps > 0 && current_run.steps >= current_run.max_steps {
                 return Err(Fault::conflict(format!(
@@ -253,12 +255,31 @@ impl Service {
                 )));
             }
 
-            if current_run.model_id != prep.selected.model.id { cached_prep = None; continue; }
-            if current_run.effort.is_some() || prep.selected.model.spec.default_reasoning_level.is_some() {
-                let profile = self.store.capabilities(&current_run.model_id).await?;
-                if self.store.apply_known_effort(&current_run, &prep.selected.model, &profile).await? {
+            if current_run.model_id != prep.selected.model.id || current_run.effort != run.effort {
+                cached_prep = None;
+                continue;
+            }
+            if !need_prepare && prep.selected.is_chatgpt() {
+                self.store.check_plan_run(&current_run.id).await?;
+            }
+            // The first user input and steering may become visible after
+            // preparation. Rebuild the binding and tools before sampling.
+            if appended && prep.selected.model.spec.wire == Wire::ChatCompletions
+                && prep.selected.model.spec.is_astra63() {
+                let mut spec = prep.selected.model.spec.clone();
+                provider::multimodal::adapt(&self.store, &current_run, &mut spec).await?;
+                if spec.wire != prep.selected.model.spec.wire {
+                    cached_prep = None;
                     continue;
                 }
+            }
+            let profile = self.store.capabilities(&current_run.model_id).await?;
+            if profile.binding != prep.configured_binding || profile.tools_enabled() != prep.tools_enabled {
+                cached_prep = None;
+                continue;
+            }
+            if self.store.apply_known_effort(&current_run, &prep.selected.model, &profile).await? {
+                continue;
             }
             let wire_tools = self.sync_codex_window(&current_run, &chat, prep, &session_arc).await?;
 
@@ -306,9 +327,10 @@ impl Service {
         let mcp_policy = self.codex.mcp_policy();
         let mut selected = self
             .store
-            .resolve_model(&self.client, &run.model_id)
+            .resolve_run_model(&self.client, run)
             .await?;
         let profile = self.store.model_profile(&selected.model).await?;
+        let tools_enabled = profile.tools_enabled();
         selected.model.spec.image_input =
             profile.use_if_verified("vision", selected.model.spec.image_input);
         selected.model.spec.stream = profile
@@ -316,6 +338,7 @@ impl Service {
             .get("streaming")
             .copied()
             .unwrap_or(selected.model.spec.stream);
+        provider::multimodal::adapt(&self.store, run, &mut selected.model.spec).await?;
         let binding = provider::model_binding(&selected)?;
         // Opaque compaction data must stay within its originating model and account.
         let account = selected
@@ -407,7 +430,7 @@ impl Service {
         // the developer layer so role changes are tracked with other settings.
         let mut subwake_dev_parts: Vec<String> = Vec::new();
         let mut project_chat_tools = Vec::new();
-        if self.store.is_project_manager(&chat.id).await? {
+        if tools_enabled && self.store.is_project_manager(&chat.id).await? {
             use crate::tools::definitions;
             if !scopes.allows_tier(crate::agents::Tier::of(chat), "exec_command") {
                 subwake_dev_parts.push(
@@ -421,7 +444,7 @@ impl Service {
             if !project_chat_tools.is_empty() {
                 subwake_dev_parts.push(crate::tools::chat::MANAGER_HINT.to_owned());
             }
-        } else if run.task_id.is_none() && crate::store::project_goals::can_handoff(chat)
+        } else if tools_enabled && run.task_id.is_none() && crate::store::project_goals::can_handoff(chat)
             && scopes.allows("manage_project_goal", None, None) {
             project_chat_tools.push(crate::tools::definitions::project_handoff());
         }
@@ -433,12 +456,12 @@ impl Service {
             &self.store,
             chat,
             run,
-            scopes.codex_role_tool(chat, "spawn_agent")
+            tools_enabled && scopes.codex_role_tool(chat, "spawn_agent")
                 .is_some_and(|tool| scopes.allows(tool, None, None)),
         )
         .await?;
         let qq_hint = crate::qq_bridge::prompt_hint_for_chat(&self.store, &chat.id).await;
-        let qq_bridge_enabled = !qq_hint.is_empty();
+        let qq_bridge_enabled = tools_enabled && !qq_hint.is_empty();
         if qq_bridge_enabled {
             subwake_dev_parts.push(qq_hint.trim().to_owned());
         }
@@ -532,9 +555,10 @@ impl Service {
             truncation,
             checkpoint_key,
             selected,
+            configured_binding: profile.binding,
             binding,
             qq_bridge_enabled,
-            persistent_controls: profile.overrides.get("tools") != Some(&false),
+            tools_enabled,
             project_chat_tools,
         })
     }
@@ -611,13 +635,18 @@ impl Service {
         .await {
             Ok(reply) => reply,
             Err(error) => {
-                if self.store.retry_rejected_effort(run, &prep.selected, &error).await? {
+                if self.store.retry_rejected_effort(run, &prep.selected, &prep.configured_binding, &error).await? {
                     return Ok(());
                 }
                 return Err(error);
             }
         };
 
+        if !reply.calls.is_empty()
+            && (!prep.tools_enabled || !self.store.capabilities(&run.model_id).await?.tools_enabled())
+        {
+            return Err(Fault::upstream("model returned tool calls when tools were disabled"));
+        }
         // Replay only the redacted, committed history on the next iteration.
         let needs_follow_up = reply.count_continuation(consecutive_continuations);
         if needs_follow_up {
@@ -785,7 +814,7 @@ impl Service {
             .and_then(|cfg| cfg.subwake_server_id.clone()).unwrap_or_else(|| name.to_owned());
         let access = match name {
             name if crate::store::persistent::is_control(name) => {
-                if !prep.persistent_controls || !crate::store::persistent::active(run) || self.store.is_goal_worker(run).await? {
+                if !prep.tools_enabled || !crate::store::persistent::active(run) || self.store.is_goal_worker(run).await? {
                     return Ok(GateOutcome::Immediate(CodexToolOutcome::wire_text(
                         call, "Persistent mode is not active for this run".into(), false)));
                 }
@@ -889,6 +918,7 @@ impl Service {
         terminal_grant: Option<Arc<tokio_util::sync::CancellationToken>>,
     ) -> Result<CodexToolOutcome> {
         let name = call.call.name.as_str();
+        let mut host_approval = None;
         let sandbox = if matches!(name, "exec_command" | "write_stdin" | "apply_patch" | "view_image") {
             let (policy, scope) = self.store.execution_policy(run).await?;
             let live = self.store.chat(&run.chat_id).await?;
@@ -902,6 +932,10 @@ impl Service {
             if scope.read_only || (!scope.full_access && policy.write == crate::types::Decision::Deny) {
                 CodexSandboxMode::ReadOnly
             } else if name == "exec_command" && wants_host && call.approved {
+                let baseline = resolve_sandbox_mode(&live, &prep.cfg, scope.full_access);
+                if baseline != CodexSandboxMode::DangerFullAccess {
+                    host_approval = Some(super::tools::HostApproval::new(baseline, prep.cwd.as_deref())?);
+                }
                 CodexSandboxMode::DangerFullAccess
             } else if name == "exec_command" && (policy.shell == crate::types::Decision::Ask || policy.write == crate::types::Decision::Ask)
                 && !scope.full_access && !call.approved
@@ -951,7 +985,7 @@ impl Service {
                     args["cmd"] = Value::String(script);
                 }
                 let (mut text, patch_root, patch_records) = exec_pool
-                    .exec_command(&args, &default_cwd, &shell, &sandbox, prep.truncation,
+                    .exec_command(&args, &default_cwd, &shell, &sandbox, host_approval, prep.truncation,
                         terminal_grant.ok_or_else(|| Fault::internal("missing terminal grant"))?)
                     .await?;
                 if let Some(root) = patch_root {
@@ -1185,8 +1219,13 @@ impl Service {
                 Ok(CodexToolOutcome::wire_text(call, text, true))
             }
             "spawn_agent" | "send_input" | "resume_agent" | "wait_agent" | "close_agent" => {
+                if name == "spawn_agent"
+                    && let Some(previous) = self.store.prior_dispatch_output(run, call, &args).await?
+                {
+                    return Ok(CodexToolOutcome { ok: previous["ok"] == true, store_value: previous });
+                }
                 let json_text =
-                    execute_codex_multi_agent(self, chat, run, name, &args).await?;
+                    execute_codex_multi_agent(self, chat, run, &call.id, name, &args).await?;
                 Ok(CodexToolOutcome::wire_text(call, json_text, true))
             }
             other => {
@@ -1266,7 +1305,9 @@ impl Service {
         let goal_worker = self.store.is_goal_worker(run).await?;
         let (mut cursor, tools) = {
             let mut sess = session.lock().await;
-            world.tools_fragment = sess.mcp.render_tools_world_state_fragment();
+            if prep.tools_enabled {
+                world.tools_fragment = sess.mcp.render_tools_world_state_fragment();
+            }
             if sess.binding.as_deref() != Some(&prep.checkpoint_key) {
                 let mut ctx =
                     CodexContextState::new(chat.id.clone(), world.model_base_instructions.clone());
@@ -1283,21 +1324,26 @@ impl Service {
             sess.context.set_image_support(model.image_input);
             sess.context.record_world_state(world.clone());
             let responses = model.wire == Wire::Responses;
-            let mut tools = build_codex_wire_tools(
-                &prep.cfg,
-                &sess.mcp,
-                responses,
-                model.image_input,
-                model.supports_search_tool.unwrap_or(responses),
-                &prep.sandbox,
-                &prep.collaboration_mode,
-                chat.settings.web_search_enabled,
-                chat.kind == "project" || chat.parent_id.is_none(),
-                prep.qq_bridge_enabled,
-                &prep.project_chat_tools,
-                |name| prep.allows_builtin(chat, name) && (!goal_worker || crate::store::project_goals::worker_tool(name)),
-            );
-            if prep.persistent_controls && crate::store::persistent::active(run) && !goal_worker {
+            let mut tools = if prep.tools_enabled {
+                build_codex_wire_tools(
+                    &prep.cfg,
+                    &sess.mcp,
+                    responses,
+                    model.image_input,
+                    // The plan API accepts local MCP namespaces, not deferred tool_search.
+                    !prep.selected.is_chatgpt() && model.supports_search_tool.unwrap_or(responses),
+                    &prep.sandbox,
+                    &prep.collaboration_mode,
+                    chat.settings.web_search_enabled,
+                    chat.kind == "project" || chat.parent_id.is_none(),
+                    prep.qq_bridge_enabled,
+                    &prep.project_chat_tools,
+                    |name| prep.allows_builtin(chat, name) && (!goal_worker || crate::store::project_goals::worker_tool(name)),
+                )
+            } else {
+                Vec::new()
+            };
+            if prep.tools_enabled && crate::store::persistent::active(run) && !goal_worker {
                 for control in crate::store::persistent::controls() {
                     if prep.allows_builtin(chat, &control.name) {
                         tools.push(json!({"type":"function","name":control.name,
@@ -1332,13 +1378,13 @@ impl Service {
         let archive_through = archive_through.unwrap_or(0);
         let archive_limit = trigger.max(usable * 3 / 4);
         const PAGE: i64 = 64;
-        let mut latest_user = None;
         loop {
             let batch = self
                 .store
                 .message_range_asc(&chat.id, cursor, i64::MAX, PAGE + 1)
                 .await?;
             let page = &batch[..batch.len().min(PAGE as usize)];
+            let reports = super::context::report_messages(&self.store, &chat.id, page).await?;
             // Tool images are resolved from the final, normalized history, not
             // each SQL page (page boundaries change across restart/compaction).
             let items: Vec<_> = page.iter()
@@ -1361,19 +1407,17 @@ impl Service {
                         .pending_usage
                         .as_ref()
                         .is_some_and(|(seq, _)| *seq == msg.seq);
-                    ctx.sync_from_store_messages(
+                    ctx.sync_with_reports(
                         std::slice::from_ref(msg),
                         &files,
                         &prep.binding,
                         prep.truncation,
+                        &reports,
                     );
                     if msg.seq <= archive_through && let Item::Tool { output, .. } = &msg.item {
                         for wire in &mut ctx.items[before..] {
                             super::history::shorten_output(wire, 768, Some((msg.seq, output["ok"].as_bool())));
                         }
-                    }
-                    if let Item::User { text, .. } = &msg.item {
-                        latest_user = Some((msg.seq, text.clone()));
                     }
                     // Scale by newly appended bytes, not the size of the whole chat.
                     // Keep calls with their results across page boundaries.
@@ -1397,14 +1441,8 @@ impl Service {
                     ctx.release_sampled_images(released);
                 }
                 cursor = ctx.synced_through_seq;
-                if !more
-                    && let Some((seq, text)) = latest_user.take()
-                    && seq > ctx.last_injected_user_seq
-                {
-                    for (_, item) in build_explicit_skill_injection_items(&text, &prep.skills) {
-                        ctx.push_item(item, prep.truncation);
-                    }
-                    ctx.last_injected_user_seq = seq;
+                if !more {
+                    ctx.inject_run_skills(&self.store, run, &prep.skills).await?;
                 }
                 let inside_batch = more
                     && batch
@@ -1438,7 +1476,7 @@ impl Service {
             if archive {
                 let mut sess = session.lock().await;
                 let ctx = &mut sess.context;
-                let fixed = ctx.frozen_base_instructions.len().div_ceil(4) + ctx.tool_definition_tokens
+                let fixed = world.model_base_instructions.len().div_ceil(4) + ctx.tool_definition_tokens
                     + framed_tokens(&world.render_initial_context_items()) + 96;
                 let budget = HistoryBudget { tokens: usable.saturating_sub(fixed) / 2, protected: 0 };
                 let replaced = build_recovered_history(&ctx.items, ctx.portable_summary.as_deref(), &world, budget)?;
@@ -1489,7 +1527,7 @@ impl Service {
         let result = tokio::time::timeout_at(
             deadline.min(started + std::time::Duration::from_secs(75)),
             provider::generate_compaction(&self.client, &self.store, &prep.selected, cache_key, &run.id, request),
-        ).await.unwrap_or_else(|_| Err(Fault::upstream_transport("context compaction deadline exceeded")));
+        ).await.unwrap_or_else(|_| Err(compaction_deadline_error(prep.selected.is_chatgpt())));
         let usage = result.as_ref().ok().map(|reply| &reply.usage);
         if let Some(usage) = usage {
             self.store.account_helper(run, "codex_compaction", usage).await;
@@ -1528,7 +1566,7 @@ impl Service {
         .fetch_one(&self.store.pool)
         .await?;
         let initial = world.render_initial_context_items();
-        let fixed = (temp_ctx.frozen_base_instructions.len() + 1).div_ceil(4)
+        let fixed = (world.model_base_instructions.len() + 1).div_ceil(4)
             + temp_ctx.tool_definition_tokens + framed_tokens(&initial) + 96;
         let mut budget = HistoryBudget { tokens: usable.saturating_sub(fixed), protected: protected as usize };
         let required = budget.required(&temp_ctx.items);
@@ -1552,20 +1590,20 @@ impl Service {
 
         let is_responses = prep.selected.model.spec.wire == Wire::Responses;
         let supports_remote_v2 = is_responses
-            && (prep.selected.is_chatgpt()
-                || prep
-                    .selected
-                    .model
-                    .spec
-                    .endpoint()
-                    .ok()
-                    .and_then(|u| u.host_str().map(str::to_owned))
-                    .is_some_and(|h| h == "api.openai.com" || h.ends_with(".openai.azure.com")));
+            && !prep.selected.is_chatgpt()
+            && prep
+                .selected
+                .model
+                .spec
+                .endpoint()
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_owned))
+                .is_some_and(|h| h == "api.openai.com" || h.ends_with(".openai.azure.com"));
 
         let profile = self.store.capabilities(&run.model_id).await?;
         let effort = ["low", "minimal", "medium", "none"].into_iter()
             .find(|level| model.efforts.iter().any(|e| e == level)
-                && profile.permits_effort(level) && profile.rejection(level).is_none());
+                && profile.permits_effort(level) && profile.rejection(model.wire, level).is_none());
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(150);
         let mut attempts = 0;
         let pending = budget.hold_pending(&mut temp_ctx.items, unsampled as usize)?;
@@ -1698,6 +1736,16 @@ impl Service {
     }
 }
 
+fn compaction_deadline_error(is_chatgpt: bool) -> Fault {
+    // This deadline can fire after the HTTP stream started, preempting the
+    // provider's longer idle timeout. Don't replay an unconfirmed plan turn.
+    if is_chatgpt {
+        provider::uncertain_response("ChatGPT context compaction deadline exceeded")
+    } else {
+        Fault::upstream_transport("context compaction deadline exceeded")
+    }
+}
+
 fn recoverable_compaction_error(error: &Fault) -> bool {
     if error.is_rate_limited() || error.retry_after_ms().is_some() || error.code != "provider_error" {
         return false;
@@ -1764,7 +1812,10 @@ pub fn build_codex_request_json(
     let is_responses = model.wire == Wire::Responses;
     let stream_flag = if is_chatgpt { true } else { model.stream };
     let mut wire_input = wire_input;
-    super::history::align_tools(&mut wire_input, is_responses && model.supports_search_tool.unwrap_or(true));
+    super::history::align_tools(
+        &mut wire_input,
+        is_responses && !is_chatgpt && model.supports_search_tool.unwrap_or(true),
+    );
 
     if is_responses {
         // Exact field ordering matching `codex-rs/codex-api/src/common.rs::ResponsesApiRequest`:
@@ -1785,9 +1836,11 @@ pub fn build_codex_request_json(
             }
         }
         obj.insert("input".into(), Value::Array(wire_input));
-        obj.insert("tools".into(), Value::Array(wire_tools));
-        obj.insert("tool_choice".into(), json!("auto"));
-        obj.insert("parallel_tool_calls".into(), json!(parallel_tool_calls));
+        if is_chatgpt || !wire_tools.is_empty() {
+            obj.insert("tools".into(), Value::Array(wire_tools));
+            obj.insert("tool_choice".into(), json!("auto"));
+            obj.insert("parallel_tool_calls".into(), json!(parallel_tool_calls));
+        }
 
         let is_official_openai = !is_chatgpt
             && model
@@ -1797,7 +1850,7 @@ pub fn build_codex_request_json(
                 .as_deref()
                 == Some("api.openai.com");
         if let Some(level) = effort {
-            let mut reasoning = json!({"effort": crate::store::persistent::responses_effort(level)});
+            let mut reasoning = json!({"effort": crate::store::persistent::responses_effort(model.canonical_effort(level))});
             if (is_chatgpt || is_official_openai) && !matches!(level, "none" | "minimal") {
                 reasoning["summary"] = json!("auto");
             }
@@ -1816,7 +1869,9 @@ pub fn build_codex_request_json(
         {
             obj.insert("text".into(), json!({"verbosity": verbosity}));
         }
-        Value::Object(obj)
+        let mut body = Value::Object(obj);
+        provider::multimodal::finalize(model, effort, &mut body);
+        body
     } else {
         // Faithful Chat Completions conversion for non-Responses custom/local models.
         let mut messages = Vec::new();
@@ -1870,7 +1925,7 @@ pub fn build_codex_request_json(
                         None => "user",
                     };
                     if role == "user"
-                        && item["content"].as_array().is_some_and(|p| p.iter().any(super::chat_media::is_image))
+                        && item["content"].as_array().is_some_and(|p| p.iter().any(|part| super::chat_media::is_image(part) || provider::multimodal::is_reference(part)))
                     {
                         if let Value::Array(parts) = item["content"].take() {
                             let mut message = json!({"role":"user"});
@@ -1923,9 +1978,7 @@ pub fn build_codex_request_json(
         if !cc_tools.is_empty() {
             body["tools"] = Value::Array(cc_tools);
         }
-        if let Some(level) = effort {
-            body["reasoning_effort"] = json!(level);
-        }
+        provider::chat_options(&mut body, model, effort);
         body
     }
 }
@@ -1937,7 +1990,7 @@ mod tests {
     #[test]
     fn summary_recovery_only_handles_transient_failures_and_size_limits() {
         for error in [
-            Fault::upstream_transport("context compaction deadline exceeded"),
+            compaction_deadline_error(false),
             Fault::upstream_transport("timed out waiting for HTTP response headers"),
             Fault::upstream("model service returned HTTP 413"),
             Fault::upstream("context_length_exceeded"),
@@ -1945,6 +1998,7 @@ mod tests {
             assert!(recoverable_compaction_error(&error));
         }
         for error in [
+            compaction_deadline_error(true),
             Fault::upstream_transport_with_retry_after("try again", Some(2000)),
             Fault::rate_limited("too many requests", None),
             Fault::upstream_transport("model service returned HTTP 403"),

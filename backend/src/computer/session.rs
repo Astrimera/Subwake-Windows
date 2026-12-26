@@ -1,5 +1,8 @@
 mod exchange;
 mod policy;
+mod dispatch;
+pub(super) use dispatch::Dispatch;
+use dispatch::cancelled_result;
 use policy::SavedPolicy;
 pub(super) use exchange::Identity;
 
@@ -365,7 +368,11 @@ impl ComputerUse {
             Ok(mut result) => {
                 if !management {
                     let control = self.control.lock().await;
-                    if revision != control.policy.revision { return Err(Fault::conflict("computer control policy changed")); }
+                    if revision != control.policy.revision {
+                        // A revoked reply may contain a screenshot or window title. Only retain
+                        // the progress count, including when cancellation raced the final step.
+                        result = cancelled_result(&action, &result, "computer control policy changed");
+                    }
                     if action == "list_windows" && control.policy.restricted
                         && let Some(windows) = result["windows"].as_array_mut() {
                         windows.retain(|w| w["window_id"].as_str().is_some_and(|id| control.allowed_window_ids.iter().any(|allowed| allowed == id)));
@@ -400,16 +407,14 @@ impl ComputerUse {
                             .await
                         {
                             Ok(mut fg_res) => {
-                                let fg_ok = fg_res["ok"].as_bool().unwrap_or(false);
                                 if !management {
                                     let check_ctrl = self.control.lock().await;
                                     if revision != check_ctrl.policy.revision {
-                                        return Err(Fault::conflict(
-                                            "computer control policy changed",
-                                        ));
+                                        fg_res = cancelled_result(&action, &fg_res, "computer control policy changed");
                                     }
                                 }
-                                if fg_ok {
+                                let fg_ok = fg_res["ok"].as_bool().unwrap_or(false);
+                                if fg_ok || fg_res["cancelled"] == true {
                                     fg_res["fallback_used"] = json!(true);
                                     fg_res["session"] = json!(Mode::Foreground);
                                     self.record_action(ActionRecord {
@@ -422,8 +427,8 @@ impl ComputerUse {
                                             .or_else(|| fg_res["window"]["title"].as_str())
                                             .map(str::to_owned),
                                         method: fg_res["method"].as_str().map(str::to_owned),
-                                        ok: true,
-                                        error: None,
+                                        ok: fg_ok,
+                                        error: fg_res["error"].as_str().map(str::to_owned),
                                     })
                                     .await;
                                     return Ok(fg_res);
@@ -699,19 +704,8 @@ fn run_session(requests: &Path, replies: &Path) -> anyhow::Result<()> {
         {
             completed = sequence;
             last_activity = std::time::Instant::now();
-            let current = request.policy_revision.as_ref().is_none_or(|revision| {
-                requests.parent().and_then(Path::parent).and_then(|root| SavedPolicy::load(root).ok())
-                    .is_some_and(|policy| policy.revision == *revision)
-            });
-            let output = if !current {
-                json!({"ok": false, "error": "computer control policy changed before dispatch"})
-            } else if request.expires_at <= now() {
-                json!({"ok": false, "error": "the computer action expired before execution"})
-            } else {
-                desktop
-                    .perform(request.args)
-                    .unwrap_or_else(|error| json!({"ok": false, "error": error.to_string()}))
-            };
+            let dispatch = Dispatch::new(&path, &request);
+            let output = dispatch.run(|| desktop.perform(request.args, &dispatch));
             write_json(
                 replies,
                 &format!("reply-{sequence:016x}.json"),

@@ -38,6 +38,7 @@ export interface RunDiff {
   total_added: number;
   total_removed: number;
   files: Array<{
+    workspace_root?: string;
     path: string;
     status: string;
     lines_added: number;

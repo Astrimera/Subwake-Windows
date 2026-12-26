@@ -14,9 +14,10 @@ function dismissedInSession() {
   return new Set<string>();
 }
 
-export function DesktopConnectionPrompt({ active, revision, onChoose }: {
+export function DesktopConnectionPrompt({ active, revision, onChoose, onManage }: {
   active: boolean;
   revision: number;
+  onManage?: () => void;
   onChoose: (app: DesktopPromptTarget) => void;
 }) {
   const { t } = useI18n();
@@ -60,7 +61,13 @@ export function DesktopConnectionPrompt({ active, revision, onChoose }: {
 
   const apps = useMemo(() => status ? desktopSuggestions(status.detected, status.items, dismissed) : [],
     [status, dismissed]);
-  if (!active || !apps.length) return null;
+  if (!active) return null;
+  if (!apps.length) return onManage ? (
+    <button type="button" className="cy-tb-icon-btn" onClick={onManage}
+      title={t("settings.cliTitle")} aria-label={t("settings.cliTitle")}>
+      <IconMonitor size={16} />
+    </button>
+  ) : null;
 
   function dismiss(rows: DesktopSuggestion[]) {
     const next = new Set(dismissed);
@@ -77,7 +84,11 @@ export function DesktopConnectionPrompt({ active, revision, onChoose }: {
     <details className="cy-discovery" onBlur={e => {
       if (!e.currentTarget.contains(e.relatedTarget as Node | null)) e.currentTarget.open = false;
     }} onKeyDown={e => {
-      if (e.key === "Escape") { e.currentTarget.open = false; e.currentTarget.querySelector("summary")?.focus(); }
+      if (e.key === "Escape" && e.currentTarget.open) {
+        e.preventDefault();
+        e.currentTarget.open = false;
+        e.currentTarget.querySelector("summary")?.focus();
+      }
     }}>
       <summary className="cy-tb-icon-btn" title={t("cli.discovered")} aria-label={t("cli.discovered")}>
         <IconMonitor size={14} /><i aria-hidden="true" />

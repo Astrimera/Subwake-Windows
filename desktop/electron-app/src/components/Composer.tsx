@@ -43,8 +43,9 @@ import { v1Api } from "../lib/v1Client";
 import { detectMentionAtCursor, insertFileMention, matchedPathIndices, type MentionTrigger } from "../lib/projectMentions";
 import { ExternalModelControls } from "./ExternalModelControls";
 import { PersistentToggle } from "./PersistentMode";
+import { mediaAsFile } from "../lib/modelDefaults";
 import { persistentCommand, previousEffort, rememberEffort } from "../lib/persistentMode";
-import { desktopPeers, desktopTextValid, isDesktopWorker, isHarnessApp, isHarnessWorker, requiresReadOnly } from "../lib/desktopWorkers";
+import { desktopPeers, desktopTextValid, isDesktopWorker, isHarnessApp, isHarnessWorker, requiresReadOnly, supportsWorkerPlan } from "../lib/desktopWorkers";
 import { DesktopHistoryButton } from "./DesktopHarnessBrowser";
 import { CustomSelect } from "./CustomSelect";
 import { ComposerPromptInjectionPopover } from "./ComposerPromptInjectionPopover";
@@ -959,12 +960,10 @@ function DraftComposer({
   );
 
   // ChatGPT speed tier selector: shown and active ONLY when a ChatGPT model is selected/active
-  const isChatgptModelActive = Boolean(activeModelOption?.isChatgpt);
+  const isChatgptModelActive = Boolean(activeModelOption?.isChatgpt && activeModelOption.serviceTiers?.length);
   const chatgptSpeedTiers = useMemo<V1ServiceTierOption[]>(() => {
     if (!isChatgptModelActive) return [];
-    const fromModel = activeModelOption?.serviceTiers || [];
-    if (fromModel.length > 0) return fromModel;
-    return [{ id: "priority", name: "Fast", description: null }];
+    return activeModelOption?.serviceTiers || [];
   }, [activeModelOption, isChatgptModelActive]);
 
   const activeChatgptSpeedTier = useMemo(() => {
@@ -1418,6 +1417,11 @@ function DraftComposer({
       flashDropHint(t(attachments.length ? "cli.desktopTextOnly" : "cli.desktopReadOnly"));
       return;
     }
+    if (v1ChatSettings?.acp_worker_id && requiresReadOnly(v1ChatSettings) && !supportsWorkerPlan(activeCliWorker)) {
+      flashDropHint(t("cli.planUnsupported"));
+      loadCliWorkers();
+      return;
+    }
     if (desktopBound && !desktopTextValid(text)) {
       flashDropHint(t("cli.desktopPromptLimit"));
       return;
@@ -1429,6 +1433,8 @@ function DraftComposer({
         return;
       }
       if (!window.confirm(t("chat.cliFilePrompt"))) return;
+    } else if (attachments.some((a) => mediaAsFile(a.name, contextModel))) {
+      if (!window.confirm(t("chat.mediaAsFilePrompt"))) return;
     } else if (contextModel?.imageInput === false && attachments.some((a) => a.kind === "image")) {
       if (!window.confirm(t("chat.imageAsFilePrompt"))) return;
     }
@@ -1497,7 +1503,7 @@ function DraftComposer({
     } catch {
       store.finishSend(content, false);
     }
-  }, [activeCliWorker, attachments, canSend, content, contextModel?.imageInput, devModeEnabled, flashDropHint,
+  }, [activeCliWorker, attachments, canSend, content, contextModel, devModeEnabled, flashDropHint,
     desktopBound, disabled, isBusy, isUnconfigured, loadCliWorkers, mentions, onOpenModels,
     mode, onChangeEffort, persistentKey, persistentLevels, persistentMode, inheritedEffort, selectedEffort, setText,
     onSubmit, oneShotPrefix, stopVoice, store, t, text, v1ChatSettings]);
@@ -1659,8 +1665,9 @@ function DraftComposer({
               const desktop = isDesktopWorker(worker);
               const direct = isHarnessWorker(worker);
               const owner = peerOwners.get(worker.id);
-              const blocked = !desktop ? "" : requiresReadOnly(v1ChatSettings)
-                ? t("cli.desktopReadOnly") : !direct && !desktopTargets.has(worker.command)
+              const blocked = requiresReadOnly(v1ChatSettings) && !supportsWorkerPlan(worker)
+                ? t(desktop ? "cli.desktopReadOnly" : "cli.planUnsupported")
+                : !desktop ? "" : !direct && !desktopTargets.has(worker.command)
                   ? t("cli.peerMissing") : !isHarnessApp(worker) && owner && owner !== `chat:${contextChatId}` && !isSelected
                     ? t("cli.peerInUse") : "";
               const protoTag = (worker.protocol || "cli").toUpperCase();
@@ -1776,6 +1783,19 @@ function DraftComposer({
             />
           )}
 
+
+          {!boundCliId && activeModelOption?.isChatgpt && (
+            <div className="cy-cgpt-model-usage">
+              <span>{connections?.chatgptPlanLimited ? t("models.planLimitTitle") : t("models.planUsing")}</span>
+              <button type="button" className="cy-link-btn"
+                onClick={() => {
+                  setOpenMenu(null);
+                  void desktopBridge.openChatgptUsage().catch(err => flashDropHint(String(err)));
+                }}>
+                {t("models.planUsage")} ↗
+              </button>
+            </div>
+          )}
 
           <div ref={modelListRef} id={modelListId} role="listbox" aria-label={t("inspector.modelLabel")}>
             {!filteringModels && (
@@ -2376,7 +2396,9 @@ function DraftComposer({
           >
             <div className="cy-popover-item-main">
               <span className="cy-popover-item-title">{tierLabel}</span>
-              {tier.description ? (
+              {lower === "priority" || lower === "fast" ? (
+                <span className="cy-popover-item-desc">{t("models.planFastCost")}</span>
+              ) : tier.description ? (
                 <span className="cy-popover-item-desc">{tier.description}</span>
               ) : null}
             </div>

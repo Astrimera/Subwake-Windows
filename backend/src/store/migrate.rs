@@ -291,6 +291,29 @@ pub(super) async fn upgrade(db: &mut SqliteConnection, root: &std::path::Path) -
     .execute(&mut *db)
     .await?;
     sqlx::raw_sql(include_str!("qq_groups.sql")).execute(&mut *db).await?;
+    // Preserve the insertion order of existing QQ batches. Keep the trigger
+    // installed so a rollback to a client without enqueue_seq is safe too.
+    let sequenced: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('qq_bridge_outgoing') WHERE name='enqueue_seq')",
+    )
+    .fetch_one(&mut *db)
+    .await?;
+    if !sequenced {
+        sqlx::raw_sql(
+            "ALTER TABLE qq_bridge_outgoing ADD COLUMN enqueue_seq INTEGER;
+             UPDATE qq_bridge_outgoing SET enqueue_seq=rowid;
+             CREATE UNIQUE INDEX qq_outgoing_seq ON qq_bridge_outgoing(enqueue_seq);
+             CREATE INDEX qq_outgoing_claim ON qq_bridge_outgoing(status,enqueue_seq);
+             CREATE TRIGGER qq_outgoing_sequence AFTER INSERT ON qq_bridge_outgoing
+             WHEN NEW.enqueue_seq IS NULL BEGIN
+                 UPDATE qq_bridge_outgoing
+                    SET enqueue_seq=(SELECT COALESCE(MAX(enqueue_seq),0)+1 FROM qq_bridge_outgoing)
+                  WHERE rowid=NEW.rowid;
+             END;",
+        )
+        .execute(&mut *db)
+        .await?;
+    }
     super::run_usage::ensure(db).await?;
     super::persistent::ensure(db).await?;
     sqlx::query(
@@ -299,12 +322,14 @@ pub(super) async fn upgrade(db: &mut SqliteConnection, root: &std::path::Path) -
             external_id TEXT NOT NULL, cwd TEXT NOT NULL
          )",
     ).execute(&mut *db).await?;
+    crate::acp::library::ensure_chat_workspaces(db).await?;
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS mcp_task_receipts (
             call_id TEXT PRIMARY KEY REFERENCES calls(id) ON DELETE CASCADE,
             binding TEXT NOT NULL, remote_id TEXT NOT NULL, deadline_ms INTEGER NOT NULL
          )",
     ).execute(&mut *db).await?;
+    sqlx::raw_sql(include_str!("chatgpt_plan.sql")).execute(&mut *db).await?;
     sqlx::raw_sql(include_str!("read_indexes.sql")).execute(db).await?;
     Ok(())
 }

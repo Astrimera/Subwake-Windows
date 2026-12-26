@@ -39,22 +39,24 @@ pub(super) async fn record(
     let payload_key = format!("incoming_payload:{key}");
     if !new {
         // Rehydrate a pending receipt from an older version only on redelivery.
-        let legacy: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM qq_bridge_incoming WHERE dedup_key=? AND status='received'
-              AND NOT EXISTS(SELECT 1 FROM qq_bridge_state WHERE key=?))",
+        let legacy: Option<String> = sqlx::query_scalar(
+            "SELECT COALESCE(target_chat_id,'top') FROM qq_bridge_incoming
+             WHERE dedup_key=? AND qq_user=? AND status='received'
+               AND NOT EXISTS(SELECT 1 FROM qq_bridge_state WHERE key=?)",
         )
         .bind(key)
+        .bind(user)
         .bind(&payload_key)
-        .fetch_one(&mut *tx)
+        .fetch_optional(&mut *tx)
         .await?;
-        if !legacy {
+        let Some(original) = legacy else {
             return Ok(());
-        }
+        };
         let prior_run: Option<String> = sqlx::query_scalar(
             "SELECT i.run_id FROM inputs i JOIN runs r ON r.id=i.run_id
              WHERE r.chat_id=? AND i.request_key=? LIMIT 1",
         )
-        .bind(target_chat_id)
+        .bind(&original)
         .bind(request_key(key))
         .fetch_optional(&mut *tx)
         .await?;
@@ -62,19 +64,63 @@ pub(super) async fn record(
             finish(&mut tx, key, "chat", Some(&run), "submitted", None).await?;
             return store.commit(tx).await;
         }
+        if original != target_chat_id {
+            finish(&mut tx, key, "chat", None, "revoked", None).await?;
+            return store.commit(tx).await;
+        }
     }
     set_state(&mut tx, &payload_key, &event.to_string()).await?;
     store.commit(tx).await
 }
 
-pub(super) async fn pending(store: &Store) -> Result<Vec<(String, String, String)>> {
+pub(super) async fn pending(store: &Store) -> Result<Vec<(String, String, String, String)>> {
     Ok(sqlx::query_as(
-        "SELECT i.dedup_key,i.qq_user,s.value FROM qq_bridge_state s
+        "SELECT i.dedup_key,i.qq_user,COALESCE(i.target_chat_id,'top'),s.value FROM qq_bridge_state s
          JOIN qq_bridge_incoming i ON i.dedup_key=substr(s.key,length('incoming_payload:')+1)
          WHERE s.key GLOB 'incoming_payload:*' AND i.status='received'
          ORDER BY i.created_at,i.rowid LIMIT 16",
     )
     .fetch_all(&store.pool)
+    .await?)
+}
+
+// Revoke in the binding transaction. A quick A -> B -> A change must not
+// resurrect a message from the previous authorization.
+pub(super) async fn revoke_unbound(db: &mut SqliteConnection) -> Result<()> {
+    let keys: Vec<String> = sqlx::query_scalar(
+        "UPDATE qq_bridge_incoming AS i SET status='revoked'
+         WHERE i.status='received' AND CASE WHEN COALESCE(i.target_chat_id,'top')='top'
+           THEN NOT EXISTS (SELECT 1 FROM qq_bridge_config c, json_each(c.allowed_users) u
+                            WHERE c.id=1 AND u.value=i.qq_user)
+           ELSE NOT EXISTS (SELECT 1 FROM qq_bridge_chat_bindings b
+                            WHERE b.qq_user=i.qq_user AND b.chat_id=i.target_chat_id)
+         END RETURNING dedup_key",
+    )
+    .fetch_all(&mut *db)
+    .await?;
+    for key in keys {
+        sqlx::query("DELETE FROM qq_bridge_state WHERE key=?")
+            .bind(format!("incoming_payload:{key}"))
+            .execute(&mut *db)
+            .await?;
+    }
+    Ok(())
+}
+
+pub(super) async fn matches_pending(
+    db: &mut SqliteConnection,
+    key: &str,
+    user: &str,
+    target: &str,
+) -> Result<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM qq_bridge_incoming WHERE dedup_key=? AND qq_user=?
+          AND COALESCE(target_chat_id,'top')=? AND status='received')",
+    )
+    .bind(key)
+    .bind(user)
+    .bind(target)
+    .fetch_one(db)
     .await?)
 }
 
@@ -129,6 +175,9 @@ pub(super) async fn finish_reply(
     reply: Option<String>,
 ) -> Result<()> {
     let mut tx = store.write().await?;
+    if !matches_pending(&mut tx, key, user, target_chat_id).await? {
+        return Ok(());
+    }
     if let Some(text) = reply {
         enqueue_outgoing_in(
             &mut tx,
@@ -160,12 +209,9 @@ pub(super) async fn submit(
     input: Input,
 ) -> Result<()> {
     let mut tx = store.write().await?;
-    let pending: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM qq_bridge_incoming WHERE dedup_key=? AND qq_user=? AND status='received')",
-    )
-    .bind(key).bind(user).fetch_one(&mut *tx).await?;
-    if !pending {
-        return Ok(());
+    if !matches_pending(&mut tx, key, user, target_chat_id).await? {
+        finish(&mut tx, key, "chat", None, "revoked", None).await?;
+        return store.commit(tx).await;
     }
     let allowed: bool = if target_chat_id == "top" {
         sqlx::query_scalar(

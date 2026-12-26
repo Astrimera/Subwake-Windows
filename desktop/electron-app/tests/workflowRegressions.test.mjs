@@ -79,9 +79,11 @@ test("scheduled v1 tasks persist failures and reconcile a lost run acknowledgmen
   now = failure.nextRunAt;
   await first.tick();
   await waitForStatus(first, "running");
-  for (let i = 0; i < 120; i++) {
+  const deadline = Date.now() + 6000;
+  while (true) {
     const stored = JSON.parse(await readFile(storagePath, "utf8"));
     if (stored[0].runs[0].turnId === "run") break;
+    if (Date.now() > deadline) assert.fail("Acknowledgment never reached disk before restart");
     await delay(15);
   }
   assert.equal(submissions.length, 2);
@@ -95,7 +97,7 @@ test("scheduled v1 tasks persist failures and reconcile a lost run acknowledgmen
   assert.equal(submissions.length, 2);
 });
 
-test("old reversible account backups migrate only when secure storage works", async (t) => {
+test("old subscription backups are retired without reading or decrypting legacy credentials", async (t) => {
   const root = await mkdtemp(path.join(os.tmpdir(), "subwake-vault-migration-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const storagePath = path.join(root, "accounts.json");
@@ -105,17 +107,18 @@ test("old reversible account backups migrate only when secure storage works", as
     encryptedAuthBlob: "plain:" + Buffer.from("fixture-only").toString("base64"),
   }] });
   await writeFile(storagePath, legacy);
-  const unavailable = new AccountsManager({ storagePath, authFilePath });
-  await assert.rejects(unavailable.init(), /secure credential storage/i);
-  assert.equal(await readFile(storagePath, "utf8"), legacy);
-  const safeStorage = {
-    isEncryptionAvailable: () => true,
-    encryptString: (value) => { assert.equal(value, "fixture-only"); return Buffer.from("protected-test"); },
-  };
-  const upgraded = new AccountsManager({ storagePath, authFilePath, safeStorage });
+  const upgraded = new AccountsManager({
+    storagePath, authFilePath, safeStorage: {
+      isEncryptionAvailable: () => true,
+      decryptString: () => assert.fail("must never decrypt old credentials"),
+      encryptString: () => assert.fail("must never reissue old credentials")
+    }
+  });
   const state = await upgraded.init();
+  assert.equal(state.accounts[0].label, "Example");
+  assert.equal(state.accounts[0].status, "needs_auth");
   assert.equal(state.autoManage, false);
   const disk = JSON.parse(await readFile(storagePath, "utf8"));
   assert.equal(disk.version, 2);
-  assert.match(disk.accounts[0].encryptedAuthBlob, /^enc:/);
+  assert.equal(disk.accounts[0].encryptedAuthBlob, undefined);
 });

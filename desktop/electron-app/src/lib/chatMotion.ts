@@ -1,6 +1,33 @@
 import type { ChatStyle } from "./appearanceSettings";
+import type { CoordinatorMessage } from "../types/protocol";
 
 type Viewport = Pick<HTMLElement, "clientHeight" | "scrollHeight" | "scrollTop">;
+
+export function chatReplySignature(messages?: CoordinatorMessage[]) {
+  const last = messages?.at(-1);
+  if (!last) return "";
+  const id = last.stable_key || (last.role === "user" && last.request_id
+    ? `user-req:${last.request_id}` : last.id);
+  return `${id}\0${last.text || ""}`;
+}
+
+// Anchor a visible block, so replies arriving at the other end during the
+// request don't affect the offset. Chromium may already have anchored it.
+export function captureHistoryAnchor(viewport: HTMLElement) {
+  const top = viewport.getBoundingClientRect().top;
+  const blocks = viewport.querySelectorAll<HTMLElement>("[data-block-id]");
+  const anchor = Array.from(blocks).find(block => block.getBoundingClientRect().bottom > top);
+  const offset = anchor && anchor.getBoundingClientRect().top - top;
+  const height = viewport.scrollHeight;
+  const scrollTop = viewport.scrollTop;
+  return () => {
+    if (anchor && offset != null && viewport.contains(anchor)) {
+      viewport.scrollTop += anchor.getBoundingClientRect().top - viewport.getBoundingClientRect().top - offset;
+    } else if (height > 0 && viewport.scrollHeight > height) {
+      viewport.scrollTop = scrollTop + viewport.scrollHeight - height;
+    }
+  };
+}
 
 // Reflow only on a user-initiated switch. Preserve the middle visible block
 // rather than a pixel offset, which changes when earlier replies wrap.

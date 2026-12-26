@@ -31,10 +31,11 @@ pub(super) fn window_desktop_info(hwnd: HWND) -> (Option<bool>, Option<String>) 
     (on_current, desktop_id)
 }
 
-pub(super) fn move_window_to_desktop(hwnd: HWND, desktop_guid: &str) -> Result<()> {
+pub(super) fn move_window_to_desktop(hwnd: HWND, desktop_guid: &str, dispatch: &super::Dispatch<'_>) -> Result<()> {
     let guid = parse_guid(desktop_guid)
         .with_context(|| format!("invalid virtual desktop GUID '{desktop_guid}'"))?;
     let mgr = manager().ok_or_else(|| anyhow!("Windows VirtualDesktopManager is unavailable"))?;
+    dispatch.check()?;
     unsafe { mgr.MoveWindowToDesktop(hwnd, &guid) }.map_err(|err| {
         anyhow!(
             "Windows declined moving this window to virtual desktop {desktop_guid}: {err}. \

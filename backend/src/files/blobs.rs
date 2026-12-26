@@ -192,8 +192,34 @@ pub(crate) fn raster_media(content: &[u8]) -> Option<&'static str> {
     })
 }
 
+fn av_media(name: &str, data: &[u8]) -> Option<&'static str> {
+    // Require both the expected extension and a container signature. A renamed
+    // document must not turn into an upload to a provider's media endpoint.
+    let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
+    let iso = data.get(4..8) == Some(b"ftyp");
+    let webm = data.starts_with(&[0x1a, 0x45, 0xdf, 0xa3]);
+    match ext.as_str() {
+        "wav" if data.starts_with(b"RIFF") && data.get(8..12) == Some(b"WAVE") => Some("audio/wav"),
+        "mp3" if data.starts_with(b"ID3") || matches!(data, [0xff, b, ..] if b & 0xe0 == 0xe0) => Some("audio/mpeg"),
+        "m4a" if iso => Some("audio/mp4"),
+        "opus" | "ogg" | "oga" if data.starts_with(b"OggS") => Some("audio/ogg"),
+        "weba" if webm => Some("audio/webm"),
+        "webm" if webm => {
+            let header = &data[..data.len().min(65536)];
+            if header.windows(2).any(|s| s == b"A_") && !header.windows(2).any(|s| s == b"V_") {
+                Some("audio/webm")
+            } else {
+                Some("video/webm")
+            }
+        }
+        "mp4" | "m4v" if iso => Some("video/mp4"),
+        "mov" if iso => Some("video/quicktime"),
+        _ => None,
+    }
+}
+
 fn media(name: &str, content: &[u8]) -> String {
-    let kind = if let Some(kind) = raster_media(content) { kind } else if name.to_ascii_lowercase().ends_with(".svg") {
+    let kind = if let Some(kind) = raster_media(content).or_else(|| av_media(name, content)) { kind } else if name.to_ascii_lowercase().ends_with(".svg") {
         "image/svg+xml"
     } else if mime_guess::from_path(name)
         .first_raw()

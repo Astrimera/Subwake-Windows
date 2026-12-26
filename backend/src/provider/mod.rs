@@ -2,19 +2,24 @@ pub mod capabilities;
 mod chat;
 pub(crate) mod connection_probe;
 pub mod chatgpt;
-pub(crate) mod chatgpt_affinity;
+pub(crate) mod codex_compat;
 mod encoded;
+pub(crate) mod multimodal;
 mod model_config;
 pub mod preferences;
+mod pricing;
 pub mod registry;
 mod requests;
+pub(crate) use requests::chat_options;
 mod responses;
 mod responses_ws;
 pub(crate) mod diagnostics;
 pub mod secret;
 pub mod services;
 pub mod stream;
+mod stream_usage;
 pub(crate) mod system_proxy;
+mod video_upload;
 #[cfg(test)]
 mod transport_tests;
 
@@ -57,6 +62,14 @@ const ACTIVE_BACKOFF_BASE_MS: u64 = PROD_BACKOFF_BASE_MS;
 
 pub(super) fn is_empty_reply_error(error: &Fault) -> bool {
     error.code == "provider_error" && error.message == EMPTY_REPLY_MESSAGE
+}
+
+// Keep manual retry available, but don't let transport or compaction retry
+// automatically when the provider may already have charged for this turn.
+pub(crate) fn uncertain_response(detail: impl std::fmt::Display) -> Fault {
+    Fault::upstream(format!(
+        "{detail}. The request may already have been processed. Check the reply before retrying."
+    ))
 }
 
 pub(super) fn retry_backoff_base_ms(
@@ -168,20 +181,12 @@ pub struct Prompt<'a> {
     pub service_tier: Option<&'a str>,
     /// Stable routing key for provider prompt caches, such as the chat ID.
     pub cache_key: Option<&'a str>,
-    /// Turn-scoped identifier (run ID) for ChatGPT sticky-routing state
-    /// (`x-codex-turn-state`). Never reuse across distinct turns.
+    /// Run identifier for request diagnostics and local attachments.
     pub turn_id: Option<&'a str>,
     pub instructions: &'a str,
     pub history: &'a [Item],
     pub files: &'a HashMap<String, ContextFile>,
     pub tools: &'a [Definition],
-}
-
-fn is_chatgpt_model_unsupported_error(error: &Fault) -> bool {
-    error
-        .message
-        .to_ascii_lowercase()
-        .contains("not supported when using codex with a chatgpt account")
 }
 
 fn emit_stream_retry_reset(store: Option<&Store>, prompt: &Prompt<'_>) {
@@ -440,7 +445,7 @@ pub(crate) fn chat_reasoning<'a>(items: &'a [Value], binding: &str) -> Option<&'
 
 /// Stream a pre-assembled wire JSON request (used by Codex native mode so its
 /// exact `ResponsesApiRequest` payload reuses Subwake's WebSocket, HTTP SSE,
-/// ChatGPT sticky routing, quota tracking, 401 refresh, 429 failover, and retries).
+/// ChatGPT plan authorization, token refresh and bounded retries).
 #[allow(clippy::too_many_arguments)]
 pub async fn generate_raw_stream<F, Fut, R, RFut>(
     client: &reqwest::Client,
@@ -637,7 +642,6 @@ fn extract_error_detail_and_code(body: &str) -> ProviderErrorDetail {
 }
 
 fn is_transient_403(
-    is_chatgpt: bool,
     headers: &reqwest::header::HeaderMap,
     body_text: Option<&str>,
     parsed_code: Option<&str>,
@@ -690,12 +694,7 @@ fn is_transient_403(
         || body_lower.contains("just a moment")
         || body_lower.contains("attention required")
         || body_lower.contains("cloudflare");
-    if is_cloudflare && looks_html_or_empty {
-        return true;
-    }
-    // ChatGPT/Codex edge occasionally returns bare 403 with stale __cflb/__oailb cookies or
-    // mid-rotation edge state right after a stream disconnect; allow bounded fresh retry.
-    is_chatgpt && looks_html_or_empty
+    is_cloudflare && looks_html_or_empty
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -764,41 +763,50 @@ where
     let endpoint = selected.model.spec.endpoint()?;
     let wire = selected.model.spec.wire;
     let is_chatgpt = selected.is_chatgpt();
+    let store = selected
+        .chatgpt
+        .as_ref()
+        .map(|access| &access.session_store)
+        .or(store);
     let binding = model_binding(selected)?;
-    let use_ws = !compact && responses_ws::should_use(selected, &endpoint);
+    let mut request = request;
+    // All ChatGPT chat requests use the same identifier, including full HTTP
+    // compaction and WebSocket fallback. One-off helpers have no chat key.
+    let routing = codex_compat::Session::for_chat(selected, &binding, prompt);
+    if let Some(session) = &routing {
+        request["prompt_cache_key"] = json!(session.id());
+    }
+    let requested_tier = if is_chatgpt {
+        chatgpt::prepare_plan_request(&mut request, &selected.model.spec)?;
+        chatgpt::plan::service_tier(&request)
+    } else {
+        None
+    };
+    multimodal::resolve(client, store, selected, prompt.turn_id, &mut request, compact).await?;
+    let use_ws = !compact
+        && (!is_chatgpt || prompt.cache_key.is_some_and(|key| !key.is_empty()))
+        && responses_ws::should_use(selected, &endpoint);
     let diagnostics = prompt.cache_key.filter(|key| !key.is_empty() && !compact);
-    let options = diagnostics.map(|_| diagnostics::options(&request)).unwrap_or_default();
-    let request = encoded::Encoded::new(request, use_ws || diagnostics.is_some())?;
+    let negotiate_usage = stream_usage::prepare(wire, &binding, &mut request);
+    let mut negotiate_clock = !compact
+        && !use_ws && !is_chatgpt && endpoint.host_str() != Some("api.openai.com")
+        && multimodal::can_negotiate_clock(&selected.model.spec, &request);
+    if negotiate_clock && multimodal::clock_unavailable(&binding) {
+        multimodal::use_local_clock(&mut request);
+        negotiate_clock = false;
+    }
+    let mut options = diagnostics.map(|_| diagnostics::options(&request)).unwrap_or_default();
+    let mut request = encoded::Encoded::new(request, use_ws || diagnostics.is_some())?;
     {
         let mut active_chatgpt = selected.chatgpt.clone();
-        let mut tried_chatgpt_accounts: HashSet<String> = HashSet::new();
         let mut need_ui_reset = false;
-        let mut upgraded_from_free = false;
         let mut empty_reply_retries: u32 = 0;
-        let mut transient_403_retries: u32 = 0;
         let mut use_fresh_client = false;
         let mut pre_header_failures: u32 = 0;
+        let mut transient_403_retries = 0;
         let mut retry_num: u32 = 0;
         let mut max_retries = MODEL_MAX_ATTEMPTS.saturating_sub(1);
-        let clear_affinity = |access: Option<&chatgpt::ChatgptAccess>| {
-            if is_chatgpt
-                && let Some(acc) = access
-            {
-                chatgpt_affinity::clear_turn_affinity(
-                    &endpoint,
-                    acc,
-                    prompt.cache_key,
-                    prompt.turn_id,
-                );
-            }
-        };
         if use_ws {
-            let ws_access = if is_chatgpt {
-                active_chatgpt.as_ref()
-            } else {
-                None
-            };
-            if !is_chatgpt || ws_access.is_some() {
                 let emitted_any = Arc::new(AtomicBool::new(false));
                 let emitted_text = Arc::clone(&emitted_any);
                 let emitted_reasoning = Arc::clone(&emitted_any);
@@ -807,9 +815,9 @@ where
                 let ws_result = responses_ws::execute(
                     &endpoint,
                     selected,
-                    ws_access,
                     &binding,
                     prompt,
+                    routing.as_ref(),
                     &request,
                     &mut |delta| {
                         let emitted_flag = Arc::clone(&emitted_text);
@@ -841,7 +849,10 @@ where
                     need_ui_reset = true;
                 }
                 match ws_result {
-                    Ok(responses_ws::WsAttempt::Completed(mut reply, transport, bytes)) => {
+                    Ok(responses_ws::WsAttempt::Completed(mut reply, transport, bytes, actual_tier)) => {
+                        if is_chatgpt {
+                            chatgpt::plan::record_tier(&mut reply.usage, requested_tier, actual_tier);
+                        }
                         diagnostics::finish(&mut reply, diagnostics, &binding, &options, &request.prefix,
                             transport, bytes, u32::from(transport == "ws_reconnect"));
                         return Ok(reply);
@@ -852,7 +863,6 @@ where
                     }) => {
                         if reason == EMPTY_REPLY_MESSAGE {
                             empty_reply_retries += 1;
-                            clear_affinity(active_chatgpt.as_ref());
                             retry_num += 1;
                             max_retries = MODEL_MAX_ATTEMPTS;
                             let wait = retry_backoff(1, None);
@@ -875,7 +885,6 @@ where
                         } else if transient_failure
                             && !reason.starts_with("WebSocket upgrade rejected")
                         {
-                            clear_affinity(active_chatgpt.as_ref());
                             use_fresh_client = true;
                             retry_num += 1;
                             max_retries = MODEL_MAX_ATTEMPTS;
@@ -904,8 +913,15 @@ where
                             );
                         }
                     }
+                    Err(error) if is_chatgpt => {
+                        if let (Some(store), Some(access)) = (store, active_chatgpt.as_ref()) {
+                            store.plan_rejection(access, &error.code).await?;
+                        }
+                        // A started plan turn may already consume allowance.
+                        // Only explicit pre-output fallbacks permit a replay.
+                        return Err(error);
+                    }
                     Err(error) if error.is_transient_transport() => {
-                        clear_affinity(active_chatgpt.as_ref());
                         use_fresh_client = true;
                         retry_num += 1;
                         max_retries = MODEL_MAX_ATTEMPTS;
@@ -927,30 +943,6 @@ where
                         tokio::time::sleep(wait).await;
                     }
                     Err(error) if error.is_rate_limited() => {
-                        let mut switched_account = false;
-                        if is_chatgpt
-                            && let (Some(store), Some(access)) = (store, active_chatgpt.as_ref())
-                        {
-                            tried_chatgpt_accounts.insert(access.row_id.clone());
-                            if let Ok(Some(switched)) = store
-                                .try_failover_chatgpt_account_excluding(
-                                    &access.row_id,
-                                    &tried_chatgpt_accounts,
-                                )
-                                .await
-                                && let Ok(next_access) =
-                                    store.chatgpt_access_token(client, None).await
-                            {
-                                tracing::warn!(
-                                    from = %access.row_id,
-                                    to = %switched.id,
-                                    "ChatGPT account rate-limited over WebSocket; switched to backup account"
-                                );
-                                active_chatgpt = Some(next_access);
-                                switched_account = true;
-                            }
-                        }
-                        if !switched_account {
                             if error
                                 .retry_after_ms()
                                 .is_some_and(|ms| ms > MAX_INLINE_RETRY_AFTER_MS)
@@ -975,33 +967,9 @@ where
                                 "Responses WebSocket rate-limited; backing off and retrying over HTTP SSE"
                             );
                             tokio::time::sleep(wait).await;
-                        }
-                    }
-                    Err(error)
-                        if is_chatgpt
-                            && !upgraded_from_free
-                            && is_chatgpt_model_unsupported_error(&error) =>
-                    {
-                        if let (Some(store), Some(access)) = (store, active_chatgpt.as_ref())
-                            && let Ok(Some(switched)) =
-                                store.try_failover_to_paid_chatgpt_account(&access.row_id).await
-                            && let Ok(next_access) =
-                                store.chatgpt_access_token(client, None).await
-                        {
-                            upgraded_from_free = true;
-                            tracing::warn!(
-                                from = %access.row_id,
-                                to = %switched.id,
-                                "ChatGPT account rejected Codex model; switched to paid account and retrying"
-                            );
-                            active_chatgpt = Some(next_access);
-                        } else {
-                            return Err(error);
-                        }
                     }
                     Err(error) => return Err(error),
                 }
-            }
         }
         let mut refreshed_on_401 = false;
         let mut attempt: u32 = 0;
@@ -1024,19 +992,18 @@ where
                 .header(reqwest::header::CONTENT_TYPE, "application/json")
                 .body(request.body.clone());
             if is_chatgpt {
-                let access = active_chatgpt.as_ref().ok_or_else(|| {
-                    Fault::invalid(
-                        "ChatGPT subscription is not connected; sign in or import from Codex",
-                    )
-                })?;
-                call = chatgpt::apply_chatgpt_headers(call, access, true);
-                call = chatgpt_affinity::apply_headers(
-                    call,
-                    &endpoint,
-                    access,
-                    prompt.cache_key,
-                    prompt.turn_id,
-                );
+                let access = active_chatgpt
+                    .as_ref()
+                    .ok_or_else(|| Fault::invalid("Sign in with ChatGPT to continue"))?;
+                if let Some(store) = store {
+                    store.check_plan_selection(access, &selected.model).await?;
+                }
+                if let Some(session) = &routing {
+                    call = call.headers(session.headers());
+                }
+                call = call
+                    .bearer_auth(&access.access_token)
+                    .header(reqwest::header::ACCEPT, "text/event-stream");
             } else if let Some(key) = &selected.secret {
                 call = call.bearer_auth(key);
             }
@@ -1051,36 +1018,28 @@ where
                 );
             }
             let failure = match response {
+                // A POST may already have reached the upstream even when the
+                // response headers are lost. Only connect failures prove it
+                // was never submitted. Explicit rejections are handled below.
+                Err(_) if is_chatgpt => {
+                    return Err(uncertain_response(
+                        "ChatGPT request timed out waiting for HTTP response headers",
+                    ));
+                }
+                Ok(Err(error)) if is_chatgpt && !error.is_connect() => {
+                    return Err(uncertain_response(describe_reqwest_send_error(&error)));
+                }
                 Err(_) => {
                     use_fresh_client = true;
                     pre_header_failures += 1;
-                    clear_affinity(active_chatgpt.as_ref());
                     Fault::upstream_transport(
                         "model request timed out waiting for the first response",
                     )
                 }
                 Ok(Ok(response)) if response.status().is_success() => {
-                    if is_chatgpt
-                        && let Some(access) = active_chatgpt.as_ref()
-                    {
-                        chatgpt_affinity::observe_response(
-                            &endpoint,
-                            access,
-                            prompt.cache_key,
-                            prompt.turn_id,
-                            response.headers(),
-                        );
-                        if let Some(store) = store {
-                            store
-                                .record_chatgpt_header_quota(&access.row_id, response.headers())
-                                .await;
-                        }
+                    if let Some(session) = &routing {
+                        session.remember(response.headers());
                     }
-                    let turn_access = if is_chatgpt {
-                        active_chatgpt.as_ref()
-                    } else {
-                        None
-                    };
                     let emitted_any = Arc::new(AtomicBool::new(false));
                     let emitted_text = Arc::clone(&emitted_any);
                     let emitted_reasoning = Arc::clone(&emitted_any);
@@ -1091,9 +1050,7 @@ where
                         wire,
                         is_chatgpt,
                         &binding,
-                        &endpoint,
-                        turn_access,
-                        prompt.turn_id,
+                        requested_tier,
                         &mut |delta| {
                             let emitted_flag = Arc::clone(&emitted_text);
                             let callback = Arc::clone(&text_callback);
@@ -1130,36 +1087,32 @@ where
                                 transport, request.body.len(), retry_num);
                             return Ok(reply);
                         }
+                        Err(error)
+                            if is_chatgpt
+                                && (error.code.starts_with("subscription_sharing_")
+                                    || error.code == chatgpt::plan::REVOKED) =>
+                        {
+                            if let (Some(store), Some(access)) = (store, active_chatgpt.as_ref()) {
+                                store.plan_rejection(access, error.code).await?;
+                            }
+                            return Err(error);
+                        }
+                        // A successful HTTP response is enough to make replay
+                        // unsafe. Creation, tool deltas and buffered reasoning
+                        // need not invoke either UI callback before a disconnect.
+                        Err(error) if is_chatgpt => {
+                            if error.is_transient_transport() {
+                                return Err(uncertain_response(format!(
+                                    "ChatGPT stream interrupted ({error})"
+                                )));
+                            }
+                            return Err(error);
+                        }
                         Err(error) if error.is_transient_transport() => {
                             use_fresh_client = true;
-                            clear_affinity(active_chatgpt.as_ref());
                             error
                         }
                         Err(error) if error.is_rate_limited() => {
-                            if is_chatgpt
-                                && let (Some(store), Some(access)) =
-                                    (store, active_chatgpt.as_ref())
-                            {
-                                tried_chatgpt_accounts.insert(access.row_id.clone());
-                                if let Ok(Some(switched)) = store
-                                    .try_failover_chatgpt_account_excluding(
-                                        &access.row_id,
-                                        &tried_chatgpt_accounts,
-                                    )
-                                    .await
-                                    && let Ok(next_access) =
-                                        store.chatgpt_access_token(active_client, None).await
-                                {
-                                    tracing::warn!(
-                                        from = %access.row_id,
-                                        to = %switched.id,
-                                        "ChatGPT account rate-limited in stream; switched to backup account"
-                                    );
-                                    active_chatgpt = Some(next_access);
-                                    attempt = attempt.saturating_sub(1);
-                                    continue;
-                                }
-                            }
                             if error
                                 .retry_after_ms()
                                 .is_some_and(|ms| ms > MAX_INLINE_RETRY_AFTER_MS)
@@ -1169,36 +1122,11 @@ where
                             error
                         }
                         Err(error) if is_empty_reply_error(&error) => {
-                            clear_affinity(active_chatgpt.as_ref());
                             if empty_reply_retries >= EMPTY_REPLY_MAX_RETRIES {
                                 return Err(error);
                             }
                             empty_reply_retries += 1;
                             error
-                        }
-                        Err(error)
-                            if is_chatgpt
-                                && !upgraded_from_free
-                                && is_chatgpt_model_unsupported_error(&error) =>
-                        {
-                            if let (Some(store), Some(access)) = (store, active_chatgpt.as_ref())
-                                && let Ok(Some(switched)) = store
-                                    .try_failover_to_paid_chatgpt_account(&access.row_id)
-                                    .await
-                                && let Ok(next_access) =
-                                    store.chatgpt_access_token(active_client, None).await
-                            {
-                                upgraded_from_free = true;
-                                tracing::warn!(
-                                    from = %access.row_id,
-                                    to = %switched.id,
-                                    "ChatGPT account rejected Codex model over SSE; switched to paid account and retrying"
-                                );
-                                active_chatgpt = Some(next_access);
-                                attempt = attempt.saturating_sub(1);
-                                continue;
-                            }
-                            return Err(error);
                         }
                         Err(error) => return Err(error),
                     }
@@ -1206,60 +1134,37 @@ where
                 Ok(Ok(response)) => {
                     let status = response.status();
                     let headers = response.headers().clone();
-                    if is_chatgpt
-                        && status == StatusCode::UNAUTHORIZED
-                        && !refreshed_on_401
-                        && attempt < MODEL_MAX_ATTEMPTS
-                        && let Some(store) = store
-                    {
-                        refreshed_on_401 = true;
-                        clear_affinity(active_chatgpt.as_ref());
-                        match store
-                            .chatgpt_access_token(active_client, active_chatgpt.as_ref())
+                    if is_chatgpt {
+                        let rid = chatgpt::plan::request_id(&headers);
+                        let body = read_error_body_snippet(response)
                             .await
-                        {
-                            Ok(next) => {
-                                active_chatgpt = Some(next);
+                            .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                            .unwrap_or(Value::Null);
+                        let code = chatgpt::plan::error_code(&body);
+                        if let (Some(store), Some(access)) = (store, active_chatgpt.as_ref()) {
+                            store.plan_rejection(access, code).await?;
+                            if !refreshed_on_401 && chatgpt::plan::should_refresh(status, code) {
+                                refreshed_on_401 = true;
+                                active_chatgpt = Some(
+                                    store
+                                        .chatgpt_access_token(active_client, Some(access))
+                                        .await?,
+                                );
                                 attempt = attempt.saturating_sub(1);
                                 continue;
                             }
-                            Err(err) if err.is_transient_transport() => {
-                                refreshed_on_401 = false;
-                                use_fresh_client = true;
-                                err
-                            }
-                            Err(err) => return Err(err),
                         }
+                        let err = chatgpt::plan_error(status, &body, rid.as_deref());
+                        if !status.is_server_error() || attempt >= 3 {
+                            return Err(err);
+                        }
+                        use_fresh_client = true;
+                        Fault::upstream_transport_with_retry_after(
+                            err.message,
+                            parse_retry_after_ms(&headers),
+                        )
                     } else if status == StatusCode::TOO_MANY_REQUESTS {
                         let retry_after_ms = parse_retry_after_ms(&headers);
-                        if is_chatgpt
-                            && let (Some(store), Some(access)) = (store, active_chatgpt.as_ref())
-                        {
-                            store
-                                .record_chatgpt_header_quota(&access.row_id, &headers)
-                                .await;
-                            tried_chatgpt_accounts.insert(access.row_id.clone());
-                            if let Ok(Some(switched)) = store
-                                .try_failover_chatgpt_account_excluding(
-                                    &access.row_id,
-                                    &tried_chatgpt_accounts,
-                                )
-                                .await
-                            {
-                                tracing::warn!(
-                                    from = %access.row_id,
-                                    to = %switched.id,
-                                    "ChatGPT account hit HTTP 429; automatically switched to backup account"
-                                );
-                                if let Ok(next_access) =
-                                    store.chatgpt_access_token(active_client, None).await
-                                {
-                                    active_chatgpt = Some(next_access);
-                                    attempt = attempt.saturating_sub(1);
-                                    continue;
-                                }
-                            }
-                        }
                         let body_retry = read_error_body_snippet(response)
                             .await
                             .and_then(|body| parse_retry_after_from_body(&body));
@@ -1280,17 +1185,38 @@ where
                             .as_deref()
                             .map(extract_error_detail_and_code)
                             .unwrap_or_default();
-                        let fallback_detail = if is_chatgpt && status == StatusCode::BAD_REQUEST {
-                            body_text
-                                .as_deref()
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_owned)
-                        } else {
-                            None
-                        };
+                        if negotiate_usage && attempt == 1
+                            && matches!(status, StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY)
+                            && parse_retry_after_ms(&headers).is_none()
+                            && body_text.as_deref().is_some_and(stream_usage::rejected)
+                        {
+                            let mut local: Value = serde_json::from_slice(&request.body)?;
+                            stream_usage::remove(&mut local);
+                            options = diagnostics.map(|_| diagnostics::options(&local)).unwrap_or_default();
+                            request = encoded::Encoded::new(local, diagnostics.is_some())?;
+                            stream_usage::remember(&binding);
+                            retry_num += 1;
+                            continue;
+                        }
+                        if negotiate_clock && attempt == 1
+                            && matches!(status, StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY)
+                            && parse_retry_after_ms(&headers).is_none()
+                            && detail.message.as_deref().or(body_text.as_deref())
+                                .is_some_and(multimodal::clock_rejected)
+                        {
+                            // A preflight rejection only. Reuse the exact media and
+                            // input, with no upload, new run or provider change.
+                            let mut local: Value = serde_json::from_slice(&request.body)?;
+                            multimodal::use_local_clock(&mut local);
+                            options = diagnostics.map(|_| diagnostics::options(&local)).unwrap_or_default();
+                            request = encoded::Encoded::new(local, diagnostics.is_some())?;
+                            multimodal::remember_clock_rejection(&binding);
+                            negotiate_clock = false;
+                            retry_num += 1;
+                            tracing::info!("gateway rejected hosted clock, continuing with local Persistent tools");
+                            continue;
+                        }
                         let error_msg = detail.message
-                            .or(fallback_detail)
                             .unwrap_or_else(|| {
                                 format!("model service returned HTTP {}", status.as_u16())
                             });
@@ -1301,31 +1227,10 @@ where
                             error.effort_fallback = detail.effort_fallback;
                             error.effort_rejected = detail.effort_rejected || detail.effort_fallback.is_some();
                         }
-                        if is_chatgpt
-                            && !upgraded_from_free
-                            && is_chatgpt_model_unsupported_error(&error)
-                            && let (Some(store), Some(access)) = (store, active_chatgpt.as_ref())
-                            && let Ok(Some(switched)) = store
-                                .try_failover_to_paid_chatgpt_account(&access.row_id)
-                                .await
-                            && let Ok(next_access) =
-                                store.chatgpt_access_token(active_client, None).await
-                        {
-                            upgraded_from_free = true;
-                            tracing::warn!(
-                                from = %access.row_id,
-                                to = %switched.id,
-                                "ChatGPT account rejected Codex model (HTTP 400); switched to paid account and retrying"
-                            );
-                            active_chatgpt = Some(next_access);
-                            attempt = attempt.saturating_sub(1);
-                            continue;
-                        }
                         let retryable_status = status.is_server_error()
                             || status == StatusCode::REQUEST_TIMEOUT
                             || status == StatusCode::TOO_EARLY;
                         if retryable_status {
-                            clear_affinity(active_chatgpt.as_ref());
                             use_fresh_client = true;
                             let retry_after_ms = parse_retry_after_ms(&headers);
                             Fault::upstream_transport_with_retry_after(
@@ -1335,28 +1240,13 @@ where
                         } else if status == StatusCode::FORBIDDEN
                             && transient_403_retries < TRANSIENT_403_MAX_RETRIES
                             && is_transient_403(
-                                is_chatgpt,
                                 &headers,
                                 body_text.as_deref(),
                                 detail.code.as_deref(),
                             )
                         {
                             transient_403_retries += 1;
-                            clear_affinity(active_chatgpt.as_ref());
                             use_fresh_client = true;
-                            if is_chatgpt && let Some(store) = store {
-                                // First transient 403 picks up any concurrently refreshed token from DB;
-                                // second transient 403 forces a fresh token refresh once if not yet tried.
-                                let rejected = if transient_403_retries >= 2 && !refreshed_on_401 {
-                                    refreshed_on_401 = true;
-                                    active_chatgpt.as_ref()
-                                } else {
-                                    None
-                                };
-                                if let Ok(next) = store.chatgpt_access_token(active_client, rejected).await {
-                                    active_chatgpt = Some(next);
-                                }
-                            }
                             Fault::upstream_transport(error.message)
                         } else {
                             return Err(error);
@@ -1366,7 +1256,6 @@ where
                 Ok(Err(error)) => {
                     use_fresh_client = true;
                     pre_header_failures += 1;
-                    clear_affinity(active_chatgpt.as_ref());
                     describe_reqwest_send_error(&error)
                 }
             };
@@ -1414,9 +1303,7 @@ async fn read_reply<F, Fut, R, RFut>(
     wire: Wire,
     is_chatgpt: bool,
     binding: &str,
-    endpoint: &reqwest::Url,
-    access: Option<&chatgpt::ChatgptAccess>,
-    turn_id: Option<&str>,
+    requested_tier: Option<&str>,
     text: &mut F,
     reasoning: &mut R,
 ) -> Result<Reply>
@@ -1426,6 +1313,9 @@ where
     R: FnMut(String) -> RFut + Send,
     RFut: Future<Output = Result<()>> + Send,
 {
+    let mut completed = false;
+    let mut actual_tier = None;
+    let request_id = chatgpt::plan::request_id(response.headers());
     let content_type = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -1434,6 +1324,11 @@ where
         .unwrap_or("");
     let streamed =
         content_type.starts_with("text/event-stream") || (is_chatgpt && content_type.is_empty());
+    if is_chatgpt && !streamed {
+        return Err(Fault::upstream(
+            "Expected ChatGPT to stream a Responses event stream",
+        ));
+    }
     let mut reply = if streamed {
         let mut frames = Box::pin(stream::frames(response));
         let mut responses = responses::ResponseEvents::default();
@@ -1497,6 +1392,14 @@ where
                     break;
                 }
                 stream::Frame::Data(value) => match wire {
+                    Wire::Responses if is_chatgpt => {
+                        chatgpt::plan::inspect_event(&value, request_id.as_deref())?;
+                        if value["type"] == "response.completed" {
+                            completed = true;
+                            actual_tier = chatgpt::plan::service_tier(&value["response"]);
+                        }
+                        responses.push_event(value)?
+                    }
                     Wire::Responses => responses.push_event(value)?,
                     Wire::ChatCompletions => chat.push(value)?,
                 },
@@ -1534,11 +1437,6 @@ where
                 responses::StreamEvent::Progress => {
                     last_progress = tokio::time::Instant::now();
                 }
-                responses::StreamEvent::TurnState(token) => {
-                    if let Some(access) = access {
-                        chatgpt_affinity::observe_turn_state(endpoint, access, turn_id, &token);
-                    }
-                }
                 _ => {
                     if !pending.is_empty() {
                         text(std::mem::take(&mut pending)).await?;
@@ -1560,6 +1458,11 @@ where
         if !pending.is_empty() {
             text(pending).await?;
         }
+        if is_chatgpt && !completed {
+            return Err(Fault::upstream(
+                "ChatGPT stream ended before response.completed. Check the partial reply before retrying.",
+            ));
+        }
         match wire {
             Wire::Responses => responses.result(binding)?,
             Wire::ChatCompletions => chat.result(done, binding)?,
@@ -1577,6 +1480,9 @@ where
             Wire::ChatCompletions => chat::json_result(&body, binding)?,
         }
     };
+    if is_chatgpt {
+        chatgpt::plan::record_tier(&mut reply.usage, requested_tier, actual_tier);
+    }
     reply.streamed = streamed;
     validate_reply(&reply)?;
     Ok(reply)
@@ -1654,14 +1560,6 @@ fn parse_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<i64> {
         if let Some(ms) = parse_duration_hint_ms(raw.trim()) {
             return Some(ms);
         }
-    }
-    if let Some(raw) = headers
-        .get("x-codex-primary-reset-after-seconds")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<i64>().ok())
-        && raw > 0
-    {
-        return Some((raw.min(86_400)) * 1000);
     }
     None
 }

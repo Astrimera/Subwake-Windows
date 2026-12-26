@@ -16,18 +16,18 @@ const mod = await import(
   `data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].contents).toString("base64")}`,
 );
 
-it("defaults missing import metadata to all seven reasoning levels", () => {
+it("defaults missing import metadata to six reasoning levels", () => {
   assert.deepEqual(mod.normalizeImportedReasoningEfforts(null), [
-    "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+    "minimal", "low", "medium", "high", "xhigh", "max",
   ]);
   assert.deepEqual(mod.normalizeImportedReasoningEfforts([]), [
-    "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+    "minimal", "low", "medium", "high", "xhigh", "max",
   ]);
 });
 
 it("maps advertised aliases and keeps provider-specific levels", () => {
   assert.deepEqual(
-    mod.normalizeImportedReasoningEfforts(["very-low", "high", "maximum", "vendor-depth"]),
+    mod.normalizeImportedReasoningEfforts(["very-low", "high", "maximum", "ultra", "vendor-depth"]),
     ["minimal", "high", "max", "vendor-depth"],
   );
 });

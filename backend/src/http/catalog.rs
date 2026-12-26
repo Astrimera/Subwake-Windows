@@ -19,6 +19,7 @@ pub fn routes() -> Router<Arc<Service>> {
         .route("/models", get(models).post(create_model))
         .route("/models/{id}", put(update_model).delete(remove_model))
         .route("/models/{id}/probe", post(probe))
+        .route("/model-preferences/default", put(set_default_model))
         .route(
             "/model-preferences",
             get(model_preferences).put(set_model_preferences),
@@ -75,6 +76,24 @@ async fn models(State(s): State<Arc<Service>>) -> Result<Json<Value>> {
 }
 async fn model_preferences(State(s): State<Arc<Service>>) -> Result<Json<ModelPreferences>> {
     Ok(Json(s.store.model_preferences().await?))
+}
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DefaultModelInput {
+    // Require an explicit null to restore automatic selection.
+    model_id: Value,
+}
+async fn set_default_model(
+    State(s): State<Arc<Service>>,
+    Body(input): Body<DefaultModelInput>,
+) -> Result<Json<Value>> {
+    let id = match &input.model_id {
+        Value::String(id) if !id.is_empty() => Some(id.as_str()),
+        Value::Null => None,
+        _ => return Err(crate::error::Fault::invalid("expected a model ID or null")),
+    };
+    s.store.set_default_model(id).await?;
+    Ok(Json(json!({"model_id": id})))
 }
 async fn set_model_preferences(
     State(s): State<Arc<Service>>,

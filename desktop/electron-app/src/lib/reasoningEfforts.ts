@@ -1,7 +1,7 @@
 /**
- * The seven reasoning levels exposed by Subwake for imported API models.
+ * The six reasoning levels exposed by Subwake for imported API models.
  * `none` remains available as an explicit opt-out in the model editor, but it
- * is not part of the default seven-level capability set.
+ * is not part of the default six-level capability set.
  */
 export const DEFAULT_REASONING_EFFORTS = [
   "minimal",
@@ -10,7 +10,6 @@ export const DEFAULT_REASONING_EFFORTS = [
   "high",
   "xhigh",
   "max",
-  "ultra",
 ] as const;
 
 const EFFORT_ORDER = ["none", ...DEFAULT_REASONING_EFFORTS] as const;
@@ -31,7 +30,8 @@ const EFFORT_ALIASES: Record<string, string> = {
   extra_high: "xhigh",
   "extra-high": "xhigh",
   maximum: "max",
-  extreme: "ultra",
+  extreme: "max",
+  ultra: "max",
 };
 
 function normalizeEffort(value: unknown): string {
@@ -46,7 +46,7 @@ function normalizeEffort(value: unknown): string {
 
 /**
  * Normalize advertised effort names while retaining provider-specific names.
- * Unknown or missing metadata falls back to all seven standard levels so an
+ * Unknown or missing metadata falls back to the six standard levels so an
  * imported model is usable immediately. Callers that edit an existing model
  * should pass the saved array directly when an empty array is intentional.
  */

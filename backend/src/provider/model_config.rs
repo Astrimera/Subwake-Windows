@@ -4,10 +4,10 @@ use crate::types::nonempty;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 
-/// Standard seven-level reasoning capability set used for newly imported API
+/// Standard reasoning capability set used for newly imported API
 /// models when the provider does not advertise a list.
-pub const DEFAULT_REASONING_EFFORTS: [&str; 7] = [
-    "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
+pub const DEFAULT_REASONING_EFFORTS: [&str; 6] = [
+    "minimal", "low", "medium", "high", "xhigh", "max",
 ];
 
 pub fn default_reasoning_efforts() -> Vec<String> {
@@ -95,6 +95,16 @@ impl ContextPolicy {
     }
 }
 
+/// A native Responses deadline requires a hosted clock. Compatible gateways
+/// can instead use Subwake's durable sleep, resume, and local clock tools.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PersistentMode {
+    Native,
+    Local,
+    Off,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelSpec {
@@ -113,15 +123,21 @@ pub struct ModelSpec {
     pub efforts: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub service_tiers: Vec<ServiceTierOption>,
-    #[serde(default)]
+    #[serde(default = "enabled_by_default")]
     pub image_input: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_input: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_input: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persistent_mode: Option<PersistentMode>,
     #[serde(default)]
     pub input_price: Option<f64>,
     #[serde(default)]
     pub output_price: Option<f64>,
     #[serde(default)]
     pub api_key_env: Option<String>,
-    #[serde(default = "stream_default")]
+    #[serde(default = "enabled_by_default")]
     pub stream: bool,
     /// Optional per-model verbosity preference (`low` | `medium` | `high`) sent on Responses API.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -168,26 +184,21 @@ pub fn normalize_chatgpt_service_tier(raw: Option<&str>, model: &ModelSpec) -> O
         "fast" | "priority" => "priority",
         other => other,
     };
-    if !model.service_tiers.is_empty() {
-        if let Some(found) = model.service_tiers.iter().find(|tier| {
+    model
+        .service_tiers
+        .iter()
+        .find(|tier| {
             tier.id.eq_ignore_ascii_case(canonical)
                 || tier.id.eq_ignore_ascii_case(&lowered)
                 || tier.name.eq_ignore_ascii_case(&lowered)
-        }) {
-            return Some(found.id.clone());
-        }
-        return None;
-    }
-    match canonical {
-        "priority" | "ultrafast" => Some(canonical.to_owned()),
-        _ => None,
-    }
+        })
+        .map(|tier| tier.id.clone())
 }
 
 fn default_context() -> usize {
-    32_768
+    272_000
 }
-fn stream_default() -> bool {
+fn enabled_by_default() -> bool {
     true
 }
 
@@ -225,6 +236,64 @@ pub struct Model {
 }
 
 impl ModelSpec {
+    pub(crate) fn is_astra63(&self) -> bool {
+        super::pricing::model_slug(&self.model) == "gpt-6.3-astra"
+    }
+
+    pub(crate) fn accepts_audio(&self) -> bool {
+        self.audio_input.unwrap_or_else(|| matches!(super::pricing::model_slug(&self.model).as_str(),
+            "gpt-6.3-astra" | "gpt-audio" | "gpt-audio-mini" | "gpt-audio-1.5" |
+            "gpt-4o-audio-preview" | "gpt-4o-mini-audio-preview"))
+    }
+
+    pub(crate) fn accepts_video(&self) -> bool {
+        self.video_input.unwrap_or_else(|| self.is_astra63())
+    }
+
+    pub(crate) fn native_persistent(&self) -> bool {
+        self.auth.is_api() && self.is_astra63() && match self.persistent_mode {
+            Some(PersistentMode::Off | PersistentMode::Local) => false,
+            Some(PersistentMode::Native) => true,
+            None => self.wire == Wire::Responses,
+        }
+    }
+
+    pub(crate) fn canonical_effort<'a>(&self, level: &'a str) -> &'a str {
+        if level.eq_ignore_ascii_case("ultra")
+            && (self.auth == ModelAuth::Chatgpt || super::pricing::model_slug(&self.model).starts_with("gpt-"))
+        {
+            "max"
+        } else {
+            level
+        }
+    }
+
+    // Project an effective catalog for old records too. No write-back to the
+    // user's database is needed when an application update adds a capability.
+    pub(crate) fn normalize_capabilities(&mut self) {
+        let mut levels = Vec::new();
+        for raw in &self.efforts {
+            let level = self.canonical_effort(raw);
+            if !levels.iter().any(|l| l == level) {
+                levels.push(level.to_owned());
+            }
+        }
+        if let Some(default) = &self.default_reasoning_level {
+            self.default_reasoning_level = Some(self.canonical_effort(default).to_owned());
+        }
+        if self.auth.is_api() && self.is_astra63() {
+            if self.persistent_mode == Some(PersistentMode::Off) {
+                levels.retain(|s| s != "persistent");
+                if self.default_reasoning_level.as_deref() == Some("persistent") {
+                    self.default_reasoning_level = None;
+                }
+            } else if !levels.iter().any(|s| s == "persistent") && levels.len() < 16 {
+                levels.push("persistent".into());
+            }
+        }
+        self.efforts = levels;
+    }
+
     /// Only catalog metadata already held by the backend can authorize a larger window.
     pub(super) fn select_context(&mut self, choice: ContextSelection) -> Result<()> {
         let policy = self.context_policy.as_mut().ok_or_else(|| {
@@ -278,7 +347,7 @@ impl ModelSpec {
             url.set_path(&format!("{current}/{required}"));
         }
         if self.auth == ModelAuth::Chatgpt {
-            let trusted = format!("{}/responses", super::chatgpt::codex_responses_base());
+            let trusted = format!("{}/responses", super::chatgpt::api_base());
             if self.wire != Wire::Responses || url.as_str() != trusted {
                 return Err(Fault::invalid(
                     "subscription models require the managed Responses endpoint",

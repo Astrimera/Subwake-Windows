@@ -1,8 +1,25 @@
 import { defineConfig } from "vite";
+import { readFileSync } from "node:fs";
 import path from "node:path";
 
 export default defineConfig({
   base: "./",
+  plugins: [{
+    // The installer ships dist/ and electron/ without node_modules. Expose
+    // the same parser used by the renderer to the packaged main process.
+    name: "packaged-config-toml",
+    apply: "build",
+    buildStart() {
+      this.emitFile({
+        type: "chunk", id: path.resolve(__dirname, "electron/configToml.mjs"),
+        fileName: "configToml.mjs", preserveSignature: "strict",
+      });
+      this.emitFile({
+        type: "asset", fileName: "confbox-LICENSE.txt",
+        source: readFileSync(path.resolve(path.dirname(require.resolve("confbox/toml")), "../LICENSE")),
+      });
+    },
+  }],
   esbuild: {
     jsx: "automatic",
   },

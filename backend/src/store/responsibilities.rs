@@ -19,6 +19,12 @@ pub const MAX_WAKEUP_HOPS: i64 = 8;
 pub(crate) const FOLLOWUP_NOTICE_PREFIX: &str = "[预约复查提醒 / Scheduled Follow-up]";
 const MAX_COALESCED_EVENTS: usize = 20;
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DueBatch {
+    Scheduled,
+    Probes,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum WorkTrigger {
@@ -1181,7 +1187,18 @@ impl Store {
         Ok(response)
     }
 
+    #[cfg(test)]
     pub async fn due_responsibilities(&self, ts: i64) -> Result<Vec<Responsibility>> {
+        self.due_responsibility_batch(ts, None).await
+    }
+
+    pub(crate) async fn due_responsibility_batch(
+        &self,
+        ts: i64,
+        batch: Option<DueBatch>,
+    ) -> Result<Vec<Responsibility>> {
+        // Filter before applying the limit so a full batch of slow probes
+        // cannot hide a due interval or calendar item from its own poller.
         Ok(sqlx::query_as(
             "SELECT w.* FROM responsibilities w
              LEFT JOIN responsibility_probe_slots p ON p.responsibility_id=w.id
@@ -1199,10 +1216,12 @@ impl Store {
                AND w.next_at IS NOT NULL
                AND w.next_at<=?
                AND (w.limited_until IS NULL OR w.limited_until<=?)
+               AND (?3 IS NULL OR (json_extract(w.plan,'$.trigger.kind') IN ('http_probe','command_probe','github'))=?3)
              ORDER BY CASE WHEN p.state IN ('pending','running') THEN p.checked_at ELSE w.next_at END, w.id LIMIT 16",
         )
         .bind(ts)
         .bind(ts)
+        .bind(batch.map(|kind| matches!(kind, DueBatch::Probes)))
         .fetch_all(&self.pool)
         .await?)
     }
@@ -2357,6 +2376,45 @@ mod tests {
         assert!(is_silent_reply("  [silent] 无变化 "));
         assert!(is_silent_reply("HEARTBEAT_OK"));
         assert!(!is_silent_reply("发现了 2 条新公告，请查看。"));
+    }
+
+    #[tokio::test]
+    async fn probe_backlog_cannot_hide_a_due_timer_or_duplicate_its_run() -> anyhow::Result<()> {
+        let (_storage, store) = crate::store::regressions::fresh().await?;
+        let mut plan: WorkPlan = serde_json::from_value(json!({
+            "title":"Fixture", "objective":"Inspect", "deliverable":"Report changes",
+            "trigger":{"kind":"http_probe","url":"https://example.invalid","minutes":5}
+        }))?;
+        for index in 0..16 {
+            store
+                .create_responsibility(NewResponsibility {
+                    request_id: format!("probe-{index}"),
+                    plan: plan.clone(),
+                    project_id: None,
+                    local_delivery: None,
+                })
+                .await?;
+        }
+        plan.trigger = WorkTrigger::Interval { minutes: 1 };
+        let timer = store
+            .create_responsibility(NewResponsibility {
+                request_id: "timer".into(),
+                plan,
+                project_id: None,
+                local_delivery: None,
+            })
+            .await?;
+        let ts = timer.next_at.unwrap();
+        let probes = store.due_responsibility_batch(ts, Some(DueBatch::Probes)).await?;
+        assert_eq!(probes.len(), 16);
+        assert!(probes.iter().all(|item| item.id != timer.id));
+        let timers = store.due_responsibility_batch(ts, Some(DueBatch::Scheduled)).await?;
+        assert_eq!(timers.len(), 1);
+        assert_eq!(timers[0].id, timer.id);
+        store.complete_due(timers[0].clone(), None, ts).await?;
+        store.complete_due(timer.clone(), None, ts).await?;
+        assert_eq!(store.runs(Some(&timer.chat_id), None, 10).await?.len(), 1);
+        Ok(())
     }
 
     #[tokio::test]

@@ -5900,3 +5900,5 @@
     flex-direction: column;
   }
 }
+
+.cy-intensity-price-source { color: var(--fg-muted); font-size: 11px; }

@@ -12,7 +12,7 @@ const bundle = buildSync({
   entryPoints: [fileURLToPath(new URL("../src/lib/desktopWorkers.ts", import.meta.url))],
   bundle: true, write: false, format: "esm", platform: "node",
 });
-const { desktopBinding, desktopSuggestions, desktopTextValid, desktopPeers, requiresReadOnly, isDesktopWorker,
+const { desktopBinding, desktopSuggestions, desktopTextValid, desktopPeers, requiresReadOnly, supportsWorkerPlan, isDesktopWorker,
   harnessBinding, harnessTarget, isHarnessWorker, isHarnessApp, desktopLibrary } =
   await import("data:text/javascript;base64," + Buffer.from(bundle.outputFiles[0].contents).toString("base64"));
 const apps = ["chatgpt-desktop", "claude-desktop", "antigravity-desktop"].map((kind) => ({
@@ -155,11 +155,27 @@ it("permits only GET for desktop status, session discovery and message preview i
 });
 
 it("prevents selection when the current chat requires read-only execution", () => {
+  assert.equal(requiresReadOnly({ collaboration_mode: " Plan " }), true);
+  assert.equal(requiresReadOnly({ sandbox_mode: "\tREAD_ONLY " }), true);
   assert.equal(requiresReadOnly({ collaboration_mode: "plan" }), true);
   assert.equal(requiresReadOnly({ sandbox_mode: "read_only" }), true);
   assert.equal(requiresReadOnly({ permission_ceiling: { write: "deny" } }), true);
   assert.equal(requiresReadOnly({ collaboration_mode: "default" }), false);
   assert.equal(requiresReadOnly(null), false);
+});
+
+it("only offers planning for an enabled CLI with a known read-only capability", () => {
+  const cli = { kind: "gemini", enabled: true, protocol: "cli", read_only_supported: true };
+  assert.equal(supportsWorkerPlan(cli), true);
+  assert.equal(supportsWorkerPlan({ ...cli, protocol: "auto" }), true);
+  assert.equal(supportsWorkerPlan({ ...cli, protocol: "auto", kind: "custom" }), false);
+  for (const protocol of ["acp", "desktop", "unknown"]) {
+    assert.equal(supportsWorkerPlan({ ...cli, protocol }), false);
+  }
+  assert.equal(supportsWorkerPlan({ ...cli, read_only_supported: false }), false);
+  assert.equal(supportsWorkerPlan({ ...cli, read_only_supported: undefined }), false);
+  assert.equal(supportsWorkerPlan({ ...cli, enabled: false }), false);
+  assert.equal(supportsWorkerPlan(null), false);
 });
 
 it("checks UTF-8 bytes and null characters before creating a desktop prompt", () => {
@@ -169,9 +185,9 @@ it("checks UTF-8 bytes and null characters before creating a desktop prompt", ()
   assert.equal(desktopTextValid("a\0b"), false);
 });
 
-it("configures, binds, launches and releases MCP App peers through the rendered React panel", { timeout: 35000 }, (t) => {
+function renderPanel(t, name) {
   const require = createRequire(import.meta.url);
-  const fixture = (ext) => fileURLToPath(new URL("./fixtures/desktopWorkers." + ext, import.meta.url));
+  const fixture = (ext) => fileURLToPath(new URL("./fixtures/" + (ext === "cjs" ? "desktopWorkers" : name) + "." + ext, import.meta.url));
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "subwake-peer-panel-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 }));
   buildSync({
@@ -191,6 +207,19 @@ it("configures, binds, launches and releases MCP App peers through the rendered 
   const result = JSON.parse(fs.readFileSync(receipt, "utf8"));
   assert.equal(run.status, 0, result.failure || run.stderr);
   assert.deepEqual(result.errors, []);
+  return result;
+}
+
+it("keeps workspace tools in the inspector and browser tabs below window controls", { timeout: 35000 }, (t) => {
+  assert.equal(renderPanel(t, "inspectorTools").passed, true);
+});
+
+it("keeps navigation, selections and project skills scoped to the current view", { timeout: 35000 }, (t) => {
+  assert.equal(renderPanel(t, "navigation").passed, true);
+});
+
+it("configures, binds, launches and releases MCP App peers through the rendered React panel", { timeout: 35000 }, (t) => {
+  const result = renderPanel(t, "desktopWorkers");
   const writes = result.calls.filter(c => c.method === "PUT" || c.path === "/acp-workers" && c.method === "POST");
   assert.deepEqual(writes.map(c => c.method), ["POST", "POST", "POST", "POST", "PUT", "PUT", "PUT"]);
   assert.deepEqual(writes.map(c => c.body), [

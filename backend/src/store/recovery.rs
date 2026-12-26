@@ -59,6 +59,22 @@ impl Store {
         // before classifying interrupted external effects.
         self.complete_app_restart(db, run).await?;
         super::commitments::dispatch::recover_chat_dispatches(db, run).await?;
+        // A Codex child and this call's wire result were already committed.
+        // Only the parent's transcript entry may still be missing.
+        let spawned: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT id,call,output FROM calls WHERE run_id=? AND state='running'
+             AND output IS NOT NULL AND json_extract(call,'$.name')='spawn_agent'
+             AND json_extract(output,'$.__codex_wire_type')='function_call_output' ORDER BY seq",
+        )
+        .bind(&run.id)
+        .fetch_all(&mut *db)
+        .await?;
+        for (id, call, receipt) in spawned {
+            super::effects::record_output(
+                db, run, &id, &serde_json::from_str(&call)?, &serde_json::from_str(&receipt)?,
+            )
+            .await?;
+        }
         // A receipt means discovery may resume ONLY the read side of an accepted
         // task. Calls interrupted before acceptance remain uncertain.
         sqlx::query(

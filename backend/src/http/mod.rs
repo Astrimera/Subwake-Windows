@@ -156,6 +156,7 @@ async fn capabilities() -> Json<Value> {
     let mut features = vec![
         "model_services",
         "model_preferences",
+        "default_chat_model",
         "responsibilities",
         "agent_long_term_memory",
         "agent_credentials",
@@ -245,6 +246,7 @@ async fn capabilities() -> Json<Value> {
         }
         features.push("mcp_oauth");
         features.push("chatgpt_auth");
+        features.push("chatgpt_plan_usage");
         features.push("chatgpt_multi_account");
         features.push("chatgpt_service_tier");
     }
@@ -397,6 +399,7 @@ async fn snapshot(State(service): State<Arc<Service>>) -> Result<Json<Value>> {
         "chats":chats.rows,"chats_next_cursor":chats.next_cursor,"tasks":tasks.rows,"tasks_next_cursor":tasks.next_cursor,
         "runs":store.snapshot_runs(200).await?,"approvals":store.approvals(true).await?,
         "models":store.models_with_probes().await?,"model_preferences":store.model_preferences().await?.preferences,
+        "default_model_id":store.default_model_id().await?,
         "global_permissions":store.global_permissions().await?,
         "intensity_settings":store.intensity_settings().await?,
         "orchestration_settings":store.orchestration_settings().await?,

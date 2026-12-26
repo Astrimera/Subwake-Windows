@@ -5,8 +5,6 @@ import type {
   V1Capabilities,
   V1Chat,
   V1ChatgptAuthStatus,
-  V1ChatgptImportResponse,
-  V1ChatgptQuota,
   V1ChatgptSyncModelsResponse,
   V1ChatImportFormat,
   V1ChatImportResponse,
@@ -453,6 +451,8 @@ export const v1Api = {
     v1Call<V1ModelCapabilities>("PUT", `/models/${enc(modelId)}/capabilities`, {
       overrides,
     }),
+  setDefaultModel: (model_id: string | null) =>
+    v1Call<{ model_id: string | null }>("PUT", "/model-preferences/default", { model_id }),
   setModelPreferences: (preferences: (string | null)[]) =>
     v1Call<{ preferences: (string | null)[] }>("PUT", "/model-preferences", { preferences }),
   getSummarySettings: () =>
@@ -565,59 +565,44 @@ export const v1Api = {
       file: body.file, kind: body.kind, preview: review, ...(digest ? { expected_digest: digest } : {}),
     })),
 
-  /* Native ChatGPT Subscription Auth, Codex Import & Quota */
+  /* Sign in with ChatGPT and plan usage */
   getChatgptAuth: () =>
     v1Call<V1ChatgptAuthStatus>("GET", "/auth/chatgpt"),
   startChatgptLogin: () => desktopBridge.v1StartChatgptLogin(),
   cancelChatgptLogin: () =>
     v1Call<{ ok: boolean }>("POST", "/auth/chatgpt/login/cancel", {}),
-  importCodexAuth: (body?: { path?: string; sync_models?: boolean; keep_active?: boolean }) =>
-    v1Call<V1ChatgptImportResponse>(
-      "POST",
-      "/auth/chatgpt/import-codex",
-      body || {},
-      { timeout: 30000 }
-    ),
   syncChatgptModels: () =>
     v1Call<V1ChatgptSyncModelsResponse>(
       "POST",
       "/auth/chatgpt/models/sync",
       {},
-      { timeout: 30000 }
-    ),
-  refreshChatgptQuota: () =>
-    v1Call<{ quota: V1ChatgptQuota }>(
-      "POST",
-      "/auth/chatgpt/quota",
-      {},
-      { timeout: 25000 }
+      { timeout: 90000 }
     ),
   activateChatgptAccount: (accountRowId: string) =>
     v1Call<{
       ok: boolean;
       active_account_id: string;
-      models_synced?: number;
-      quota?: V1ChatgptQuota | null;
+      model_count: number;
     }>(
       "POST",
       `/auth/chatgpt/accounts/${enc(accountRowId)}/activate`,
       {},
-      { timeout: 30000 }
+      { timeout: 90000 }
     ),
-  refreshChatgptAccountQuota: (accountRowId: string) =>
-    v1Call<{ quota: V1ChatgptQuota }>(
+  resumeChatgptAccount: (accountRowId: string) =>
+    v1Call<{ ok: boolean }>(
       "POST",
-      `/auth/chatgpt/accounts/${enc(accountRowId)}/quota`,
+      '/auth/chatgpt/accounts/' + enc(accountRowId) + '/resume',
       {},
-      { timeout: 25000 }
+      { timeout: 45000 }
     ),
   removeChatgptAccount: (accountRowId: string) =>
-    v1Call<{ ok: boolean; connected: boolean; active_account_id: string | null }>(
+    v1Call<{ ok: boolean; revoked: boolean }>(
       "DELETE",
-      `/auth/chatgpt/accounts/${enc(accountRowId)}`
+      `/auth/chatgpt/accounts/${enc(accountRowId)}`, undefined, { timeout: 45000 }
     ),
   disconnectChatgpt: () =>
-    v1Call<{ ok: boolean }>("DELETE", "/auth/chatgpt"),
+    v1Call<{ ok: boolean; revoked: boolean }>("DELETE", "/auth/chatgpt", undefined, { timeout: 45000 }),
 
   /* Files & SVG */
   listChatFiles: (chatId: string, params?: { cursor?: string; limit?: number }, signal?: AbortSignal) =>

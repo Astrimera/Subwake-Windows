@@ -297,7 +297,14 @@ async fn coordinator_schedules_then_missed_reminder_is_posted_once_locally() -> 
     assert_eq!(restored["seq"], card["seq"]);
     assert!(restored["acked_at"].is_number());
     assert_eq!(b.post(&popup, json!({})).await?["claimed"], false);
-    assert_eq!(b.get("/chats/top/messages").await?["messages"], previous);
+    let current = b.get("/chats/top/messages").await?;
+    let messages = array(&current["messages"]);
+    assert_eq!(messages.len(), array(&previous).len() + 1);
+    assert_eq!(&messages[..messages.len() - 1], array(&previous));
+    let reminder = messages.last().unwrap();
+    assert_eq!(reminder["seq"], card["payload"]["coordinator_message_seq"]);
+    assert_eq!(reminder["item"]["type"], "assistant");
+    assert!(reminder["item"]["text"].as_str().unwrap().contains(TITLE));
     assert_eq!(b.get("/chats/top/runs").await?["runs"], runs);
     assert_eq!(b.get("/notices").await?, notices);
     b.stop().await?;

@@ -1,3 +1,4 @@
+import { effectivePrices, PRICE_AS_OF } from "../../lib/modelDefaults";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import type {
   ModelIntensity,
@@ -30,6 +31,7 @@ import {
 } from "../Icons";
 
 export interface IntensitySettingsSectionProps {
+  developerMode?: boolean;
   onDraft?: DraftListener;
   v1Capabilities?: V1Capabilities | null;
   v1Models?: V1Model[];
@@ -48,7 +50,7 @@ const DEFAULT_FALLBACK_SETTINGS: V1GlobalIntensitySettings = {
 };
 
 function combinedModelPrice(model: V1Model): number | null {
-  const { input_price, output_price } = model.spec;
+  const { input_price, output_price } = effectivePrices(model.spec);
   if (typeof input_price === "number" && typeof output_price === "number") {
     return input_price + output_price;
   }
@@ -58,6 +60,7 @@ function combinedModelPrice(model: V1Model): number | null {
 }
 
 export function IntensitySettingsSection({
+  developerMode = false,
   onDraft,
   v1Capabilities,
   v1Models = [],
@@ -326,6 +329,9 @@ export function IntensitySettingsSection({
                 key={preset.id}
                 disabled={busy || !supported}
                 type="button"
+                aria-pressed={isActive}
+                aria-label={t(preset.labelKey)}
+                aria-describedby={`preset-${preset.id}`}
                 className={cn("cy-intensity-preset-card", isActive && "is-active")}
                 onClick={() => {
                   setDraftModel(preset.modelIntensity);
@@ -334,7 +340,7 @@ export function IntensitySettingsSection({
                 }}
               >
                 <span className="cy-intensity-preset-title">{t(preset.labelKey)}</span>
-                <span className="cy-intensity-preset-desc">{t(preset.descKey)}</span>
+                <span className="cy-intensity-tip" role="tooltip" id={`preset-${preset.id}`}>{t(preset.descKey)}</span>
               </button>
             );
           })}
@@ -374,6 +380,7 @@ export function IntensitySettingsSection({
         </div>
       </section>
 
+      {developerMode && <>
       {/* Card 2: Prompt Directives Studio */}
       <section className="cy-page-card">
         <div className="cy-page-card-head">
@@ -513,12 +520,14 @@ export function IntensitySettingsSection({
         <pre className="cy-intensity-preview-code cy-mono">{combinedPreview}</pre>
       </section>
 
+      </>}
+
       {/* Card 4: Model Cost Ladder Reference */}
       <section className="cy-page-card">
         <div className="cy-page-card-head">
           <div>
             <h2 className="cy-page-card-title">{t("intensity.studio.catalogTitle")}</h2>
-            <p className="cy-page-card-desc">{t("intensity.studio.catalogDesc")}</p>
+            <p className="cy-page-card-desc">{t("models.referenceHint", { date: PRICE_AS_OF })}</p>
           </div>
           {onNavigateModels && (
             <button
@@ -537,7 +546,11 @@ export function IntensitySettingsSection({
         ) : (
           <div className="cy-intensity-catalog-list">
             {sortedModels.map((model, idx) => {
-              const { input_price, output_price, auth, efforts } = model.spec;
+              const { input_price, output_price, automatic } = effectivePrices(model.spec);
+              const { auth } = model.spec;
+              const efforts = [...new Set(model.spec.efforts.map(level =>
+                level === "ultra" && /(?:^|\/)gpt-/i.test(model.spec.model) ? "max" : level
+              ))];
               let priceText: string;
               if (input_price === 0 && output_price === 0) {
                 priceText = t("intensity.studio.priceFree");
@@ -559,6 +572,9 @@ export function IntensitySettingsSection({
                     <span className="cy-intensity-catalog-slug cy-mono">{model.spec.model}</span>
                   </div>
                   <div className="cy-intensity-catalog-meta">
+                    {automatic && <span className="cy-intensity-price-source">
+                      {auth === "chatgpt" ? t("intensity.studio.priceSubscription") + " · " : ""}{t("models.referenceTag")}
+                    </span>}
                     <span className="cy-pill cy-tabular">{priceText}</span>
                     {efforts.length > 0 && (
                       <span className="cy-intensity-catalog-efforts cy-mono">

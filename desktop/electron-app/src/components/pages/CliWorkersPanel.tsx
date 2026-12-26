@@ -13,15 +13,16 @@ import type {
 } from "../../types/protocol";
 import { cn, formatCliElapsed } from "../../lib/format";
 import { formatCommandArgs, parseCommandArgs } from "../../lib/commandArgs";
-import { desktopBinding, desktopTextValid, desktopPeers, desktopWorkerName, harnessBinding, isDesktopWorker, isHarnessApp, isHarnessWorker } from "../../lib/desktopWorkers";
+import { desktopBinding, desktopPeers, desktopWorkerName, harnessBinding, isDesktopWorker, isHarnessApp, isHarnessWorker } from "../../lib/desktopWorkers";
 import type { DesktopPromptTarget } from "../../lib/desktopWorkers";
+import { ExternalDraftContext, ExternalChatPage } from "../ExternalChatPage";
 import { DesktopMessages } from "../DesktopMessages";
 import { DesktopHarnessBrowser } from "../DesktopHarnessBrowser";
 import { DesktopMode, DesktopSessionPicker } from "../DesktopSessionPicker";
 import { WorkerRemovalDialog } from "../WorkerRemovalDialog";
 import { parseCliEnvironment } from "../../lib/cliEnvironment";
 import { checkSelectedWorkers, currentCliChecks } from "../../lib/cliChecks";
-import { desktopBridge, hasDesktopBridge, makeRequestId } from "../../lib/ipc";
+import { desktopBridge, hasDesktopBridge } from "../../lib/ipc";
 import { workApi } from "../../lib/responsibilities";
 import { CustomSelect } from "../CustomSelect";
 import {
@@ -53,6 +54,8 @@ export interface StartCliChatOptions {
   workerId: string;
   desktopCommand?: string;
   onOpened?: (id: string) => void;
+  model?: string | null;
+  effort?: string | null;
   workerName?: string;
   projectId?: string | null;
   projectRoot?: string | null;
@@ -93,17 +96,6 @@ interface WorkerFormState {
   harnessSession?: DesktopHarnessSession;
   enabled: boolean;
   installHint?: string;
-}
-
-interface LaunchFormState {
-  workerId: string;
-  projectMode: "none" | "project" | "custom";
-  projectId: string;
-  customRoot: string;
-  customLabel: string;
-  title: string;
-  prompt: string;
-  readOnly: boolean;
 }
 
 const EMPTY_FORM: WorkerFormState = {
@@ -293,16 +285,13 @@ export function CliWorkersPanel({
   const [formOpenNonce, setFormOpenNonce] = useState(0);
   const [showEnvironment, setShowEnvironment] = useState(false);
   const envField = useRef<HTMLTextAreaElement>(null);
-  const [launchForm, setLaunchForm] = useState<LaunchFormState | null>(null);
+  const openDraft = React.useContext(ExternalDraftContext);
+  const [localDraft, setLocalDraft] = useState<string | null>(null);
   const [launching, setLaunching] = useState(false);
-  const pendingLaunch = useRef<{ key: string; id: string } | null>(null);
-  const [launchError, setLaunchError] = useState("");
-  const [pickingLaunchDir, setPickingLaunchDir] = useState(false);
   const [showAllSessions, setShowAllSessions] = useState(false);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const commandInputRef = useRef<HTMLInputElement | null>(null);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
-  const launchPromptRef = useRef<HTMLTextAreaElement | null>(null);
   const refreshId = useRef(0);
   const checkSession = useRef(0);
   useEffect(() => () => { refreshId.current++; checkSession.current++; }, []);
@@ -637,132 +626,11 @@ export function CliWorkersPanel({
     [launching, onNotify, onStartCliChat, projects, t]
   );
 
-  const openLaunchModal = useCallback(
-    (worker?: V1AcpWorker) => {
-      const defaultWorker = worker || launchWorkers[0];
-      if (!defaultWorker) {
-        onNotify?.(t("cli.connectFirst"), "error");
-        return;
-      }
-      const firstProj = projects[0];
-      pendingLaunch.current = null;
-      setLaunchError("");
-      setLaunchForm({
-        workerId: defaultWorker.id,
-        projectMode: firstProj ? "project" : "none",
-        projectId: firstProj?.id || "",
-        customRoot: "",
-        customLabel: "",
-        title: "",
-        prompt: "",
-        readOnly: false,
-      });
-      window.setTimeout(() => {
-        launchPromptRef.current?.focus({ preventScroll: true });
-      }, 20);
-    },
-    [launchWorkers, onNotify, projects, t]
-  );
-
-  const closeLaunchModal = useCallback(() => {
-    if (launching || pickingLaunchDir) return;
-    setLaunchForm(null);
-  }, [launching, pickingLaunchDir]);
-
-  const handlePickLaunchFolder = useCallback(async () => {
-    if (pickingLaunchDir || !hasDesktopBridge()) return;
-    setPickingLaunchDir(true);
-    try {
-      const picked = await desktopBridge.pickFolder();
-      if (!picked.canceled && picked.path) {
-        const matched = projects.find(
-          (p) => p.cwd.toLowerCase() === picked.path!.toLowerCase()
-        );
-        if (matched) {
-          setLaunchForm((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  projectMode: "project",
-                  projectId: matched.id,
-                  customRoot: "",
-                  customLabel: "",
-                }
-              : prev
-          );
-        } else {
-          setLaunchForm((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  projectMode: "custom",
-                  customRoot: picked.path!,
-                  customLabel: picked.label || picked.path!.split(/[\\/]/).filter(Boolean).pop() || "",
-                }
-              : prev
-          );
-        }
-      }
-    } catch (err) {
-      onNotify?.(err instanceof Error ? err.message : String(err), "error");
-    } finally {
-      setPickingLaunchDir(false);
-    }
-  }, [onNotify, pickingLaunchDir, projects, t]);
-
-  const selectedWorker = launchWorkers.find((w) => w.id === launchForm?.workerId);
-  const desktopLaunch = isDesktopWorker(selectedWorker);
-  const fixedDesktop = desktopLaunch && !isHarnessApp(selectedWorker);
-  const invalidDesktopPrompt = desktopLaunch && !desktopTextValid(launchForm?.prompt || "");
-
-  const handleSubmitLaunch = useCallback(
-    async (e: React.FormEvent) => {
-      e.preventDefault();
-      if (!launchForm || !onStartCliChat || launching || invalidDesktopPrompt) return;
-      const worker = selectedWorker;
-      if (!worker) {
-        onNotify?.(t("cli.chooseValid"), "error");
-        return;
-      }
-      const key = JSON.stringify(launchForm);
-      if (pendingLaunch.current?.key !== key) pendingLaunch.current = { key, id: makeRequestId() };
-      setLaunchError("");
-      setLaunching(true);
-      try {
-        const chosenProj =
-          !fixedDesktop && launchForm.projectMode === "project"
-            ? projects.find((p) => p.id === launchForm.projectId)
-            : null;
-        if (!fixedDesktop && launchForm.projectMode === "project" && !chosenProj) {
-          throw new Error(t("chat.draftProjectMissing"));
-        }
-        await onStartCliChat({
-          requestId: pendingLaunch.current.id,
-          workerId: worker.id,
-          workerName: worker.name,
-          projectId: chosenProj?.id ?? null,
-          projectRoot:
-            !fixedDesktop && launchForm.projectMode === "custom"
-              ? launchForm.customRoot.trim() || null
-              : chosenProj?.cwd ?? null,
-          projectLabel:
-            !fixedDesktop && launchForm.projectMode === "custom"
-              ? launchForm.customLabel.trim() || null
-              : chosenProj?.label ?? null,
-          title: launchForm.title.trim() || undefined,
-          prompt: launchForm.prompt.trim() || undefined,
-          readOnly: !desktopLaunch && launchForm.readOnly,
-        });
-        pendingLaunch.current = null;
-        setLaunchForm(null);
-      } catch (err) {
-        setLaunchError(err instanceof Error ? err.message : String(err));
-      } finally {
-        setLaunching(false);
-      }
-    },
-    [launchForm, launching, onNotify, onStartCliChat, projects, selectedWorker, desktopLaunch, fixedDesktop, invalidDesktopPrompt, t]
-  );
+  const openLaunchPage = (worker: V1AcpWorker | undefined = launchWorkers[0]) => {
+    if (!worker) return;
+    if (openDraft) openDraft({ workerId: worker.id, workers: launchWorkers });
+    else setLocalDraft(worker.id);
+  };
 
   const openCreateForm = useCallback(() => {
     setCopiedHint(false);
@@ -878,6 +746,9 @@ export function CliWorkersPanel({
 
   const isFormOpen = form !== null;
   const formMode = form?.mode;
+  const supportsModel = detected.find(d => d.kind === form?.kind)?.supports_model
+    ?? !["amp", "kiro", "custom"].includes(form?.kind ?? "");
+  const needsModelClear = !supportsModel && !!form?.model.trim();
   const environment = useMemo(() => parseCliEnvironment(form?.envText ?? ""), [form?.envText]);
   const savedWorker = form?.id ? workers.find(w => w.id === form.id) : undefined;
   const staleForm = !!form?.id && (!savedWorker || savedWorker.updated_at !== form.revision);
@@ -945,20 +816,19 @@ export function CliWorkersPanel({
   }, [formMode, formOpenNonce, isFormOpen]);
 
   useEffect(() => {
-    if (!isFormOpen && !launchForm) return;
+    if (!isFormOpen) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.isComposing || e.keyCode === 229 || e.defaultPrevented) return;
       if (e.key === "Escape") {
         e.preventDefault();
-        if (launchForm) closeLaunchModal();
-        else closeForm();
+        closeForm();
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => {
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [closeForm, closeLaunchModal, isFormOpen, launchForm]);
+  }, [closeForm, isFormOpen]);
 
   const handleBrowseExecutable = useCallback(async () => {
     if (pickingFile) return;
@@ -1023,7 +893,7 @@ export function CliWorkersPanel({
     async (e: React.FormEvent) => {
       e.preventDefault();
       if (!form || savingForm || staleForm) return;
-      if (form.protocol === "desktop" && (loading || error || !peerSelected)) return;
+      if (needsModelClear || (form.protocol === "desktop" && (loading || error || !peerSelected))) return;
       if (!form.name.trim()) {
         onNotify?.(t("cli.nameRequired"), "error");
         return;
@@ -1071,7 +941,7 @@ export function CliWorkersPanel({
       }
     },
     [form, loadAll, checkWorker, onNotify, savingForm, t, detected, workers, peerSelected, loading, error,
-      environment, envError, environmentUnchanged, staleForm]
+      environment, envError, environmentUnchanged, staleForm, needsModelClear]
   );
 
   const matchingSessions = useMemo(() => {
@@ -1082,6 +952,12 @@ export function CliWorkersPanel({
         .some(value => value?.toLowerCase().includes(q)));
   }, [q, filteredWorkers, recentSessions]);
   const visibleSessions = showAllSessions ? matchingSessions : matchingSessions.slice(0, 6);
+
+  if (localDraft && onStartCliChat) {
+    return <ExternalChatPage draft={{ workerId: localDraft, workers: launchWorkers }}
+      projects={projects} onBack={() => setLocalDraft(null)}
+      onStart={async (options) => { await onStartCliChat(options); setLocalDraft(null); }} />;
+  }
 
   return (
     <div className="cy-cli-stack">
@@ -1132,7 +1008,7 @@ export function CliWorkersPanel({
                 type="button"
                 className="cy-btn cy-btn-primary cy-btn-sm"
                 disabled={launching}
-                onClick={() => openLaunchModal()}
+                onClick={() => openLaunchPage()}
               >
                 <IconPlay size={12} />
                 <span>{t("cli.launch")}</span>
@@ -1337,7 +1213,7 @@ export function CliWorkersPanel({
                   </div>
                   <div className="cy-cli-item-footer cy-harness-actions">
                     {connected?.enabled ? <>
-                      <button type="button" className="cy-btn cy-btn-sm cy-btn-mint" onClick={() => openLaunchModal(connected)}>
+                      <button type="button" className="cy-btn cy-btn-sm cy-btn-mint" onClick={() => openLaunchPage(connected)}>
                         <IconChat size={12} />{t("cli.appNew")}
                       </button>
                       <button type="button" className="cy-btn cy-btn-sm" onClick={() => setPreview({ id: connected.id })}>
@@ -1362,250 +1238,6 @@ export function CliWorkersPanel({
           </div>
         </section>
       )}
-
-      {/* Launch CLI Chat / Task Modal */}
-      {launchForm && typeof document !== "undefined"
-        ? createPortal(
-            <div
-              className="cy-modal-backdrop cy-cli-modal-backdrop"
-              onMouseDown={(e) => {
-                if (e.target === e.currentTarget) {
-                  closeLaunchModal();
-                }
-              }}
-            >
-              <div
-                className="cy-modal cy-cli-modal"
-                role="dialog"
-                aria-modal="true"
-                aria-labelledby="cy-cli-launch-title"
-              >
-                <div className="cy-modal-header cy-cli-modal-header">
-                  <div className="cy-modal-head-brand">
-                    <span className="cy-cli-hero-icon" aria-hidden="true">
-                      <IconPlay size={14} />
-                    </span>
-                    <div className="cy-cli-modal-titles">
-                      <h3 id="cy-cli-launch-title" className="cy-modal-title">
-                        {t("cli.newChat")}
-                      </h3>
-                      <p className="cy-modal-subtitle">
-                        {t(isHarnessApp(selectedWorker) ? "cli.appLaunch" : isHarnessWorker(selectedWorker) ? "cli.directLaunch" : desktopLaunch ? "cli.desktopLaunch" : "cli.startHelp")}
-                      </p>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    className="cy-btn cy-btn-icon"
-                    disabled={launching || pickingLaunchDir}
-                    onClick={closeLaunchModal}
-                    aria-label={t("cli.close")}
-                  >
-                    <IconX size={14} />
-                  </button>
-                </div>
-
-                <form onSubmit={(e) => void handleSubmitLaunch(e)} className="cy-cli-modal-form">
-                  <div className="cy-modal-body cy-cli-modal-body">
-                    <div className="cy-cli-form-grid">
-                      <div className="cy-field">
-                        <span className="cy-field-label">{t("cli.choose")}</span>
-                        <CustomSelect
-                          ariaLabel={t("cli.choose")}
-                          value={launchForm.workerId}
-                          options={launchWorkers.map((w) => ({
-                            value: w.id,
-                            label: w.name,
-                            description: isDesktopWorker(w) ? peerLabels.get(w.command) : w.model ? `${w.kind} · ${w.model}` : w.kind,
-                          }))}
-                          onChange={(val) =>
-                            setLaunchForm((prev) =>
-                              prev ? { ...prev, workerId: val } : prev
-                            )
-                          }
-                        />
-                      </div>
-
-                      {desktopLaunch && selectedWorker ? (
-                        <div className="cy-field">
-                          <span className="cy-field-label">{t(fixedDesktop ? "cli.peer" : "cli.desktopApps")}</span>
-                          <span className="cy-cli-cmd-pill" title={peerLabels.get(selectedWorker.command)}>
-                            {peerLabels.get(selectedWorker.command)}
-                          </span>
-                        </div>
-                      ) : <div className="cy-field">
-                        <span className="cy-field-label">{t("cli.execution")}</span>
-                        <CustomSelect
-                          ariaLabel={t("cli.execution")}
-                          value={launchForm.readOnly ? "plan" : "default"}
-                          options={[
-                            {
-                              value: "default",
-                              label: t("cli.normal"),
-                              description: t("cli.normalHelp"),
-                            },
-                            {
-                              value: "plan",
-                              label: t("cli.plan"),
-                              description: t("cli.planHelp"),
-                            },
-                          ]}
-                          onChange={(val) =>
-                            setLaunchForm((prev) =>
-                              prev ? { ...prev, readOnly: val === "plan" } : prev
-                            )
-                          }
-                        />
-                      </div>}
-                    </div>
-
-                    {desktopLaunch && <p className="cy-cli-item-desc">{t("cli.desktopLimits")}</p>}
-                    {!fixedDesktop && <div className="cy-field">
-                      <span className="cy-field-label">{t("cli.directory")}</span>
-                      <div className="cy-cli-cmd-input-row">
-                        <CustomSelect
-                          id="cy-cli-launch-project"
-                          ariaLabel={t("cli.directory")}
-                          value={
-                            launchForm.projectMode === "project"
-                              ? launchForm.projectId
-                              : launchForm.projectMode === "custom"
-                                ? "__custom__"
-                                : "__none__"
-                          }
-                          options={[
-                            {
-                              value: "__none__",
-                              label: t("cli.noProject"),
-                            },
-                            ...projects.map((p) => ({
-                              value: p.id,
-                              label: p.label,
-                              description: p.cwd,
-                            })),
-                            ...(launchForm.projectMode === "custom" && launchForm.customRoot
-                              ? [
-                                  {
-                                    value: "__custom__",
-                                    label: launchForm.customLabel || t("cli.customFolder"),
-                                    description: launchForm.customRoot,
-                                  },
-                                ]
-                              : []),
-                          ]}
-                          onChange={(val) => {
-                            if (val === "__none__") {
-                              setLaunchForm((prev) =>
-                                prev
-                                  ? { ...prev, projectMode: "none", projectId: "" }
-                                  : prev
-                              );
-                            } else if (val === "__custom__") {
-                              void handlePickLaunchFolder();
-                            } else {
-                              setLaunchForm((prev) =>
-                                prev
-                                  ? { ...prev, projectMode: "project", projectId: val }
-                                  : prev
-                              );
-                            }
-                          }}
-                        />
-                        <button
-                          type="button"
-                          className="cy-btn cy-btn-sm cy-cli-browse-btn"
-                          disabled={pickingLaunchDir || launching}
-                          onClick={() => void handlePickLaunchFolder()}
-                        >
-                          <IconFolderOpen size={13} />
-                          <span>{pickingLaunchDir ? t("cli.opening") : t("cli.chooseFolder")}</span>
-                        </button>
-                      </div>
-                    </div>}
-
-                    <label className="cy-field">
-                      <span className="cy-field-label">{t("cli.taskTitle")}</span>
-                      <input
-                        className="cy-input"
-                        value={launchForm.title}
-                        placeholder={t("cli.taskTitleHint")}
-                        onChange={(e) =>
-                          setLaunchForm((prev) =>
-                            prev ? { ...prev, title: e.target.value } : prev
-                          )
-                        }
-                      />
-                    </label>
-
-                    <label className="cy-field">
-                      <span className="cy-field-label">
-                        {t("cli.firstTask")}
-                      </span>
-                      <textarea
-                        ref={launchPromptRef}
-                        onKeyDown={(event) => {
-                          if (event.key === "Enter" && (event.ctrlKey || event.metaKey) &&
-                              !event.nativeEvent.isComposing && event.keyCode !== 229 && !launching) {
-                            event.preventDefault();
-                            event.currentTarget.form?.requestSubmit();
-                          }
-                        }}
-                        aria-invalid={invalidDesktopPrompt}
-                        className="cy-textarea"
-                        rows={4}
-                        value={launchForm.prompt}
-                        placeholder={t("cli.taskHint")}
-                        onChange={(e) =>
-                          setLaunchForm((prev) =>
-                            prev ? { ...prev, prompt: e.target.value } : prev
-                          )
-                        }
-                      />
-                    </label>
-                  </div>
-
-                  {launchError && <p className="cy-alert cy-alert-error" role="alert">{launchError}</p>}
-                  <div className="cy-modal-footer cy-cli-modal-footer">
-                    <span className="cy-cli-form-toggle-label">
-                      {t(invalidDesktopPrompt ? "cli.desktopPromptLimit" : desktopLaunch ? "cli.stopHelp" : "cli.liveHelp")}
-                    </span>
-                    <div className="cy-cli-form-actions">
-                      <button
-                        type="button"
-                        className="cy-btn cy-btn-sm"
-                        disabled={launching || pickingLaunchDir}
-                        onClick={closeLaunchModal}
-                      >
-                        {t("cli.dismiss")}
-                      </button>
-                      <button
-                        type="submit"
-                        className="cy-btn cy-btn-primary cy-btn-sm"
-                        disabled={launching || pickingLaunchDir || !selectedWorker || invalidDesktopPrompt}
-                      >
-                        {launching ? (
-                          <IconRefresh size={13} className="cy-spin" />
-                        ) : launchForm.prompt.trim() ? (
-                          <IconPlay size={12} />
-                        ) : (
-                          <IconChat size={13} />
-                        )}
-                        <span>
-                          {launching
-                            ? t("cli.creating")
-                            : launchForm.prompt.trim()
-                              ? t("cli.start")
-                              : t("cli.openChat")}
-                        </span>
-                      </button>
-                    </div>
-                  </div>
-                </form>
-              </div>
-            </div>,
-            document.body
-          )
-        : null}
 
       {/* Create / Edit Modal Dialog */}
       {form && typeof document !== "undefined"
@@ -1849,7 +1481,7 @@ export function CliWorkersPanel({
                         />
                       </div>
 
-                      <label className="cy-field">
+                      {supportsModel ? <label className="cy-field">
                         <span className="cy-field-label">{t("cli.defaultModel")}</span>
                         <input
                           className="cy-input cy-mono"
@@ -1859,7 +1491,13 @@ export function CliWorkersPanel({
                             setForm((f) => (f ? { ...f, model: e.target.value } : f))
                           }
                         />
-                      </label>
+                      </label> : <div className="cy-field">
+                        <span className="cy-field-label">{t("cli.modelsManaged")}</span>
+                        {needsModelClear && <button type="button" className="cy-btn cy-btn-sm"
+                          onClick={() => setForm(f => f ? { ...f, model: "" } : f)}>
+                          <IconX size={13} />{t("cli.clear")} · {form.model}
+                        </button>}
+                      </div>}
                     </div>
 
                     <label className="cy-field">
@@ -1923,7 +1561,7 @@ export function CliWorkersPanel({
                       <button
                         type="submit"
                         className="cy-btn cy-btn-mint cy-btn-sm"
-                        disabled={savingForm || pickingFile || staleForm || (desktopForm && (loading || !peerSelected || !!error || !form.name.trim()))}
+                        disabled={savingForm || pickingFile || staleForm || needsModelClear || (desktopForm && (loading || !peerSelected || !!error || !form.name.trim()))}
                       >
                         <IconSave size={13} />
                         <span>{savingForm ? t("cli.saving") : desktopForm ? t(form.id ? "cli.rebindPeer" : "cli.bindPeer") : t("cli.save")}</span>
@@ -2030,7 +1668,7 @@ export function CliWorkersPanel({
                         {probe.version.length > 26 ? `${probe.version.slice(0, 25)}…` : probe.version}
                       </span>
                     ) : null}
-                    {w.read_only_supported ? <span className="cy-tag">{t("cli.supportsReadOnly")}</span> : null}
+                    {w.protocol !== "acp" && w.read_only_supported ? <span className="cy-tag">{t("cli.supportsReadOnly")}</span> : null}
                   </div>
 
                   {liveTurn ? (
@@ -2099,7 +1737,7 @@ export function CliWorkersPanel({
                           className="cy-btn cy-btn-mint cy-btn-sm"
                           disabled={launching}
                           onClick={() => {
-                            if (app || (!desktop && projects.length > 1)) openLaunchModal(w);
+                            if (app || !desktop) openLaunchPage(w);
                             else void handleQuickChat(w);
                           }}
                         >
@@ -2110,7 +1748,7 @@ export function CliWorkersPanel({
                           type="button"
                           className="cy-btn cy-btn-sm"
                           disabled={launching}
-                          onClick={() => openLaunchModal(w)}
+                          onClick={() => openLaunchPage(w)}
                         >
                           <IconPlay size={11} />
                           <span>{t("cli.newTask")}</span>

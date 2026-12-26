@@ -350,6 +350,7 @@ impl Store {
         let resolved_cli_worker_id = if let Some(raw_ref) = request
             .acp_worker_id
             .as_deref()
+            .filter(|s| !s.trim().is_empty())
             .or(request.cli.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -507,8 +508,8 @@ impl Store {
         nonempty(&effective_text, 96 * 1024, "follow-up text")?;
 
         let request_key = format!("chat-followup:{call_id}");
-        let live_run_id: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM runs
+        let mut live_run: Option<Run> = sqlx::query_as(
+            "SELECT * FROM runs
              WHERE NOT EXISTS(SELECT 1 FROM project_goal_turns d WHERE d.run_id=runs.id OR d.worker_run=runs.id)
              AND chat_id=? AND state NOT IN ('succeeded','failed','cancelled')
              ORDER BY seq DESC LIMIT 1",
@@ -517,16 +518,58 @@ impl Store {
         .fetch_optional(&mut *tx)
         .await?;
 
-        let existing_task_id: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM tasks
-             WHERE source_chat_id=? AND target_chat_id=?
-               AND COALESCE(json_extract(spec,'$.lightweight'), 0)=1
-             ORDER BY updated_at DESC LIMIT 1",
-        )
-        .bind(&source.id)
-        .bind(&target.id)
-        .fetch_optional(&mut *tx)
-        .await?;
+        if let Some(run) = &live_run {
+            check_route(&mut tx, &run.id, binding.is_some()).await?;
+            let owner = match &run.task_id {
+                Some(tid) => Some(require_task(&mut tx, tid).await?),
+                None => None,
+            };
+            // Settlement and reporting follow runs.task_id exclusively. Never attach
+            // another task to a delegated run or take over another supervisor's work.
+            let mut can_steer = true;
+            if let Some(task) = &owner {
+                can_steer = task.source_chat_id == source.id
+                    && task.target_chat_id == target.id
+                    && task.parent_task_id == actor.task_id
+                    && task.active_run_id.as_ref() == Some(&run.id)
+                    && task.state == "open";
+                if let Some(supervisor) = &task.supervisor_run_id
+                    && supervisor != &actor.id
+                {
+                    can_steer &= require_run(&mut tx, supervisor).await?.terminal();
+                }
+            }
+            let worker = owner
+                .as_ref()
+                .and_then(|task| task.spec.acp_worker_id.as_ref())
+                .or(target.settings.acp_worker_id.as_ref());
+            // A different worker needs its own queued run and CLI session.
+            if !can_steer || resolved_cli_worker_id.as_ref().is_some_and(|id| Some(id) != worker) {
+                live_run = None;
+            }
+        }
+
+        let existing_task_id = if let Some(run) = &live_run {
+            run.task_id.clone()
+        } else {
+            sqlx::query_scalar::<_, String>(
+                "SELECT t.id FROM tasks t
+                 WHERE t.source_chat_id=?1 AND t.target_chat_id=?2 AND t.parent_task_id IS ?3
+                   AND json_extract(t.spec,'$.lightweight')=1
+                   AND (?4 IS NULL OR json_extract(t.spec,'$.acp_worker_id')=?4)
+                   AND (?5=0 OR json_extract(t.spec,'$.acp_worker_id') IS NULL)
+                   AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.id=t.active_run_id
+                     AND r.state NOT IN ('succeeded','failed','cancelled'))
+                 ORDER BY t.updated_at DESC, t.rowid DESC LIMIT 1",
+            )
+            .bind(&source.id)
+            .bind(&target.id)
+            .bind(actor.task_id.as_deref())
+            .bind(resolved_cli_worker_id.as_deref())
+            .bind(binding.is_some())
+            .fetch_optional(&mut *tx)
+            .await?
+        };
 
         let build_lightweight_spec = |req_id: String| TaskSpec {
             request_id: req_id,
@@ -559,19 +602,14 @@ impl Store {
             lightweight: true,
         };
 
-        if let Some(active_id) = live_run_id {
-            let live_run = require_run(&mut tx, &active_id).await?;
-            check_route(&mut tx, &live_run.id, binding.is_some()).await?;
+        if let Some(live_run) = live_run {
             let task_id = if let Some(tid) = existing_task_id {
-                sqlx::query(
-                    "UPDATE tasks SET state='open', supervisor_run_id=?, active_run_id=?, updated_at=? WHERE id=?",
-                )
-                .bind(&actor.id)
-                .bind(&live_run.id)
-                .bind(now())
-                .bind(&tid)
-                .execute(&mut *tx)
-                .await?;
+                sqlx::query("UPDATE tasks SET supervisor_run_id=?, updated_at=? WHERE id=?")
+                    .bind(&actor.id)
+                    .bind(now())
+                    .bind(&tid)
+                    .execute(&mut *tx)
+                    .await?;
                 tid
             } else {
                 let tid = id();
@@ -811,7 +849,7 @@ pub(super) async fn attach_run(db: &mut SqliteConnection, task: &Task, run: &Run
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::regressions::{assistant, claim, fresh, prompt};
+    use crate::store::regressions::{assistant, claim, fresh, prompt, task_spec};
     use crate::types::{Call, Item};
 
     async fn dispatch(store: &Store, top: &Run, args: Value) -> anyhow::Result<Value> {
@@ -832,6 +870,101 @@ mod tests {
             .await?;
         store.finish_call(top, &pending, &output).await?;
         Ok(output)
+    }
+
+    #[tokio::test]
+    async fn chat_followup_preserves_formal_task_and_its_review() -> anyhow::Result<()> {
+        let (_temp, store) = fresh().await?;
+        let target = store.create_chat(NewChat::default()).await?;
+        store.submit("top", prompt("start", "review draft")).await?;
+        let top = claim(&store).await?;
+        store.apply_inputs(&top).await?;
+        let formal = store
+            .delegate("top", Some(&top), task_spec("draft", &target.id))
+            .await?;
+        let worker = claim(&store).await?;
+        store.apply_inputs(&worker).await?;
+        let followup = dispatch(&store, &top, json!({"chat_id":target.id,"text":"verify"})).await?;
+        assert_eq!(followup["steered"], true);
+        assert_eq!(followup["task_id"], formal.id);
+        assert_eq!(followup["run_id"], worker.id);
+        assistant(&store, &top, None).await?;
+        assert!(store.finish_answer(&top).await?);
+        assert!(store.run(&top.id).await?.awaiting_reports);
+        store.apply_inputs(&worker).await?;
+        assistant(&store, &worker, None).await?;
+        assert!(store.finish_answer(&worker).await?);
+        assert_eq!(store.task(&formal.id).await?.state, "review");
+        let owners: Vec<String> = sqlx::query_scalar("SELECT id FROM tasks WHERE active_run_id=?")
+            .bind(&worker.id)
+            .fetch_all(&store.pool)
+            .await?;
+        assert_eq!(owners, vec![formal.id]);
+        assert_eq!(store.run(&top.id).await?.state, "queued");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn explicit_cli_switch_isolates_active_and_idle_worker_sessions() -> anyhow::Result<()> {
+        let (_temp, store) = fresh().await?;
+        sqlx::query(
+            "INSERT INTO acp_workers(id,name,kind,command,updated_at) VALUES
+             ('worker-a','A','codex','fixture-a',1), ('worker-b','B','claude','fixture-b',2)",
+        )
+        .execute(&store.pool)
+        .await?;
+        store.submit("top", prompt("start", "use a CLI")).await?;
+        let top = claim(&store).await?;
+        store.apply_inputs(&top).await?;
+        for active in [true, false] {
+            let mut new = NewChat::default();
+            new.settings.acp_worker_id = Some("worker-a".into());
+            new.settings.acp_model = Some("old-model".into());
+            new.settings.acp_effort = Some("high".into());
+            let chat = store.create_chat(new).await?;
+            let request = |cli: &str| {
+                serde_json::from_value(json!({
+                    "chat_id":chat.id, "text":"check", "forward_user_message":false, "cli":cli
+                }))
+            };
+            let a = store.follow_up_chat(&top, &id(), request("worker-a")?).await?;
+            let first = claim(&store).await?;
+            assert_eq!(first.id, a["run_id"]);
+            assert_eq!(first.model_id, "cli:codex:old-model");
+            if !active {
+                store.apply_inputs(&first).await?;
+                assistant(&store, &first, None).await?;
+                assert!(store.finish_answer(&first).await?);
+            }
+            let b = store.follow_up_chat(&top, &id(), request("B")?).await?;
+            assert_eq!(b["steered"], false);
+            assert_ne!(b["task_id"], a["task_id"]);
+            assert_ne!(b["run_id"], a["run_id"]);
+            let second = store.run(b["run_id"].as_str().unwrap()).await?;
+            assert_eq!(second.model_id, "cli:claude");
+            assert_eq!(second.effort, None);
+            let task = store.task(b["task_id"].as_str().unwrap()).await?;
+            assert_eq!(task.spec.acp_worker_id.as_deref(), Some("worker-b"));
+            let repeat = store.follow_up_chat(&top, &id(), request("worker-b")?).await?;
+            assert_eq!(repeat["steered"], true);
+            assert_eq!(repeat["task_id"], b["task_id"]);
+            let old = store.task(a["task_id"].as_str().unwrap()).await?;
+            assert_eq!(old.spec.acp_worker_id.as_deref(), Some("worker-a"));
+            assert_eq!(old.active_run_id.as_ref(), Some(&first.id));
+            if active {
+                store.apply_inputs(&first).await?;
+                assistant(&store, &first, None).await?;
+                assert!(store.finish_answer(&first).await?);
+            }
+            let queued = claim(&store).await?;
+            assert_eq!(queued.id, second.id);
+            store.apply_inputs(&queued).await?;
+            assistant(&store, &queued, None).await?;
+            assert!(store.finish_answer(&queued).await?);
+            assert_eq!(store.task(&old.id).await?.state, "completed");
+            assert_eq!(store.task(&task.id).await?.state, "completed");
+        }
+        Ok(())
     }
 
     #[tokio::test]

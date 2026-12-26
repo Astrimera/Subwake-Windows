@@ -142,6 +142,93 @@
   height: 100%;
   /* The parent already subtracted the header and composer from its height. */
   max-height: 100%;
+  min-height: 0;
+}
+
+/* One utility shelf in the inspector. Submenus use the panel's own
+   scrollable area instead of opening a second floating surface. */
+.cy-inspector[data-view="menu"][data-mode="normal"] {
+  width: min(336px, calc(100% - 24px));
+}
+.cy-inspector-tools:empty { display: none; }
+.cy-inspector-tools {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 10px;
+  min-height: 0;
+  flex: none;
+  border-bottom: 1px solid var(--nav-line);
+  -webkit-app-region: no-drag;
+}
+.cy-inspector-tools :is(.cy-tb-actions,.cy-tb-popover-host,.cy-tb-popover-wrap) {
+  display: contents;
+}
+.cy-inspector-tools .cy-tb-cmd-pill {
+  flex: 1 1 0;
+  min-width: 34px;
+  height: 34px;
+  gap: 6px;
+  padding: 0 9px;
+  background: var(--nav-field);
+  color: var(--nav-muted);
+  border: 0;
+  border-radius: 10px;
+}
+.cy-inspector-tools .cy-tb-cmd-kbd { background: transparent; box-shadow: none; padding: 0; }
+.cy-inspector-tools .cy-tb-icon-btn {
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  color: var(--fg-secondary);
+}
+.cy-inspector-tools :is(.cy-tb-cmd-pill,.cy-tb-icon-btn):hover {
+  color: var(--fg-primary);
+  background: var(--nav-hover);
+}
+.cy-inspector-tools :is(.cy-tb-icon-btn.is-active,.cy-discovery[open] summary) {
+  color: var(--nav-ink);
+  background: var(--nav-current);
+}
+.cy-inspector-tools:has(.cy-tb-popover,.cy-discovery[open]) ~ * { display: none; }
+.cy-inspector-tools:has(.cy-tb-popover,.cy-discovery[open]) {
+  flex-shrink: 1;
+  overflow: auto;
+  border: 0;
+}
+.cy-inspector-tools .cy-tb-popover {
+  position: static;
+  flex: 1 0 100%;
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  margin-top: 5px;
+  background: var(--bg-surface);
+  border-radius: 13px;
+  box-shadow: none;
+  max-height: none;
+  padding: 5px;
+}
+.cy-inspector-tools .cy-tb-tools-menu small {
+  max-width: 42%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.cy-inspector-tools .cy-discovery { display: contents; }
+.cy-inspector-tools .cy-discovery::details-content {
+  order: 1;
+  flex: 1 0 100%;
+  min-width: 0;
+}
+.cy-inspector-tools .cy-discovery:not([open])::details-content { display: none; }
+.cy-inspector-tools .cy-discovery .cy-desktop-prompt {
+  position: static;
+  width: 100%;
+  margin-top: 5px;
+  overflow: auto;
+  box-shadow: none;
 }
 
 .cy-inspector-header {
@@ -624,7 +711,8 @@ button.cy-git-branch-chip:active {
 .cy-exec-open:hover, .cy-exec-open[aria-expanded=true] { color: var(--brand-mint); }
 .cy-exec-review { margin-top: 10px; height: auto; min-height: 26px; white-space: normal; }
 .cy-exec-diffs details { margin-top: 8px; }
-.cy-exec-diffs summary { font-size: 12px; cursor: pointer; }
+.cy-exec-diffs summary { font-size: 12px; cursor: pointer; overflow-wrap: anywhere; }
+.cy-exec-diffs summary .cy-card-subtitle { display: block; white-space: normal; }
 .cy-exec-diffs pre {
   font-size: 11.5px;
   line-height: 1.5;

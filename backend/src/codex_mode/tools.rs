@@ -232,10 +232,10 @@ pub fn supports_parallel_tool_calls(name: &str, mcp: &CodexMcpManager) -> bool {
 fn exec_command_spec() -> Value {
     let description = if cfg!(windows) {
         format!(
-            "Runs a command in a PTY, returning output or a session ID for ongoing interaction. In a restricted Windows workspace, resolve Remove-Item targets against $env:SUBWAKE_WORKSPACE_ROOT and pass the native absolute path with -LiteralPath.{WINDOWS_SAFETY_RULES}"
+            "Runs a command with plain pipes, returning output or a session ID for ongoing interaction. In a restricted Windows workspace, resolve Remove-Item targets against $env:SUBWAKE_WORKSPACE_ROOT and pass the native absolute path with -LiteralPath.{WINDOWS_SAFETY_RULES}"
         )
     } else {
-        "Runs a command in a PTY, returning output or a session ID for ongoing interaction."
+        "Runs a command with plain pipes, returning output or a session ID for ongoing interaction."
             .to_owned()
     };
     let yield_desc = if cfg!(windows) {
@@ -266,7 +266,7 @@ fn exec_command_spec() -> Value {
                     "description": "Per-command sandbox override. Defaults to `use_default`; use `require_escalated` for unsandboxed execution."
                 },
                 "shell": { "type": "string", "description": "Shell binary to launch. Defaults to the user's default shell." },
-                "tty": { "type": "boolean", "description": "True allocates a PTY for the command; false or omitted uses plain pipes." },
+                "tty": { "type": "boolean", "enum": [false], "description": "Omit or set to false. PTY allocation is unsupported in both host and restricted sessions." },
                 "workdir": { "type": "string", "description": "Working directory for the command. Defaults to the turn cwd." },
                 "yield_time_ms": { "type": "number", "description": yield_desc }
             },
@@ -280,7 +280,7 @@ fn write_stdin_spec() -> Value {
     json!({
         "type": "function",
         "name": "write_stdin",
-        "description": "Writes characters to an existing unified exec session and returns recent output. Send Ctrl+C to terminate the process tree.",
+        "description": "Writes characters to an existing unified exec session and returns recent output. Send Ctrl+C to terminate the process tree. A one-time host approval only covers polling and Ctrl+C for follow-up calls.",
         "strict": false,
         "parameters": {
             "type": "object",
@@ -305,7 +305,7 @@ fn list_mcp_resources_spec() -> Value {
         "parameters": {
             "type": "object",
             "properties": {
-                "cursor": { "type": "string", "description": "Opaque cursor from a previous list_mcp_resources call; omit for the first page." },
+                "cursor": { "type": "string", "description": "Requires server. Use nextCursor from the previous page or that server's pagination entry. Omit for the first page. Skip any entries already returned as indicated by skip." },
                 "server": { "type": "string", "description": "MCP server name. Omit to list resources from every configured server." }
             },
             "additionalProperties": false
@@ -322,7 +322,7 @@ fn list_mcp_resource_templates_spec() -> Value {
         "parameters": {
             "type": "object",
             "properties": {
-                "cursor": { "type": "string", "description": "Opaque cursor from a previous list_mcp_resource_templates call; omit for the first page." },
+                "cursor": { "type": "string", "description": "Requires server. Use nextCursor from the previous page or that server's pagination entry. Omit for the first page. Skip any entries already returned as indicated by skip." },
                 "server": { "type": "string", "description": "MCP server name. Omit to list resource templates from every configured server." }
             },
             "additionalProperties": false
@@ -551,6 +551,30 @@ pub struct CodexExecPool {
     sessions: AsyncMutex<HashMap<u32, Arc<CodexExecSession>>>,
 }
 
+/// Bound to the verified launch approval, never reconstructed from stdin arguments.
+pub(crate) struct HostApproval {
+    baseline: CodexSandboxMode,
+    workspace: Option<PathBuf>,
+}
+
+impl HostApproval {
+    pub(super) fn new(baseline: CodexSandboxMode, workspace: Option<&Path>) -> Result<Self> {
+        Ok(Self {
+            baseline,
+            workspace: workspace.map(dunce::canonicalize).transpose().map_err(Fault::internal)?,
+        })
+    }
+
+    fn matches(&self, mode: &CodexSandboxMode, workspace: Option<&Path>) -> bool {
+        &self.baseline == mode
+            && match (&self.workspace, workspace) {
+                (Some(start), Some(root)) => dunce::canonicalize(root).is_ok_and(|r| r == *start),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+}
+
 struct CodexExecSession {
     id: u32,
     stdin: AsyncMutex<Option<interactive::Input>>,
@@ -561,6 +585,7 @@ struct CodexExecSession {
     last_used: Mutex<Instant>,
     lifetime: interactive::Lifetime,
     mode: CodexSandboxMode,
+    host_approval: Option<HostApproval>,
     workdir: PathBuf,
 }
 
@@ -714,6 +739,7 @@ impl CodexExecPool {
         default_cwd: &Path,
         default_shell: &DetectedShell,
         sandbox: &CodexSandboxMode,
+        host_approval: Option<HostApproval>,
         model_policy: TruncationPolicy,
         grant: Arc<tokio_util::sync::CancellationToken>,
     ) -> Result<(String, Option<PathBuf>, Vec<crate::store::snapshots::FileEditRecord>)> {
@@ -723,6 +749,9 @@ impl CodexExecPool {
             .filter(|s| !s.is_empty())
             .ok_or_else(|| Fault::invalid("exec_command requires non-empty `cmd`"))?;
 
+        if args.get("tty").is_some_and(|tty| tty.as_bool() != Some(false)) {
+            return Err(Fault::invalid("exec_command uses plain pipes. PTY allocation is unsupported. Omit `tty` or set it to false."));
+        }
         let requested_workdir = args["workdir"].as_str().map(str::trim).filter(|s| !s.is_empty());
         let restricted = *sandbox != CodexSandboxMode::DangerFullAccess;
         let resolve = |base: &Path, requested: Option<&str>| -> Result<PathBuf> {
@@ -753,7 +782,6 @@ impl CodexExecPool {
         }
 
         let login = args["login"].as_bool().unwrap_or(true);
-        let tty = args["tty"].as_bool().unwrap_or(false);
         let requested_yield = args["yield_time_ms"].as_u64().unwrap_or(10_000);
         let yield_ms = if cfg!(windows) && !restricted {
             requested_yield.clamp(WINDOWS_INITIAL_YIELD_FLOOR_MS, MAX_YIELD_TIME_MS)
@@ -769,7 +797,7 @@ impl CodexExecPool {
         let shell_override = args["shell"].as_str().map(str::trim).filter(|s| !s.is_empty());
         let started = Instant::now();
         let proc = if restricted {
-            if tty || shell_override.is_some() {
+            if shell_override.is_some() {
                 return Err(Fault::invalid("restricted commands use the platform sandbox shell without a TTY"));
             }
             interactive::Process::restricted(sandbox, &workdir, cmd, grant).await?
@@ -806,7 +834,7 @@ impl CodexExecPool {
         let finished_code = wait_for_exit(&exit_code, &notification, yield_ms).await?.transpose()?;
         let raw_output = output_buf.lock().map_err(Fault::internal)?.drain_text();
         let running_id = if finished_code.is_none() {
-            Some(self.register_session(proc.stdin, output_buf, output_ready, exit_code, notification, proc.lifetime, sandbox.clone(), workdir).await)
+            Some(self.register_session(proc.stdin, output_buf, output_ready, exit_code, notification, proc.lifetime, sandbox.clone(), host_approval, workdir).await)
         } else { None };
 
         let formatted = format_exec_response(
@@ -844,10 +872,15 @@ impl CodexExecPool {
         .ok_or_else(|| {
             Fault::missing(&format!("unified exec session {session_id} (may have exited)"))
         })?;
-        if !interactive::within_scope(&session.mode, &session.workdir, mode, workspace) {
+        let in_scope = interactive::within_scope(&session.mode, &session.workdir, mode, workspace);
+        let approved = session.host_approval.as_ref().is_some_and(|a| a.matches(mode, workspace));
+        if session.lifetime.0.is_cancelled() || !(in_scope || approved) {
             session.lifetime.0.cancel();
             self.sessions.lock().await.remove(&session_id);
             return Err(Fault::invalid("terminal stopped because its original permissions exceed the current scope"));
+        }
+        if !in_scope && !chars.is_empty() && chars != "\u{3}" {
+            return Err(Fault::invalid("the one-time host approval permits polling or Ctrl+C only. New input requires host access"));
         }
         let abort_on_drop = session.lifetime.0.as_ref().clone().drop_guard();
 
@@ -884,14 +917,20 @@ impl CodexExecPool {
                 .clamp(MIN_EMPTY_POLL_MS, MAX_EMPTY_POLL_MS)
         };
 
-        let result = wait_for_exit_or_output(
-            &session.exit_code,
-            &session.done,
-            &session.output,
-            &session.output_ready,
-            yield_ms,
-        )
-        .await?;
+        let result = tokio::select! {
+            biased;
+            _ = session.lifetime.0.cancelled(), if chars != "\u{3}" => {
+                self.sessions.lock().await.remove(&session_id);
+                return Err(Fault::conflict("terminal stopped"));
+            }
+            result = wait_for_exit_or_output(
+                &session.exit_code,
+                &session.done,
+                &session.output,
+                &session.output_ready,
+                yield_ms,
+            ) => result?,
+        };
         if result.is_some() {
             self.sessions.lock().await.remove(&session_id);
         }
@@ -927,6 +966,7 @@ impl CodexExecPool {
         done: Arc<tokio::sync::Notify>,
         lifetime: interactive::Lifetime,
         mode: CodexSandboxMode,
+        host_approval: Option<HostApproval>,
         workdir: PathBuf,
     ) -> u32 {
         let mut map = self.sessions.lock().await;
@@ -970,7 +1010,7 @@ impl CodexExecPool {
                 exit_code,
                 done,
                 last_used: Mutex::new(Instant::now()),
-                lifetime, mode, workdir,
+                lifetime, mode, host_approval, workdir,
             }),
         );
         id
@@ -1194,6 +1234,7 @@ pub async fn execute_codex_multi_agent(
     service: &crate::engine::Service,
     parent_chat: &Chat,
     parent_run: &Run,
+    call_id: &str,
     name: &str,
     args: &Value,
 ) -> Result<String> {
@@ -1256,7 +1297,7 @@ pub async fn execute_codex_multi_agent(
             });
 
             let req = crate::store::Submission {
-                request_id: crate::types::id(),
+                request_id: format!("codex-spawn:{call_id}"),
                 input: crate::types::Input {
                     text: message.to_owned(),
                     files: Vec::new(),
@@ -1267,20 +1308,14 @@ pub async fn execute_codex_multi_agent(
                 max_steps: None,
                 step_budget: None,
             };
-            let child_chat = service.store.fork_with_settings(
-                &parent_chat.id,
-                crate::store::ForkRequest { title: Some(title), ..Default::default() },
-                Some((settings, req)), fork_context,
-            ).await?;
-            let mut resp = json!({
-                "agent_id": child_chat.id,
-                "nickname": nickname,
-            });
+            let mut resp = json!({"nickname": nickname});
             if let Some((wid, kind)) = bound_cli {
                 resp["acp_worker_id"] = json!(wid);
                 resp["cli"] = json!(kind);
             }
-            Ok(resp.to_string())
+            service.store.spawn_codex_agent(
+                parent_run, call_id, title, (settings, req), fork_context, resp,
+            ).await
         }
         "send_input" => {
             let target = args["target"]
@@ -1353,29 +1388,8 @@ pub async fn execute_codex_multi_agent(
                 .as_u64()
                 .unwrap_or(DEFAULT_WAIT_TIMEOUT_MS)
                 .clamp(MIN_WAIT_TIMEOUT_MS, MAX_WAIT_TIMEOUT_MS);
-            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-            let mut timed_out = true;
-            let mut statuses = serde_json::Map::new();
-            loop {
-                statuses.clear();
-                let mut any_terminal = false;
-                for tid in &targets {
-                    let st = inspect_agent_status(&service.store, tid).await;
-                    if !matches!(st.as_str(), Some("running" | "pending_init")) {
-                        any_terminal = true;
-                    }
-                    statuses.insert(tid.clone(), st);
-                }
-                if any_terminal || targets.is_empty() {
-                    timed_out = false;
-                    break;
-                }
-                if Instant::now() >= deadline {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(150)).await;
-            }
-            Ok(json!({"status": statuses, "timed_out": timed_out}).to_string())
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+            Ok(wait_for_agents(service, &parent_run.id, &targets, deadline).await.to_string())
         }
         "close_agent" => {
             let target = args["target"]
@@ -1394,6 +1408,44 @@ pub async fn execute_codex_multi_agent(
         }
         _ => Err(Fault::invalid("unknown multi-agent tool")),
     }
+}
+
+async fn wait_for_agents(
+    service: &crate::engine::Service,
+    run_id: &str,
+    targets: &[String],
+    deadline: tokio::time::Instant,
+) -> Value {
+    let mut statuses = serde_json::Map::new();
+    if collect_agent_statuses(&service.store, targets, &mut statuses).await {
+        return json!({"status": statuses, "timed_out": false});
+    }
+    service.wait_without_slot(run_id, async {
+        loop {
+            // Subscribe before each read, including the first read after
+            // yielding the slot. A fast child may already have exited.
+            let changed = service.store.changed.notified();
+            let ready = collect_agent_statuses(&service.store, targets, &mut statuses).await;
+            if ready || tokio::time::Instant::now() >= deadline {
+                return json!({"status": statuses, "timed_out": !ready});
+            }
+            let _ = tokio::time::timeout_at(deadline, changed).await;
+        }
+    }).await
+}
+
+async fn collect_agent_statuses(
+    store: &Store,
+    targets: &[String],
+    statuses: &mut serde_json::Map<String, Value>,
+) -> bool {
+    let mut ready = targets.is_empty();
+    for target in targets {
+        let status = inspect_agent_status(store, target).await;
+        ready |= !matches!(status.as_str(), Some("running" | "pending_init"));
+        statuses.insert(target.clone(), status);
+    }
+    ready
 }
 
 async fn require_child(store: &Store, parent: &Chat, target: &str) -> Result<()> {
@@ -1440,6 +1492,125 @@ async fn inspect_agent_status(store: &Store, chat_id: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn host_session(
+        pool: &CodexExecPool,
+        root: &Path,
+        approval: Option<HostApproval>,
+    ) -> Arc<CodexExecSession> {
+        let id = pool.register_session(
+            Box::new(tokio::io::sink()),
+            Arc::new(Mutex::new(HeadTailBuffer::new(1024))),
+            Arc::default(),
+            Arc::default(),
+            Arc::default(),
+            interactive::Lifetime(Arc::default()),
+            CodexSandboxMode::DangerFullAccess,
+            approval,
+            root.to_owned(),
+        ).await;
+        pool.sessions.lock().await[&id].clone()
+    }
+
+    #[tokio::test]
+    async fn one_time_host_approval_allows_poll_and_interrupt_but_not_new_input() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let mode = CodexSandboxMode::WorkspaceWrite;
+        let approval = HostApproval::new(mode.clone(), Some(root))?;
+        let pool = CodexExecPool::default();
+        let session = host_session(&pool, root, Some(approval)).await;
+        let policy = TruncationPolicy::default();
+        session.output.lock().unwrap().push(b"running");
+        let mut args = json!({"session_id":session.id, "chars":""});
+        let first = pool.write_stdin(&args, policy, &mode, Some(root)).await?;
+        assert!(first.contains(&format!("Process running with session ID {}", session.id)));
+        assert!(first.ends_with("running"));
+        args["chars"] = json!(" \n");
+        args["sandbox_permissions"] = json!("require_escalated");
+        assert!(pool.write_stdin(&args, policy, &mode, Some(root)).await.is_err());
+        assert!(!session.lifetime.0.is_cancelled());
+        *session.exit_code.lock().unwrap() = Some(Ok(-1));
+        args["chars"] = json!("\u{3}");
+        pool.write_stdin(&args, policy, &mode, Some(root)).await?;
+        assert!(session.lifetime.0.is_cancelled());
+        assert!(pool.sessions.lock().await.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn host_poll_honors_scope_changes_and_revocation() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let other = tempfile::tempdir()?;
+        let root = temp.path();
+        let baseline = CodexSandboxMode::WorkspaceWrite;
+        let pool = CodexExecPool::default();
+        let policy = TruncationPolicy::default();
+        for (approved, current, workspace) in [
+            (false, &baseline, root),
+            (true, &CodexSandboxMode::ReadOnly, root),
+            (true, &baseline, other.path()),
+        ] {
+            let origin = HostApproval::new(baseline.clone(), Some(root))?;
+            let session = host_session(&pool, root, approved.then_some(origin)).await;
+            *session.exit_code.lock().unwrap() = Some(Ok(0));
+            let args = json!({"session_id":session.id});
+            assert!(pool.write_stdin(&args, policy, current, Some(workspace)).await.is_err());
+            assert!(session.lifetime.0.is_cancelled());
+            assert!(pool.sessions.lock().await.is_empty());
+        }
+        let origin = HostApproval::new(baseline.clone(), Some(root))?;
+        let session = host_session(&pool, root, Some(origin)).await;
+        let args = json!({"session_id":session.id});
+        let poll = pool.write_stdin(&args, policy, &baseline, Some(root));
+        tokio::pin!(poll);
+        assert!(futures::poll!(&mut poll).is_pending());
+        session.lifetime.0.cancel();
+        let err = tokio::time::timeout(Duration::from_secs(1), poll).await?.unwrap_err();
+        assert_eq!(err.code, "conflict");
+        assert!(pool.sessions.lock().await.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn exec_command_rejects_tty_before_any_shell_or_patch_side_effects() -> anyhow::Result<()> {
+        let spec = exec_command_spec();
+        assert!(spec["description"].as_str().unwrap().contains("plain pipes"));
+        assert_eq!(spec["parameters"]["properties"]["tty"]["enum"], json!([false]));
+        let temp = tempfile::tempdir()?;
+        let shell = DetectedShell {
+            name: "fixture".into(), binary: "unused".into(), is_powershell: false, is_cmd: false,
+        };
+        let args = json!({
+            "tty":true,
+            "cmd":"apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: a.txt\n+hi\n*** End Patch\nEOF"
+        });
+        for mode in [CodexSandboxMode::DangerFullAccess, CodexSandboxMode::WorkspaceWrite] {
+            let err = CodexExecPool::default().exec_command(
+                &args, temp.path(), &shell, &mode, None, TruncationPolicy::default(), Arc::default(),
+            ).await.unwrap_err();
+            assert!(err.message.contains("PTY allocation is unsupported"));
+            assert!(!temp.path().join("a.txt").exists());
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn wait_agent_deadline_expires_without_any_store_events() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = Store::open(dunce::canonicalize(temp.path())?).await?;
+        let service = crate::engine::Service::new(
+            store, 1, tokio_util::sync::CancellationToken::new(), "http://127.0.0.1:0",
+        )?;
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(20);
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            wait_for_agents(&service, "parent", &["pending".into()], deadline),
+        ).await?;
+        assert!(tokio::time::Instant::now() >= deadline);
+        assert_eq!(result, json!({"timed_out":true, "status":{"pending":"pending_init"}}));
+        Ok(())
+    }
 
     #[tokio::test]
     async fn image_tool_requires_scoped_raster_content() -> anyhow::Result<()> {

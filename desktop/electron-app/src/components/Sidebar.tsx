@@ -616,53 +616,14 @@ export function Sidebar({
     [cliWorkers]
   );
 
-  const isDedicatedCliSession = useCallback(
-    (s: SessionSummary) => {
-      if (!s.acp_worker_id || s.scope === "global") return false;
-      if (s.project_id && projectActivityById?.[s.project_id]?.managerSessionId === s.id) {
-        return false;
-      }
-      return true;
-    },
-    [projectActivityById]
-  );
-
-  const cliSessions = useMemo(() => {
-    const q = filterQuery.trim().toLowerCase();
-    return filteredSessions
-      .filter((s) => {
-        if (!isDedicatedCliSession(s)) return false;
-        if (!q) return true;
-        const worker = s.acp_worker_id ? cliWorkersById.get(s.acp_worker_id) : undefined;
-        return [s.title, worker?.name || "", worker?.kind || "", s.cwd || ""]
-          .join(" ")
-          .toLowerCase()
-          .includes(q);
-      })
-      .sort((a, b) => b.updated - a.updated);
-  }, [cliWorkersById, filterQuery, filteredSessions, isDedicatedCliSession]);
-
-  const activeCliCount = useMemo(() => {
-    let count = 0;
-    if (liveCliTurns) {
-      for (const turn of Object.values(liveCliTurns)) {
-        if (turn.state === "running") count += 1;
-      }
-    }
-    return Math.max(count, cliSessions.filter((s) => s.running).length);
-  }, [cliSessions, liveCliTurns]);
-
-  const nonCliFilteredSessions = useMemo(
-    () => filteredSessions.filter((s) => !isDedicatedCliSession(s)),
-    [filteredSessions, isDedicatedCliSession]
-  );
-
   const groups = useMemo(() => {
     const grouped = groupSessions(
-      nonCliFilteredSessions,
+      filteredSessions,
       projects,
       looseRoots,
-      filterQuery
+      filterQuery,
+      cliWorkersById,
+      projectActivityById
     );
     if (statusFilter === "all") return grouped;
     return {
@@ -680,7 +641,8 @@ export function Sidebar({
       }),
     };
   }, [
-    nonCliFilteredSessions,
+    filteredSessions,
+    cliWorkersById,
     projects,
     looseRoots,
     filterQuery,
@@ -690,6 +652,17 @@ export function Sidebar({
     resolveProjectManagerSession,
     projectActivityById,
   ]);
+
+  const cliSessions = groups.cli;
+  const activeCliCount = useMemo(() => {
+    let count = 0;
+    if (liveCliTurns) {
+      for (const turn of Object.values(liveCliTurns)) {
+        if (turn.state === "running") count += 1;
+      }
+    }
+    return Math.max(count, cliSessions.filter((s) => s.running).length);
+  }, [cliSessions, liveCliTurns]);
 
   const findRegisteredProject = useCallback(
     (group: ProjectGroup): LocalProject | null => {
@@ -850,7 +823,8 @@ export function Sidebar({
   const cliOpen = isFiltering || !collapsed["section:cli"];
 
   const enabledCliCount = (cliWorkers || []).filter((w) => w.enabled).length;
-  const connected = useMatchingHosts(cliSessions, filterQuery, statusFilter);
+  // A linked row may already be visible under Pinned or Projects.
+  const connected = useMatchingHosts(sessions, filterQuery, statusFilter);
   const chatCount = connected.count + cliSessions.length + groups.loose.length;
   const showCliSection = connected.count > 0 || cliSessions.length > 0 || (enabledCliCount > 0 && !isFiltering);
   const showLooseSection =

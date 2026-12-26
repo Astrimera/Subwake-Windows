@@ -181,9 +181,14 @@ class Transfers {
     } finally { pending.close(); }
   }
   async history(params) {
+    const cursor = params.cursor ?? "0";
+    if (typeof cursor !== "string" || !/^\d{1,20}$/.test(cursor)) throw failure("invalid_history_cursor");
     const uid = await this.kernel.resolveUin(params.uin);
-    const value = await this.service.getMsgsIncludeSelf({ chatType: 1, peerUid: uid, guildId: "" }, "0", Math.max(1, Math.min(Number(params.count) || 20, 100)), false);
-    return { messages: Array.isArray(value?.msgList) ? value.msgList : [] };
+    const value = await this.service.getMsgsIncludeSelf({ chatType: 1, peerUid: uid, guildId: "" }, cursor, Math.max(1, Math.min(Number(params.count) || 20, 100)), false);
+    if (!Array.isArray(value?.msgList) || (value.result != null && String(value.result) !== "0")) {
+      throw failure("native_history_unavailable");
+    }
+    return { messages: value.msgList };
   }
 }
 module.exports = { Transfers };

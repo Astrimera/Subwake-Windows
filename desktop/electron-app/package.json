@@ -12,6 +12,7 @@
     "test": "node --test"
   },
   "dependencies": {
+    "confbox": "0.1.8",
     "dompurify": "3.5.1",
     "marked": "17.0.6",
     "qrcode.react": "4.2.0",

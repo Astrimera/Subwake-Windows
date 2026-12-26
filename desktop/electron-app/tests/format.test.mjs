@@ -586,6 +586,29 @@ describe("groupSessions", () => {
     );
   });
 
+  it("pins CLI chats before grouping, deduplicates full IDs and keeps project managers in their project", () => {
+    const worker = new Map([["w", { name: "Local Runner", kind: "cli" }]]);
+    const cli = overrides => ({ ...makeSession({ title: "Same", ...overrides }), acp_worker_id: "w" });
+    const pinned = cli({ id: "same-prefix-1", updated: 300, pinned: 1 });
+    const sessions = [
+      cli({ id: "same-prefix-2", updated: 800 }),
+      pinned,
+      { ...pinned, pinned: 0 },
+      cli({ id: "manager", project_id: "p-root" }),
+      makeSession({ id: "other", updated: 500, pinned: 1 }),
+    ];
+    const group = query => groupSessions(sessions, registeredProjects, [], query, worker,
+      { "p-root": { managerSessionId: "manager" } });
+    const ids = rows => rows.map(row => row.id);
+    const all = group("");
+    assert.deepEqual(ids(all.pinned), ["other", "same-prefix-1"]);
+    assert.deepEqual(ids(all.cli), ["same-prefix-2"]);
+    assert.deepEqual(ids(all.projects.find(p => p.projectId === "p-root").sessions), ["manager"]);
+    assert.deepEqual(ids(group(" local RUNNER ").pinned), ["same-prefix-1"]);
+    pinned.pinned = 0;
+    assert.deepEqual(ids(group("").cli), ["same-prefix-2", "same-prefix-1"]);
+  });
+
   it("matches projects by longest normalized prefix and enforces path boundaries", () => {
     const sessions = [
       makeSession({ id: "in-nested-sub", cwd: "f:/subwake/desktop/electron-app/src/components", updated: 900 }),

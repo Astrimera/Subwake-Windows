@@ -20,7 +20,7 @@ it("settings search resolves bilingual shortcuts and respects hidden developer o
   for (const [term, anchor] of [
     ["气泡", "chat-style"], ["主题色", "accent"], ["accent", "accent"],
     ["  ＣＨＡＴＧＰＴ   quota ", "subscription"], ["额度", "subscription"],
-    ["custom-models.json", "legacy"], ["旧版", "legacy"], ["smooth", "smooth"],
+    ["默认模型", "chat-default"], ["default chat model", "chat-default"], ["smooth", "smooth"],
     ["自动监督", "supervision"], ["托盘", "tray"],
   ]) assert.equal(findSettings(items, term)[0]?.target.anchor, anchor, term);
   assert.equal(findSettings(items, "   ").length, 0);

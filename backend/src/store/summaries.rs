@@ -138,11 +138,13 @@ impl Store {
 
     // Input sequence numbers are shared across chats and can have gaps after
     // history edits. Count only eligible prompts from this conversation.
+    // A queued plan prompt may still need consent to use a different account.
     pub(crate) async fn prompt_progress(&self, chat: &str, through: i64) -> Result<(i64, i64, i64)> {
         Ok(sqlx::query_as(
             "SELECT COALESCE(MAX(i.seq),0), COUNT(*), COUNT(CASE WHEN i.seq<=? THEN 1 END)
              FROM inputs i JOIN runs r ON r.id=i.run_id
-             WHERE r.chat_id=? AND i.rewound=0 AND i.user_authored=1",
+             WHERE r.chat_id=? AND i.rewound=0 AND i.user_authored=1
+             AND (i.message_seq IS NOT NULL OR NOT EXISTS(SELECT 1 FROM chatgpt_plan_runs p WHERE p.run_id=i.run_id))",
         )
         .bind(through)
         .bind(chat)
@@ -156,6 +158,7 @@ impl Store {
             LEFT JOIN summaries s ON s.chat_id=c.id AND s.kind='prompt'
             WHERE EXISTS(SELECT 1 FROM models) AND EXISTS(SELECT 1 FROM inputs i JOIN runs r ON r.id=i.run_id
             WHERE r.chat_id=c.id AND i.rewound=0 AND i.user_authored=1
+            AND (i.message_seq IS NOT NULL OR NOT EXISTS(SELECT 1 FROM chatgpt_plan_runs p WHERE p.run_id=i.run_id))
             AND i.seq>COALESCE(s.through_seq,0)
             AND (s.error IS NULL OR s.updated_at < ?))
             ORDER BY COALESCE(s.updated_at,0), c.updated_at, c.id LIMIT 8",

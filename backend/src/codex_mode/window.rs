@@ -17,6 +17,10 @@ struct Window {
     items: Vec<Value>,
     generation: u64,
     last_injected_user_seq: i64,
+    /// The SQL row's through_seq includes the native tail. A portable
+    /// restore must re-read that tail under the new provider binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    summary_through_seq: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     portable: Option<String>,
 }
@@ -141,11 +145,21 @@ pub(super) fn history_digest(items: &[Value], previous: Option<&str>) -> String 
 }
 
 impl Window {
+    fn marker(items: &[Value]) -> Option<usize> {
+        items.iter().rposition(|it| opaque(it) || is_summary_message(it))
+    }
+
     /// Rebuild messages from an allowlist. Never forward provider IDs, media,
     /// replay fields, encrypted tokens, tool schemas, or old world state.
     fn portable_items(&self) -> Option<Vec<Value>> {
+        let marker = Self::marker(&self.items)?;
+        if self.summary_through_seq.is_none() && marker + 1 < self.items.len() {
+            // Legacy checkpoints have no safe cursor for an unsummarized
+            // suffix. Try an earlier checkpoint or replay the full log.
+            return None;
+        }
         let mut items = Vec::new();
-        for item in &self.items {
+        for item in &self.items[..marker] {
             if item["_subwake_user"] != false && is_real_user_message(item) {
                 let text = visible_text(item);
                 if !text.trim().is_empty() {
@@ -155,9 +169,9 @@ impl Window {
             }
         }
         let summary =
-            if let Some(marker) = self.items.iter().rev().find(|it| is_summary_message(it)) {
-                visible_text(marker)
-            } else if self.items.iter().any(opaque) {
+            if is_summary_message(&self.items[marker]) {
+                visible_text(&self.items[marker])
+            } else if opaque(&self.items[marker]) {
                 // v1 windows written before the companion field retain visible
                 // messages. Don't advance the cursor on opaque-only legacy data.
                 if self.portable.is_none()
@@ -234,6 +248,7 @@ impl CodexContextState {
             };
             let Some(saved) = Window::decode(&row.text).filter(|w| {
                 w.last_injected_user_seq <= row.through_seq
+                    && w.summary_through_seq.is_none_or(|seq| (0..=row.through_seq).contains(&seq))
                     && w.items.iter().any(|i| opaque(i) || is_summary_message(i))
             }) else {
                 tracing::warn!("Unreadable context checkpoint, trying earlier history");
@@ -252,9 +267,14 @@ impl CodexContextState {
                 items,
                 world.render_initial_context_items(),
             );
+            self.frozen_base_instructions.clone_from(&world.model_base_instructions);
             self.baseline = Some(world.clone());
-            self.synced_through_seq = row.through_seq;
-            self.last_injected_user_seq = saved.last_injected_user_seq;
+            self.synced_through_seq = if exact {
+                row.through_seq
+            } else {
+                saved.summary_through_seq.unwrap_or(row.through_seq)
+            };
+            self.last_injected_user_seq = saved.last_injected_user_seq.min(self.synced_through_seq);
             self.window_number = saved.generation;
             return Ok(Some(if kind == recovery_key {
                 "recovery"
@@ -284,19 +304,26 @@ impl CodexContextState {
             .position(|w| w == initial)
             .ok_or_else(|| Fault::conflict("compacted history lacks its initial context"))?;
         replaced.drain(pos..pos + initial.len());
+        let marker = Window::marker(&replaced)
+            .ok_or_else(|| Fault::conflict("compacted history lacks its summary"))?;
+        let tail = &replaced[marker + 1..];
+        let summary_through_seq = match tail.first() {
+            Some(first) => first["_subwake_after_seq"].as_i64(),
+            None => Some(self.synced_through_seq),
+        };
+        let prior = &self.items[..self.items.len().saturating_sub(tail.len())];
         let next = Window {
-            portable: replaced
-                .iter()
-                .any(opaque)
-                .then(|| history_digest(&self.items, self.portable_summary.as_deref())),
+            portable: opaque(&replaced[marker])
+                .then(|| history_digest(prior, self.portable_summary.as_deref())),
             items: replaced,
             generation: self.window_number + 1,
             last_injected_user_seq: self.last_injected_user_seq,
+            summary_through_seq,
         };
         let used_before = self.estimated_total_tokens();
         let encoded = next.encode()?;
         let items = insert_initial_context_before_last_real_user_or_summary(next.items, initial);
-        let used_after = super::truncate::approx_token_count(&self.frozen_base_instructions)
+        let used_after = super::truncate::approx_token_count(&world.model_base_instructions)
             + self.tool_definition_tokens
             + self.estimate_items(&items);
         store
@@ -315,6 +342,7 @@ impl CodexContextState {
         crate::provider::diagnostics::compacted(&run.chat_id);
         self.portable_summary = next.portable;
         self.items = items;
+        self.frozen_base_instructions.clone_from(&world.model_base_instructions);
         self.baseline = Some(world.clone());
         self.window_number = next.generation;
         self.last_server_total_tokens = None;
@@ -343,6 +371,7 @@ mod tests {
             ],
             generation: 4,
             last_injected_user_seq: 0,
+            summary_through_seq: None,
             portable: None,
         }
     }
@@ -369,6 +398,9 @@ mod tests {
             assert!(!text.contains(secret));
         }
         assert_eq!(saved.items, old.items);
+        let mut legacy_tail = legacy();
+        legacy_tail.items.push(json!({"type":"function_call_output","call_id":"held"}));
+        assert!(legacy_tail.portable_items().is_none());
         saved.items.retain(opaque);
         assert!(saved.portable_items().is_none());
         saved.portable = Some("checkpoint companion".into());
@@ -379,17 +411,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn restore_uses_freshest_valid_window_and_prefers_exact_ties() -> anyhow::Result<()> {
-        let root = tempfile::tempdir()?;
-        let store = Store::open(root.path().to_path_buf()).await?;
-        let chat = store
-            .create_chat(crate::store::NewChat {
-                mode: crate::store::ChatMode::Quick,
-                ..Default::default()
-            })
-            .await?;
-        let world = WorldStateSnapshot {
+    fn current_world() -> WorldStateSnapshot {
+        WorldStateSnapshot {
             model_slug: "current".into(),
             model_base_instructions: "base".into(),
             developer_instructions: None,
@@ -402,7 +425,97 @@ mod tests {
             agents_md_text: String::new(),
             agents_md_dir: None,
             environment_xml: "<environment_context/>".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn compaction_rebases_updated_instructions_and_replays_only_the_native_tail() -> anyhow::Result<()> {
+        use crate::codex_mode::compact::{HistoryBudget, build_local_compacted_history};
+        use crate::types::{Call, Item};
+        use std::collections::HashMap;
+
+        let (_root, store, run) = crate::store::desktop_steer_fixture().await?;
+        let chat = store.chat(&run.chat_id).await?;
+        let mut world = current_world();
+        let mut ctx = CodexContextState::new(chat.id.clone(), world.model_base_instructions.clone());
+        ctx.record_world_state(world.clone());
+        let initial = store.message_range_asc(&chat.id, 0, i64::MAX, 64).await?;
+        ctx.sync_from_store_messages(&initial, &HashMap::new(), "original", Default::default());
+        let covered = ctx.synced_through_seq;
+        world.model_base_instructions = "current instructions ".repeat(100);
+        ctx.record_world_state(world.clone());
+        assert_eq!(ctx.build_wire_input(false)[0]["content"][0]["text"], "base");
+
+        let reply = Item::Assistant {
+            text: String::new(),
+            calls: ["one", "two"].into_iter().map(|id| Call {
+                id: id.into(), name: "read".into(), arguments: "{}".into(),
+            }).collect(),
+            provider_items: vec![json!({
+                "wire":"chat_completions","binding":"original","reasoning_content":"provider-private"
+            })],
         };
+        let mut db = store.pool.acquire().await?;
+        crate::store::insert_message(&mut db, &chat.id, Some(&run.id), &reply, 1).await?;
+        for id in ["two", "one"] {
+            let result = Item::Tool {
+                call_id: id.into(), name: "read".into(),
+                output: json!({"__codex_text":format!("result-{id}")}),
+            };
+            crate::store::insert_message(&mut db, &chat.id, Some(&run.id), &result, 1).await?;
+        }
+        drop(db);
+        store.apply_inputs(&run).await?;
+        let tail = store.message_range_asc(&chat.id, covered, i64::MAX, 64).await?;
+        ctx.sync_from_store_messages(&tail, &HashMap::new(), "original", Default::default());
+        ctx.last_injected_user_seq = ctx.synced_through_seq;
+        let mut budget = HistoryBudget { tokens: 8192, protected: 2 };
+        let mut prior = ctx.items.clone();
+        let pending = budget.hold_pending(&mut prior, 1)?;
+        assert_eq!(pending.len(), 5);
+        let mut replaced = build_local_compacted_history(&prior, "checkpoint text", &world, budget)?;
+        replaced.extend(pending);
+        let key = "codex_window_v1:original";
+        ctx.commit_window(&store, &run, chat.history_revision, key, "codex_local", replaced, &world).await?;
+        let live = ctx.build_wire_input(false);
+        assert_eq!(live[0]["content"][0]["text"], world.model_base_instructions);
+        let mut exact = CodexContextState::new(chat.id.clone(), "stale".into());
+        assert_eq!(exact.restore_window(&store, key, &world).await?, Some("exact"));
+        assert_eq!(exact.synced_through_seq, ctx.synced_through_seq);
+        assert_eq!(exact.build_wire_input(false), live);
+        assert_eq!(exact.estimated_total_tokens(), ctx.estimated_total_tokens());
+
+        let mut other = CodexContextState::new(chat.id.clone(), String::new());
+        assert_eq!(other.restore_window(&store, "codex_window_v1:other", &world).await?, Some("portable"));
+        assert_eq!(other.synced_through_seq, covered);
+        assert!(other.last_injected_user_seq <= covered);
+        let replay = store.message_range_asc(&chat.id, other.synced_through_seq, i64::MAX, 64).await?;
+        for _ in 0..2 {
+            other.sync_from_store_messages(&replay, &HashMap::new(), "other", Default::default());
+        }
+        let wire = other.build_wire_input(false);
+        let text = json!(wire).to_string();
+        for expected in ["checkpoint text", "result-one", "result-two", "follow"] {
+            assert_eq!(text.matches(expected).count(), 1, "{expected}");
+        }
+        assert!(!text.contains("provider-private"));
+        assert!(!text.contains("_subwake_"));
+        assert!(!text.contains("aborted"));
+        assert_eq!(wire.iter().filter(|item| item["type"] == "function_call").count(), 2);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn restore_uses_freshest_valid_window_and_prefers_exact_ties() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::open(root.path().to_path_buf()).await?;
+        let chat = store
+            .create_chat(crate::store::NewChat {
+                mode: crate::store::ChatMode::Quick,
+                ..Default::default()
+            })
+            .await?;
+        let world = current_world();
         let native = legacy().encode()?;
         for (seq, kind, value) in [
             (1, "exact", &native[..]),
@@ -432,6 +545,23 @@ mod tests {
             assert_eq!(ctx.items.iter().any(opaque), mode == "exact");
             assert!(json!(ctx.items).to_string().contains("fresh policy"));
         }
+        // Legacy checkpoints could hold a native batch past the summary
+        // without recording the summary boundary. Keep it available to its
+        // own model, but replay from an earlier cursor for other models.
+        let mut old = legacy();
+        old.items.extend([
+            json!({"type":"function_call","call_id":"old","name":"read","arguments":"{}"}),
+            json!({"type":"function_call_output","call_id":"old","output":"old output"}),
+        ]);
+        sqlx::query("UPDATE summaries SET text=? WHERE chat_id=? AND kind='codex_window_v1:other'")
+            .bind(old.encode()?).bind(&chat.id).execute(&store.pool).await?;
+        let mut native = CodexContextState::new(chat.id.clone(), String::new());
+        assert_eq!(native.restore_window(&store, "codex_window_v1:other", &world).await?, Some("exact"));
+        assert_eq!(native.synced_through_seq, 2);
+        assert_eq!(native.items.last().unwrap()["output"], "old output");
+        let mut switched = CodexContextState::new(chat.id.clone(), String::new());
+        assert_eq!(switched.restore_window(&store, "codex_window_v1:new", &world).await?, Some("portable"));
+        assert_eq!(switched.synced_through_seq, 1);
         Ok(())
     }
 }

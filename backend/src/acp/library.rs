@@ -12,6 +12,58 @@ use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+// An imported directory belongs to the chat. Its live external session can be
+// discarded on a reset or history edit without discarding this association.
+pub(crate) async fn ensure_chat_workspaces(db: &mut SqliteConnection) -> Result<()> {
+    sqlx::raw_sql(
+        "CREATE TABLE IF NOT EXISTS cli_chat_workspaces (
+            chat_id TEXT PRIMARY KEY REFERENCES chats(id) ON DELETE CASCADE,
+            cwd TEXT NOT NULL
+         );
+         INSERT OR IGNORE INTO cli_chat_workspaces(chat_id,cwd)
+         SELECT c.id,o.cwd FROM cli_session_origins o
+         JOIN chats c ON c.id=substr(o.task_id,6)
+         WHERE substr(o.task_id,1,5)='chat:';",
+    )
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+impl crate::store::Store {
+    pub(crate) async fn cli_chat_workspace(
+        &self,
+        chat: &crate::types::Chat,
+        worker: &AcpWorker,
+    ) -> Result<PathBuf> {
+        if chat.project_id.is_some() {
+            return self.workspace(chat).await;
+        }
+        if worker.protocol == "desktop" {
+            return Ok(PathBuf::new());
+        }
+        let cwd: Option<String> = sqlx::query_scalar(
+            "SELECT cwd FROM cli_chat_workspaces WHERE chat_id=?",
+        )
+        .bind(&chat.id)
+        .fetch_optional(&self.pool)
+        .await?;
+        if let Some(cwd) = cwd.as_deref().filter(|s| !s.is_empty()) {
+            let folder = Path::new(cwd);
+            if !folder.is_absolute() || !folder.is_dir() {
+                return Err(Fault::conflict("原 CLI 工作目录已不可用，请重新选择项目目录。"));
+            }
+            return Ok(folder.to_owned());
+        }
+        // The library uses an empty path for CLI sessions without a workspace.
+        // New projectless chats get a dedicated directory, never the backend cwd.
+        let key = if cwd.is_some() { &worker.id } else { &chat.id };
+        let folder = self.root.join("cli-workspaces").join(key);
+        tokio::fs::create_dir_all(&folder).await.map_err(Fault::internal)?;
+        Ok(folder)
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Entry {
     pub id: String,
@@ -333,6 +385,61 @@ pub(crate) async fn open(worker: &AcpWorker, id: &str) -> Result<(String, Value)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn imported_directory_survives_reset_and_legacy_backfill() -> anyhow::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = dunce::canonicalize(fixture.path())?;
+        let original = root.join("unregistered");
+        let cli_home = root.join("fixture-cli");
+        let project = cli_home.join("projects").join("sample");
+        std::fs::create_dir_all(&project)?;
+        std::fs::create_dir(&original)?;
+        let external_id = uuid::Uuid::new_v4().to_string();
+        std::fs::write(
+            project.join(format!("{external_id}.jsonl")),
+            json!({"type":"user","sessionId":external_id,"cwd":original,
+                   "message":{"role":"user","content":"sample"}}).to_string(),
+        )?;
+        let store_dir = root.join("store");
+        std::fs::create_dir(&store_dir)?;
+        let store = crate::store::Store::open(store_dir).await?;
+        let worker = store.save_acp_worker(serde_json::from_value(json!({
+            "kind":"claude","name":"Fixture","command":"offline","protocol":"cli",
+            "env":{"CLAUDE_CONFIG_DIR":cli_home}
+        }))?).await?;
+        let chat = store.open_desktop_chat(&worker.id, &external_id, "Test").await?;
+        assert!(chat.project_id.is_none());
+        assert_eq!(store.cli_chat_workspace(&chat, &worker).await?, original);
+
+        // Simulate an install with only the pre-upgrade session origin.
+        let mut db = store.pool.acquire().await?;
+        sqlx::query("DELETE FROM cli_chat_workspaces WHERE chat_id=?")
+            .bind(&chat.id).execute(&mut *db).await?;
+        ensure_chat_workspaces(&mut db).await?;
+        ensure_chat_workspaces(&mut db).await?;
+        drop(db);
+        assert!(store.reset_acp_session(&format!("chat:{}", chat.id)).await?);
+        assert_eq!(store.cli_chat_workspace(&chat, &worker).await?, original);
+
+        use crate::store::history::{Action, change};
+        let edited = store.open_desktop_chat(&worker.id, &external_id, "Edit").await?;
+        let mut tx = store.write().await?;
+        let delete = |confirmation: Value| serde_json::from_value(json!({
+            "range":"all", "history_revision":edited.history_revision, "confirmation":confirmation
+        })).map(Action::Delete);
+        let preview = change(&mut tx, &edited.id, delete(Value::Null)?).await?;
+        let result = change(&mut tx, &edited.id, delete(preview["confirmation"].clone())?).await?;
+        assert_eq!(result["reset_sessions"], 1);
+        store.commit(tx).await?;
+        assert_eq!(store.cli_chat_workspace(&edited, &worker).await?, original);
+        std::fs::remove_dir(&original)?;
+        let err = store.cli_chat_workspace(&chat, &worker).await.unwrap_err();
+        assert_eq!(err.code, "conflict");
+        assert!(!original.exists());
+        Ok(())
+    }
+
     #[test]
     fn ignores_tool_frames_and_cross_thread_messages() {
         assert!(text_for(&json!({"type":"response_item","payload":{"type":"function_call","role":"assistant"}}),"codex","a").is_none());

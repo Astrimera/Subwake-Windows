@@ -52,6 +52,7 @@ interface UnifiedSkillItem {
   key: string;
   source: "installed" | "project";
   skill: V1Skill;
+  project?: V1Project;
   projectTitle?: string;
 }
 
@@ -157,7 +158,7 @@ export function SkillsPage({
   const [contextOpen, setContextOpen] = useState(false);
   const [contextLoading, setContextLoading] = useState(false);
   const [contextError, setContextError] = useState<string | null>(null);
-  const [projectContext, setProjectContext] = useState<V1ProjectContext | null>(null);
+  const [loadedContext, setLoadedContext] = useState<{ projectId: string; context: V1ProjectContext } | null>(null);
   const [expandedInstructions, setExpandedInstructions] = useState<Record<string, boolean>>({});
 
   // Fallback SKILL.md read when body is absent
@@ -246,7 +247,7 @@ export function SkillsPage({
   const loadProjectContext = useCallback(async (projectId: string) => {
     const reqId = ++contextReqIdRef.current;
     if (!projectId) {
-      setProjectContext(null);
+      setLoadedContext(null);
       setContextError(null);
       setContextLoading(false);
       return;
@@ -256,13 +257,13 @@ export function SkillsPage({
     try {
       const ctx = await v1Api.projectContext(projectId);
       if (reqId !== contextReqIdRef.current) return;
-      setProjectContext(ctx);
+      setLoadedContext({ projectId, context: ctx });
       if (ctx?.instructions?.length === 1) {
         setExpandedInstructions({ [ctx.instructions[0].path]: true });
       }
     } catch (err) {
       if (reqId !== contextReqIdRef.current) return;
-      setProjectContext(null);
+      setLoadedContext(null);
       setContextError(formatError(err));
     } finally {
       if (reqId === contextReqIdRef.current) {
@@ -279,6 +280,10 @@ export function SkillsPage({
     () => v1Projects.find((p) => p.id === selectedProjectId) ?? null,
     [v1Projects, selectedProjectId]
   );
+  // Hide the previous project's rules and skills in the render that switches
+  // selection, before the next request's effect has had a chance to run.
+  const projectContext = selectedProject && loadedContext?.projectId === selectedProject.id
+    ? loadedContext.context : null;
 
   const unifiedSkills = useMemo<UnifiedSkillItem[]>(() => {
     const list: UnifiedSkillItem[] = installedSkills.map((skill) => ({
@@ -286,17 +291,18 @@ export function SkillsPage({
       source: "installed",
       skill,
     }));
-    const projSkills = projectContext?.skills || [];
-    for (const skill of projSkills) {
+    if (!selectedProject || !projectContext) return list;
+    for (const skill of projectContext.skills || []) {
       list.push({
-        key: `project:${selectedProjectId}:${skill.id || skill.path || skill.name}`,
+        key: `project:${selectedProject.id}:${skill.id || skill.path || skill.name}`,
         source: "project",
         skill,
-        projectTitle: selectedProject?.title || basename(selectedProject?.root),
+        project: selectedProject,
+        projectTitle: selectedProject.title || basename(selectedProject.root),
       });
     }
     return list;
-  }, [installedSkills, projectContext?.skills, selectedProject, selectedProjectId]);
+  }, [installedSkills, projectContext, selectedProject]);
 
   const searchMatchedSkills = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -365,7 +371,7 @@ export function SkillsPage({
 
   const selectedSkillId = selectedItem?.skill.id;
   const selectedSkillBody = selectedItem?.skill.body;
-  const documentProject = selectedItem?.source === "project" ? selectedProjectId : undefined;
+  const documentProject = selectedItem?.project?.id;
   const supportsDocument = hasV1Feature(v1Capabilities, "skill_document");
   useEffect(() => {
     let current = true;
@@ -944,11 +950,7 @@ export function SkillsPage({
                   <button
                     type="button"
                     className="cy-btn cy-btn-mint"
-                    onClick={() =>
-                      onUseSkillInSubwake(
-                        selectedItem.skill, selectedItem.source === "project" ? selectedProject ?? undefined : undefined
-                      )
-                    }
+                    onClick={() => onUseSkillInSubwake(selectedItem.skill, selectedItem.project)}
                   >
                     <SubwakeMarkSmall size={15} />
                     <span>{t("skills.useInSubwake")}</span>
@@ -957,11 +959,7 @@ export function SkillsPage({
                     type="button"
                     className="cy-btn cy-btn-primary"
                     disabled={!hasV1Feature(v1Capabilities, "quick_chat")}
-                    onClick={() =>
-                      onUseSkillInQuick(
-                        selectedItem.skill, selectedItem.source === "project" ? selectedProject ?? undefined : undefined
-                      )
-                    }
+                    onClick={() => onUseSkillInQuick(selectedItem.skill, selectedItem.project)}
                   >
                     <IconZap size={14} />
                     <span>{t("skills.useInQuick")}</span>

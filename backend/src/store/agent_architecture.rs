@@ -90,6 +90,14 @@ pub(super) async fn read_settings<'e>(
         .await?;
     match value {
         Some(value) => Ok(serde_json::from_str(&value)?),
-        None => Ok(AgentArchitectureSettings::default()),
+        None => {
+            let mut defaults = AgentArchitectureSettings::default();
+            // The desktop opts into its default runtime. Existing standalone
+            // clients which never sent an architecture retain their contract.
+            if std::env::var("SUBWAKE_DEFAULT_AGENT_ARCHITECTURE").as_deref() == Ok("codex") {
+                defaults.architecture = AgentArchitecture::Codex;
+            }
+            Ok(defaults)
+        }
     }
 }

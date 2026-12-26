@@ -1,4 +1,5 @@
 use super::media::{path_to_file_uri, safe_filename};
+use super::runtime::json_id;
 use crate::error::{Fault, Result};
 use futures::StreamExt;
 use reqwest::Url;
@@ -11,6 +12,55 @@ use std::time::Duration;
 pub(crate) struct OneBotClient {
     pub(crate) native: super::native::NativeClient,
     local: reqwest::Client,
+}
+
+// Page boundaries describe the transport response, including self-sent and
+// unsupported messages that do not become private inbox events.
+pub(super) struct HistoryPage {
+    pub messages: Vec<Value>,
+    pub count: usize,
+    pub oldest: Option<i64>,
+    pub cursor: Option<String>,
+}
+
+impl HistoryPage {
+    pub(super) fn parse(mut data: Value, native: bool) -> Result<Self> {
+        let Some(Value::Array(mut messages)) = data.get_mut("messages").map(Value::take) else {
+            return Err(Fault::upstream("QQ 历史记录格式异常"));
+        };
+        let (time, seq) = if native { ("msgTime", "msgSeq") } else { ("time", "message_seq") };
+        for event in &mut messages {
+            let Some(timestamp) = json_id(event.get(time))
+                .and_then(|v| v.parse::<i64>().ok())
+                .filter(|t| *t > 0)
+            else {
+                return Err(Fault::upstream("QQ 历史记录缺少时间"));
+            };
+            event[time] = json!(timestamp);
+        }
+        messages.sort_by_key(|event| {
+            let sequence = json_id(event.get(seq))
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or_default();
+            (event[time].as_i64(), sequence)
+        });
+        let first = messages.first();
+        let cursor = first.and_then(|event| {
+            if native {
+                json_id(event.get("msgId"))
+            } else {
+                json_id(event.get("message_seq"))
+                    .filter(|v| v != "0")
+                    .or_else(|| json_id(event.get("message_id")))
+            }
+        });
+        Ok(Self {
+            count: messages.len(),
+            oldest: first.and_then(|event| event[time].as_i64()),
+            cursor: cursor.filter(|v| v != "0" && v.len() <= 128),
+            messages,
+        })
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -138,29 +188,29 @@ impl OneBotClient {
         }
     }
 
-    pub(crate) async fn get_friend_msg_history(
+    pub(super) async fn get_friend_msg_history(
         &self,
         base_url: &str,
         token: &str,
         user_id: &str,
         count: i64,
-    ) -> Result<Vec<Value>> {
+        cursor: Option<&str>,
+    ) -> Result<HistoryPage> {
+        let count = count.clamp(1, 100);
+        if self.native.selected() {
+            return self.native.history(user_id, count, cursor).await;
+        }
         let uid: i64 = user_id
             .parse()
             .map_err(|_| Fault::invalid("invalid QQ user_id"))?;
+        let mut params = json!({"user_id":uid, "count":count});
+        if let Some(cursor) = cursor {
+            params["message_seq"] = json!(cursor);
+        }
         let data = self
-            .call_action(
-                base_url,
-                token,
-                "get_friend_msg_history",
-                json!({ "user_id": uid, "count": count.clamp(1, 100) }),
-            )
+            .call_action(base_url, token, "get_friend_msg_history", params)
             .await?;
-        Ok(data
-            .get("messages")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default())
+        HistoryPage::parse(data, false)
     }
 
     pub(crate) async fn get_image_file(

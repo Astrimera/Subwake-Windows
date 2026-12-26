@@ -2,6 +2,12 @@
 
 Run the build from the repository root on Windows x64. The version defaults to the backend Cargo version. The company defaults to Subwake. Use `-CompanyName` to supply the actual publisher for the Details page and Windows Settings. The verified publisher shown by Windows comes from the signing certificate.
 
+## Optional ChatGPT session routing
+
+Interactive setup asks whether to use Codex-style conversation identifiers with ChatGPT plan requests. Fresh installs and upgrades without a saved choice default to off. Silent installs can only keep an existing choice for the same installation and data directory. Run setup again and clear the checkbox to turn it off.
+
+This option sends an opaque, conversation-specific identifier to OpenAI to help match the same prefix after reconnecting. Cache hits depend on the service. Signing in still uses Subwake's own registration. No Codex credentials, app-server or changes to custom API connections are involved.
+
 ## Signing a release
 
 Use the [release command in the README](../README.md#windows-update-releases) on a machine with the Windows SDK and access to a code signing certificate. Select the certificate by thumbprint in CurrentUser\\My. Use `-MachineCertificate` for LocalMachine\\My, `-SignToolPath` for an explicit Windows SDK SignTool path, and `-TimestampUrl` to select an RFC 3161 endpoint. Keep private keys out of the checkout.

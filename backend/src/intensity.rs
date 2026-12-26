@@ -101,7 +101,7 @@ impl ModelIntensity {
                 "Flagship-priority model routing (Tier 6/7). Prefer high-tier, premium/expensive flagship models with high reasoning effort (high or xhigh when available) across core planning, implementation, thorough code review, and critical verification. Do not downgrade core reasoning quality just to save API cost."
             }
             Self::Max => {
-                "Peak capability regardless of cost (Tier 7/7). Consistently select the strongest, highest-tier / top-priced model in the catalog with the highest available reasoning effort (xhigh, max, or ultra when supported) across coordination, implementation, and independent verification. For high-stakes decisions or complex changes, consider using an independent top-tier review pass to cross-check critical work."
+                "Peak capability regardless of cost (Tier 7/7). Consistently select the strongest, highest-tier / top-priced model in the catalog with the highest available reasoning effort (xhigh or max when supported) across coordination, implementation, and independent verification. For high-stakes decisions or complex changes, consider using an independent top-tier review pass to cross-check critical work."
             }
         }
     }
@@ -638,11 +638,10 @@ fn format_model_catalog_hint(
         .collect();
     let mut lines = Vec::new();
     for (_, pref_rank, model) in ranked.into_iter().take(CATALOG_PROMPT_LIMIT) {
-        let price_label = match (
-            model.spec.auth,
-            model.spec.input_price,
-            model.spec.output_price,
-        ) {
+        let (input, output) = model.spec.effective_prices();
+        let price_label = match (model.spec.auth, input, output) {
+            (ModelAuth::Chatgpt, Some(i), Some(o)) =>
+                format!("price=subscription quota=unknown reference_api_usd_per_million=in:{i}/out:{o}"),
             (ModelAuth::Chatgpt, _, _) => "price=subscription quota=unknown".to_owned(),
             (_, Some(i), Some(o)) if i == 0.0 && o == 0.0 => "price=free".to_owned(),
             (_, Some(i), Some(o)) => format!("price=in:{i}/out:{o}"),
@@ -697,7 +696,7 @@ fn combined_price(model: &Model) -> Option<f64> {
     if model.spec.auth == ModelAuth::Chatgpt {
         return None;
     }
-    match (model.spec.input_price, model.spec.output_price) {
+    match model.spec.effective_prices() {
         (Some(i), Some(o)) => Some(i + o),
         (Some(i), None) => Some(i),
         (None, Some(o)) => Some(o),
@@ -731,6 +730,9 @@ mod tests {
                 efforts: efforts.iter().map(|s| (*s).to_owned()).collect(),
                 service_tiers: vec![],
                 image_input: false,
+                audio_input: None,
+                video_input: None,
+                persistent_mode: None,
                 input_price,
                 output_price,
                 api_key_env: None,

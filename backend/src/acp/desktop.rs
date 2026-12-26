@@ -217,6 +217,8 @@ impl crate::store::Store {
         .execute(&mut *tx)
         .await?;
         if let Some(cwd) = origin {
+            sqlx::query("INSERT INTO cli_chat_workspaces(chat_id,cwd) VALUES(?,?)")
+                .bind(&chat.id).bind(&cwd).execute(&mut *tx).await?;
             sqlx::query("INSERT INTO cli_session_origins(task_id,external_id,cwd) VALUES(?,?,?)")
                 .bind(format!("chat:{}",chat.id)).bind(command).bind(cwd).execute(&mut *tx).await?;
         }

@@ -10,6 +10,9 @@ use serde_json::Value;
 #[derive(Default, Debug)]
 pub struct ParsedLine {
     pub agent_active: bool,
+    terminal_error: bool,
+    pending_error: bool,
+    turn_completed: bool,
     pub session_id: Option<String>,
     pub text_delta: Option<String>,
     pub reasoning_delta: Option<String>,
@@ -30,6 +33,8 @@ pub struct StreamFeed {
 
 pub struct StreamAccumulator {
     mode: CliOutputMode,
+    terminal_error: bool,
+    pending_error: bool,
     pub session_id: Option<String>,
     pub streamed_text: String,
     pub final_result: Option<String>,
@@ -43,6 +48,8 @@ impl StreamAccumulator {
     pub fn new(mode: CliOutputMode) -> Self {
         Self {
             mode,
+            terminal_error: false,
+            pending_error: false,
             session_id: None,
             streamed_text: String::new(),
             final_result: None,
@@ -81,9 +88,17 @@ impl StreamAccumulator {
                     }
                     self.session_id = Some(sid);
                 }
-                if let Some(err) = parsed.error_message {
+                if parsed.pending_error {
+                    self.pending_error = true;
+                } else if parsed.turn_completed || parsed.final_result.is_some()
+                    || parsed.text_delta.as_deref().is_some_and(|s| !s.is_empty())
+                {
+                    self.pending_error = false;
+                }
+                if !self.terminal_error && let Some(err) = parsed.error_message {
                     self.error_message = Some(err);
                 }
+                self.terminal_error |= parsed.terminal_error;
                 if let Some(res) = parsed.final_result
                     && !res.is_empty()
                 {
@@ -137,6 +152,10 @@ impl StreamAccumulator {
             }
         }
         StreamFeed::default()
+    }
+
+    pub(super) fn failed(&self, exit_success: bool) -> bool {
+        !exit_success || self.terminal_error || self.pending_error
     }
 
     pub fn into_final_text(self) -> String {
@@ -316,10 +335,25 @@ fn parse_json_event(v: &Value) -> ParsedLine {
         .or_else(|| v["event"].as_str())
         .unwrap_or("");
 
-    // 1. Error events across CLIs (including Antigravity CLI `result.status == "ERROR"`)
-    let agy_error_status = v["status"].as_str() == Some("ERROR")
-        || v["result"]["status"].as_str() == Some("ERROR");
-    if ev_type == "error" || v["is_error"].as_bool() == Some(true) || agy_error_status {
+    // A failed step or a reconnect warning can be followed by a successful
+    // result. Only a failed turn/result (or explicit fatal event) settles it.
+    let error_status = [&v["status"], &v["result"]["status"]].iter().any(|status| {
+        status.as_str().is_some_and(|s| {
+            s.eq_ignore_ascii_case("error") || s.eq_ignore_ascii_case("failed")
+        })
+    });
+    let error_flag = v["is_error"] == true || v["result"]["is_error"] == true;
+    out.turn_completed = matches!(ev_type, "result" | "completion" | "done" | "turn.completed");
+    let failed_result = (ev_type.is_empty() || out.turn_completed)
+        && (error_status || error_flag
+            || v["subtype"].as_str().is_some_and(|s| s.starts_with("error")));
+    out.terminal_error = failed_result || matches!(ev_type, "turn.failed" | "response.failed")
+        || (ev_type == "error" && (v["fatal"] == true || v["severity"] == "fatal"));
+    // Codex may report a transient error while reconnecting. Only treat it as
+    // a failure at EOF if the agent never resumed or acknowledged completion.
+    out.pending_error = ev_type == "error" && v["recoverable"] != true
+        && !matches!(v["severity"].as_str(), Some("warning" | "warn" | "info"));
+    if ev_type == "error" || error_flag || error_status || out.terminal_error {
         out.agent_active = true;
         if let Some(msg) = v["error"]
             .as_str()
@@ -329,8 +363,15 @@ fn parse_json_event(v: &Value) -> ParsedLine {
             .or_else(|| v["message"].as_str())
             .or_else(|| v["result"]["response"].as_str())
             .or_else(|| v["result"].as_str())
+            .filter(|s| !s.trim().is_empty())
         {
             out.error_message = Some(msg.to_owned());
+        } else if out.terminal_error || out.pending_error {
+            out.error_message = Some("CLI 返回失败状态，未提供错误详情。".into());
+        }
+        if out.terminal_error {
+            out.activity = Some("CLI 执行失败".into());
+            return out;
         }
     }
 
@@ -630,6 +671,31 @@ fn parse_json_event(v: &Value) -> ParsedLine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_error_overrides_zero_exit_but_recovered_steps_do_not() {
+        for frame in [
+            r#"{"event":"result","result":{"status":"ERROR","error":"auth expired"}}"#,
+            r#"{"type":"result","is_error":true,"result":"request failed"}"#,
+            r#"{"type":"turn.failed","error":{"message":"failed"}}"#,
+            r#"{"status":"error"}"#,
+        ] {
+            let mut acc = StreamAccumulator::new(CliOutputMode::StreamJson);
+            acc.feed_line(r#"{"type":"text","text":"partial"}"#);
+            let result = acc.feed_line_rich(frame);
+            assert!(acc.failed(true), "{frame}");
+            assert!(acc.error_message.is_some());
+            assert_eq!(result.activity.as_deref(), Some("CLI 执行失败"));
+        }
+        let mut acc = StreamAccumulator::new(CliOutputMode::StreamJson);
+        acc.feed_line(r#"{"type":"error","message":"reconnecting"}"#);
+        assert!(acc.failed(true));
+        acc.feed_line(r#"{"type":"tool_result","is_error":true,"status":"ERROR"}"#);
+        acc.feed_line(r#"{"type":"result","status":"SUCCESS","result":"done"}"#);
+        assert!(!acc.failed(true));
+        assert!(acc.failed(false));
+        assert_eq!(acc.into_final_text(), "done");
+    }
 
     #[test]
     fn parses_claude_stream_json_and_extracts_session() {

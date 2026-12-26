@@ -89,3 +89,44 @@ test("update progress clears on completion, cancellation or error", () => {
   for (const phase of ["ready", "off", "error"]) updateTaskbarProgress(win, { phase });
   assert.deepEqual(progress, [0.35, -1, -1, -1]);
 });
+
+test("Windows notification sender migrates only a matching legacy Electron Start menu link", async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "subwake-sender-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const programs = path.join(root, "Microsoft", "Windows", "Start Menu", "Programs");
+  const old = path.join(programs, "Electron.lnk");
+  const correct = path.join(programs, "Subwake.lnk");
+  const execPath = path.join(root, "app", "SubwakeApp.exe");
+  await fs.mkdir(programs, { recursive: true });
+  await fs.writeFile(path.join(root, "Subwake.exe"), "");
+  const app = { getPath: () => root };
+  const details = { target: execPath, appUserModelId: APP_ID };
+  let source = details;
+  let destination = details;
+  const shell = { readShortcutLink: link => link === old ? source : destination };
+  const repair = () => configureInstalledWindow({ setAppDetails() {} }, { shell, app, execPath });
+  await fs.writeFile(old, "original");
+  for (const override of [{ target: execPath + ".other" }, { appUserModelId: "Other" }, { args: "--other" }]) {
+    source = { ...details, ...override };
+    await repair();
+    assert.equal(await fs.readFile(old, "utf8"), "original");
+    await assert.rejects(fs.access(correct), { code: "ENOENT" });
+  }
+  source = details;
+  await repair();
+  assert.equal(await fs.readFile(correct, "utf8"), "original");
+  await assert.rejects(fs.access(old), { code: "ENOENT" });
+  await fs.writeFile(old, "duplicate");
+  destination = { ...details, appUserModelId: "Other" };
+  await repair();
+  assert.equal(await fs.readFile(old, "utf8"), "duplicate");
+  destination = details;
+  await repair();
+  await repair();
+  await assert.rejects(fs.access(old), { code: "ENOENT" });
+  assert.equal(await fs.readFile(correct, "utf8"), "original");
+  const backup = path.join(root, "ShortcutBackups");
+  const files = await fs.readdir(backup);
+  assert.equal(files.length, 1);
+  assert.equal(await fs.readFile(path.join(backup, files[0]), "utf8"), "duplicate");
+});

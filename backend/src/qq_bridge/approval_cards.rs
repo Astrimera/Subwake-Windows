@@ -255,6 +255,9 @@ pub(super) async fn handle(
     sent_at: Option<i64>,
 ) -> Result<Option<Reply>> {
     let mut tx = store.write().await?;
+    if !super::inbox::matches_pending(&mut tx, key, user, target_chat_id).await? {
+        return Ok(None);
+    }
     let receipt_key = format!("card_reply:{key}");
     if let Some(previous) = receipt(&mut tx, &receipt_key).await? {
         return Ok(serde_json::from_str(&previous)?);
@@ -283,6 +286,9 @@ pub(super) async fn cancel_target(
     sent_at: Option<i64>,
 ) -> Result<Option<String>> {
     let mut tx = store.write().await?;
+    if !super::inbox::matches_pending(&mut tx, key, user, target_chat_id).await? {
+        return Ok(None);
+    }
     let receipt_key = format!("cancel_target:{key}");
     let allowed: bool = if target_chat_id == "top" {
         sqlx::query_scalar(

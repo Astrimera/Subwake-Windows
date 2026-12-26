@@ -91,6 +91,88 @@ pub(super) async fn cache_window(db: &mut SqliteConnection, root: &str) -> Resul
     Ok(CacheWindow::new(samples, input, cached))
 }
 
+// A manual turn creates a new run, but can still reuse the preceding chat
+// prefix. Track only measured continuations where the plan reported neither a
+// read nor a write. This is independent of the normal task-wide hit-rate rule.
+const PLAN_MIN_INPUT: i64 = 8_192;
+const PLAN_LONG_INPUT: i64 = 32_000;
+const PLAN_STREAK_TTL: i64 = 30 * 60 * 1_000;
+
+async fn observe_plan_cache(
+    db: &mut SqliteConnection,
+    run: &Run,
+    usage: &Value,
+    input: u64,
+) -> Result<()> {
+    let details = &usage["input_tokens_details"];
+    let continuation = matches!(
+        usage["subwake_transport"]["prefix"].as_str(),
+        Some("append" | "same")
+    );
+    let missed = continuation
+        && input >= PLAN_MIN_INPUT as u64
+        && details["cached_tokens"].as_u64() == Some(0)
+        && details["cache_write_tokens"].as_u64() == Some(0);
+    if !missed {
+        sqlx::query("DELETE FROM chatgpt_plan_cache_streak WHERE chat_id=?")
+            .bind(&run.chat_id)
+            .execute(db)
+            .await?;
+        return Ok(());
+    }
+    // Check the stored model type rather than trusting provider-supplied JSON.
+    let at = now();
+    sqlx::query(
+        "INSERT OR REPLACE INTO chatgpt_plan_cache_streak
+         (chat_id,model_id,key_epoch,history_revision,newest,prior,oldest,updated_at)
+         SELECT c.id,m.id,m.key_epoch,c.history_revision,?3,
+                COALESCE(w.newest,0),COALESCE(w.prior,0),?4
+           FROM chats c JOIN models m ON m.id=?2
+           LEFT JOIN chatgpt_plan_cache_streak w
+             ON w.chat_id=c.id AND w.model_id=m.id AND w.key_epoch=m.key_epoch
+            AND w.history_revision=c.history_revision AND w.updated_at BETWEEN ?5 AND ?4
+          WHERE c.id=?1 AND json_extract(m.spec,'$.auth')='chatgpt'",
+    )
+    .bind(&run.chat_id)
+    .bind(&run.model_id)
+    .bind(input as i64)
+    .bind(at)
+    .bind(at - PLAN_STREAK_TTL)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+async fn plan_cache_pause(db: &mut SqliteConnection, run: &Run) -> Result<Option<CacheWindow>> {
+    let at = now();
+    let row: Option<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT w.newest,w.prior,w.oldest FROM chatgpt_plan_cache_streak w
+         JOIN chats c ON c.id=w.chat_id AND c.history_revision=w.history_revision
+         JOIN models m ON m.id=w.model_id AND m.key_epoch=w.key_epoch
+         WHERE w.chat_id=?1 AND w.model_id=?2 AND w.updated_at BETWEEN ?3 AND ?4
+           AND json_extract(m.spec,'$.auth')='chatgpt'",
+    )
+    .bind(&run.chat_id)
+    .bind(&run.model_id)
+    .bind(at - PLAN_STREAK_TTL)
+    .bind(at)
+    .fetch_optional(db)
+    .await?;
+    let Some((last, prior, oldest)) = row else {
+        return Ok(None);
+    };
+    let (samples, total) = if last.min(prior) >= PLAN_LONG_INPUT {
+        (2, last + prior)
+    } else if last.min(prior).min(oldest) >= PLAN_MIN_INPUT {
+        (3, last + prior + oldest)
+    } else {
+        return Ok(None);
+    };
+    let mut window = CacheWindow::new(samples, total, 0);
+    window.window_size = samples;
+    Ok(Some(window))
+}
+
 #[must_use]
 pub(crate) struct Reservation {
     slots: Slots,
@@ -187,6 +269,9 @@ pub(super) async fn charge(
     .bind(&run.id)
     .execute(&mut *db)
     .await?;
+    if helper.is_none() {
+        observe_plan_cache(db, run, usage, input).await?;
+    }
     // The first response on each branch may be a cold start. Unknown, missing
     // or invalid measurements do not count as misses or evict good samples.
     if helper.is_none()
@@ -247,7 +332,12 @@ impl Store {
         .bind(&root)
         .fetch_one(&mut *tx)
         .await?;
-        if waiting || window.low() {
+        let plan_pause = if waiting || window.low() {
+            None
+        } else {
+            plan_cache_pause(&mut tx, run).await?
+        };
+        if waiting || window.low() || plan_pause.is_some() {
             if optional {
                 return Err(Fault::conflict(
                     "optional model request deferred by task usage guard",
@@ -276,6 +366,14 @@ impl Store {
                     "paused",
                     "同一任务中的其他运行正在等待用量确认。".to_owned(),
                 )
+            } else if let Some(plan) = &plan_pause {
+                (
+                    "plan_cache_miss",
+                    format!(
+                        "此对话最近 {} 次续接平均输入 {} token，ChatGPT 套餐返回的缓存读取和写入均为 0。",
+                        plan.samples, plan.avg_input
+                    ),
+                )
             } else {
                 ("cache_hit_rate", window.reason())
             };
@@ -302,7 +400,7 @@ impl Store {
             let detail = json!({
                 "kind": KIND, "title": "任务用量保护", "tool": "任务用量保护",
                 "summary": text, "text": text, "task_budget": true, "trigger": reason,
-                "budget": spent, "cache_guard": window, "in_flight": inflight
+                "budget": spent, "cache_guard": plan_pause.as_ref().unwrap_or(&window), "in_flight": inflight
             });
             record_request(&mut tx, run, &call, detail).await?;
             sqlx::query("UPDATE calls SET state='done' WHERE id=?")
@@ -358,6 +456,13 @@ pub(super) async fn resume(db: &mut SqliteConnection, run: &Run, approval: &str)
             .fetch_optional(&mut *db)
             .await?;
     let Some(root) = root else { return Ok(false) };
+    sqlx::query(
+        "DELETE FROM chatgpt_plan_cache_streak WHERE chat_id IN (
+        SELECT r.chat_id FROM usage_members m JOIN runs r ON r.id=m.run_id WHERE m.root_id=?)",
+    )
+    .bind(&root)
+    .execute(&mut *db)
+    .await?;
     sqlx::query("DELETE FROM usage_cache_samples WHERE root_id=?")
         .bind(&root)
         .execute(&mut *db)
@@ -431,6 +536,98 @@ mod tests {
                 .reason()
                 .contains("79.99%")
         );
+    }
+
+    fn plan_receipt(input: u64, prefix: &str, cached: u64, written: u64) -> Value {
+        json!({"input_tokens":input, "input_tokens_details":{"cached_tokens":cached,"cache_write_tokens":written},
+               "subwake_transport":{"prefix":prefix}})
+    }
+
+    #[tokio::test]
+    async fn plan_zero_reads_and_writes_pause_before_next_turn_and_resume() -> anyhow::Result<()> {
+        let (_dir, store) = fresh().await?;
+        store.submit("top", prompt("plan", "check")).await?;
+        let run = claim(&store).await?;
+        store.apply_inputs(&run).await?;
+        // Every request below has steps=0, as in successive short manual turns.
+        assert_eq!(run.steps, 0);
+        let mut tx = store.write().await?;
+        let miss = plan_receipt(10_358, "append", 0, 0);
+        for _ in 0..3 {
+            charge(&mut tx, &run, &miss, None).await?;
+        }
+        assert!(
+            plan_cache_pause(&mut tx, &run).await?.is_none(),
+            "custom API must be unaffected"
+        );
+        sqlx::query("UPDATE models SET spec=json_set(spec,'$.auth','chatgpt') WHERE id=?")
+            .bind(&run.model_id)
+            .execute(&mut *tx)
+            .await?;
+        charge(&mut tx, &run, &plan_receipt(10_358, "first", 0, 0), None).await?;
+        charge(&mut tx, &run, &miss, Some("ledger")).await?;
+        for _ in 0..2 {
+            charge(&mut tx, &run, &miss, None).await?;
+        }
+        assert!(plan_cache_pause(&mut tx, &run).await?.is_none());
+        charge(&mut tx, &run, &miss, None).await?;
+        store.commit(tx).await?;
+        assert!(store.reserve_usage(&run, true).await.is_err());
+        assert!(store.approvals(true).await?.is_empty());
+        assert_eq!(
+            store.reserve_usage(&run, false).await.err().unwrap().code,
+            "usage_paused"
+        );
+        let cards = store.approvals(true).await?;
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0]["detail"]["trigger"], "plan_cache_miss");
+        assert_eq!(cards[0]["detail"]["cache_guard"]["samples"], 3);
+        let aid = cards[0]["id"].as_str().unwrap();
+        assert_eq!(store.decide(aid, true).await?.state, "queued");
+        let mut db = store.pool.acquire().await?;
+        assert!(plan_cache_pause(&mut db, &run).await?.is_none());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn plan_streak_requires_consecutive_confirmed_continuations_and_same_scope()
+    -> anyhow::Result<()> {
+        let (_dir, store) = fresh().await?;
+        store.submit("top", prompt("plan", "inspect")).await?;
+        let run = claim(&store).await?;
+        let mut tx = store.write().await?;
+        sqlx::query("UPDATE models SET spec=json_set(spec,'$.auth','chatgpt') WHERE id=?")
+            .bind(&run.model_id)
+            .execute(&mut *tx)
+            .await?;
+        let miss = plan_receipt(32_000, "same", 0, 0);
+        for reset in [
+            plan_receipt(32_000, "append", 1, 0),
+            plan_receipt(32_000, "append", 0, 1),
+            plan_receipt(32_000, "edited", 0, 0),
+            plan_receipt(32_000, "tools", 0, 0),
+            plan_receipt(8191, "append", 0, 0),
+            json!({"input_tokens":32_000,"input_tokens_details":{"cached_tokens":0},"subwake_transport":{"prefix":"append"}}),
+            json!({"input_tokens":32_000,"input_tokens_details":{"cache_write_tokens":0},"subwake_transport":{"prefix":"append"}}),
+        ] {
+            charge(&mut tx, &run, &miss, None).await?;
+            charge(&mut tx, &run, &reset, None).await?;
+            charge(&mut tx, &run, &miss, None).await?;
+            assert!(plan_cache_pause(&mut tx, &run).await?.is_none());
+        }
+        for sql in [
+            "UPDATE models SET key_epoch=lower(hex(randomblob(16)))",
+            "UPDATE chats SET history_revision=history_revision+1",
+            "UPDATE chatgpt_plan_cache_streak SET updated_at=0",
+        ] {
+            for _ in 0..2 {
+                charge(&mut tx, &run, &miss, None).await?;
+            }
+            assert_eq!(plan_cache_pause(&mut tx, &run).await?.unwrap().samples, 2);
+            sqlx::query(sql).execute(&mut *tx).await?;
+            assert!(plan_cache_pause(&mut tx, &run).await?.is_none());
+        }
+        Ok(())
     }
 
     async fn sample(store: &Store, run: &Run, input: u64, cached: u64) -> anyhow::Result<()> {

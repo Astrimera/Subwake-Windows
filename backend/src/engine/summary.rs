@@ -45,7 +45,9 @@ impl Service {
             "SELECT seq,item FROM messages WHERE chat_id=? AND seq>? AND seq<? ORDER BY seq LIMIT 96"
         } else {
             "SELECT i.seq,i.item FROM inputs i JOIN runs r ON r.id=i.run_id
-             WHERE r.chat_id=? AND i.rewound=0 AND i.user_authored=1 AND i.seq>? AND i.seq<? ORDER BY i.seq LIMIT 96"
+             WHERE r.chat_id=? AND i.rewound=0 AND i.user_authored=1
+             AND (i.message_seq IS NOT NULL OR NOT EXISTS(SELECT 1 FROM chatgpt_plan_runs p WHERE p.run_id=i.run_id))
+             AND i.seq>? AND i.seq<? ORDER BY i.seq LIMIT 96"
         };
         let rows: Vec<(i64, String)> = sqlx::query_as(query)
             .bind(chat)
@@ -222,9 +224,10 @@ impl Service {
 }
 
 fn model_price(model: &provider::registry::Model) -> f64 {
-    model
-        .spec
-        .input_price
-        .zip(model.spec.output_price)
+    if model.spec.auth == provider::registry::ModelAuth::Chatgpt {
+        return 0.0; // Subscription quota, not a separate pay-per-token request.
+    }
+    let (input, output) = model.spec.effective_prices();
+    input.zip(output)
         .map_or(f64::INFINITY, |(input, output)| input + output)
 }

@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use sqlx::SqliteConnection;
 
 pub use super::model_config::{
-    default_reasoning_efforts, Model, ModelAuth, ModelInput, ModelSpec, Wire,
+    default_reasoning_efforts, Model, ModelAuth, ModelInput, ModelSpec, PersistentMode, Wire,
     normalize_chatgpt_service_tier,
 };
 
@@ -46,33 +46,80 @@ fn model(
         Option<String>,
     ),
 ) -> Result<Model> {
+    let mut spec: ModelSpec = serde_json::from_str(&spec)?;
+    spec.normalize_capabilities();
     Ok(Model {
         id,
-        spec: serde_json::from_str(&spec)?,
+        spec,
         encrypted_key,
         key_epoch,
         service_id,
     })
 }
 
+// Bind each rank in the current account's catalog to one existing subscription
+// slot. This preserves the position of every API row, including interleaved
+// providers. Use the same snapshot and order for implicit selection and listing.
+const AVAILABLE_MODELS: &str = "
+    WITH slots AS (
+        SELECT m.id, m.created_at,
+               row_number() OVER (ORDER BY m.created_at,m.id) - 1 AS position
+        FROM chatgpt_plan_order o JOIN models m ON m.id=o.model_id
+    )
+    SELECT r.id,r.spec,r.secret IS NOT NULL,r.key_epoch,r.service_id
+    FROM model_registry r
+    LEFT JOIN chatgpt_plan_order o ON o.model_id=r.id
+    LEFT JOIN slots s ON s.position=o.position
+    WHERE r.id NOT IN (SELECT model_id FROM unavailable_subscription_models)
+    ORDER BY coalesce(s.created_at,r.created_at),coalesce(s.id,r.id)
+    LIMIT ?";
+
 pub async fn select_model(
     db: &mut SqliteConnection,
     id: Option<&str>,
     effort: Option<&str>,
 ) -> Result<Model> {
-    let row = sqlx::query_as(
-        "SELECT id,spec,secret IS NOT NULL,key_epoch,service_id FROM model_registry WHERE (? IS NULL OR id=?)
-                             AND id NOT IN (SELECT model_id FROM unavailable_subscription_models)
-                             ORDER BY created_at,id LIMIT 1",
-    )
-    .bind(id)
-    .bind(id)
-    .fetch_optional(db)
-    .await?
-    .ok_or_else(|| Fault::invalid("choose a configured Subwake model"))?;
+    let default_id = if id.is_none() {
+        super::preferences::default_model_id(db).await?
+    } else {
+        None
+    };
+    let id = id.or(default_id.as_deref());
+    let row = match id {
+        Some(id) => {
+            sqlx::query_as(
+                "SELECT id,spec,secret IS NOT NULL,key_epoch,service_id FROM model_registry
+             WHERE id=? AND id NOT IN (SELECT model_id FROM unavailable_subscription_models)",
+            )
+            .bind(id)
+            .fetch_optional(&mut *db)
+            .await?
+        }
+        None => {
+            sqlx::query_as(AVAILABLE_MODELS)
+                .bind(1)
+                .fetch_optional(&mut *db)
+                .await?
+        }
+    };
+    let Some(row) = row else {
+        // Never silently charge a different provider when a saved subscription
+        // model is waiting for authorization or missing from this account.
+        let pending: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM unavailable_subscription_models WHERE ?1 IS NULL OR model_id=?1)",
+        )
+        .bind(id)
+        .fetch_one(db)
+        .await?;
+        return Err(Fault::invalid(if pending {
+            "This ChatGPT model is unavailable. In Models & API, sign in with ChatGPT again or sync the selected account’s models."
+        } else {
+            "choose a configured Subwake model"
+        }));
+    };
     let chosen = model(row)?;
     if let Some(level) = effort
-        && !chosen.spec.efforts.iter().any(|allowed| allowed == level)
+        && !chosen.spec.efforts.iter().any(|allowed| allowed == chosen.spec.canonical_effort(level))
     {
         return Err(Fault::invalid(
             "reasoning effort is not available for the selected model",
@@ -82,10 +129,13 @@ pub async fn select_model(
 }
 
 pub async fn select_models(db: &mut SqliteConnection) -> Result<Vec<Model>> {
-    let rows=sqlx::query_as("SELECT id,spec,secret IS NOT NULL,key_epoch,service_id FROM model_registry
-        WHERE id NOT IN (SELECT model_id FROM unavailable_subscription_models) ORDER BY created_at,id")
-        .fetch_all(db).await?;
-    rows.into_iter().map(model).collect()
+    sqlx::query_as(AVAILABLE_MODELS)
+        .bind(-1)
+        .fetch_all(db)
+        .await?
+        .into_iter()
+        .map(model)
+        .collect()
 }
 
 impl Store {
@@ -117,10 +167,28 @@ impl Store {
         client: &reqwest::Client,
         id: &str,
     ) -> Result<super::RegistryReply> {
+        self.resolve_model_for(client, id, None).await
+    }
+
+    pub(crate) async fn resolve_run_model(
+        &self,
+        client: &reqwest::Client,
+        run: &crate::types::Run,
+    ) -> Result<super::RegistryReply> {
+        self.resolve_model_for(client, &run.model_id, Some(&run.id)).await
+    }
+
+    async fn resolve_model_for(
+        &self,
+        client: &reqwest::Client,
+        id: &str,
+        run_id: Option<&str>,
+    ) -> Result<super::RegistryReply> {
         let (model, secret) = self.model_credentials(id).await?;
         if model.spec.auth == ModelAuth::Chatgpt {
             model.spec.endpoint()?;
-            let chatgpt = self.chatgpt_access_token(client, None).await?;
+            let chatgpt = self.plan_model_access(client, run_id).await?;
+            self.check_plan_selection(&chatgpt, &model).await?;
             Ok(super::RegistryReply {
                 model,
                 secret: None,

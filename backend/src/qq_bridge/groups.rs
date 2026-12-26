@@ -8,7 +8,7 @@ use super::{
     runtime::json_id,
 };
 use crate::error::{Fault, Result};
-use crate::store::{Store, prompt_injection::read_settings, secret_history::scrub_inline_secrets};
+use crate::store::{Store, emit, prompt_injection::read_settings, secret_history::scrub_inline_secrets};
 use crate::types::{digest, id, now};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -16,6 +16,15 @@ use sqlx::SqliteConnection;
 
 const CONTEXT_MESSAGES: i64 = 32;
 const CONTEXT_AGE_MS: i64 = 24 * 60 * 60 * 1000;
+const ACTIVE_LIMIT: i64 = 12;
+const RETRY_LIMIT: i64 = 32;
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Intake {
+    Accepted,
+    Duplicate,
+    Deferred,
+}
 
 fn speaker_message(agent: &str, sender: &str, nickname: &str, text: &str) -> Value {
     let key = digest(format!("{agent}:{sender}").as_bytes());
@@ -105,8 +114,9 @@ pub(super) async fn has_active(store: &Store, account: &str) -> Result<bool> {
 pub(crate) async fn cancel(db: &mut SqliteConnection, agent: Option<&str>) -> Result<()> {
     sqlx::query(
         "UPDATE qq_group_turns SET state=CASE state
-             WHEN 'sending' THEN 'uncertain' ELSE 'cancelled' END
-        WHERE state IN ('queued','running','sending') AND (? IS NULL OR agent_id=?)",
+             WHEN 'sending' THEN 'uncertain' ELSE 'cancelled' END, error=NULL
+        WHERE (state IN ('queued','running','sending') OR (state='failed' AND error='group_queue_full'))
+          AND (? IS NULL OR agent_id=?)",
     )
     .bind(agent)
     .bind(agent)
@@ -283,18 +293,18 @@ fn parse(message: &Value, account: &str) -> (bool, String) {
     (mention, text.trim().to_owned())
 }
 
-pub(super) async fn ingest(store: &Store, cfg: &QqBridgeConfig, event: &Value) -> Result<()> {
+pub(super) async fn ingest(store: &Store, cfg: &QqBridgeConfig, event: &Value) -> Result<Intake> {
     let account = &cfg.qq_account;
     if !cfg.enabled || account.is_empty() || json_id(event.get("self_id")).as_ref() != Some(account)
     {
-        return Ok(());
+        return Ok(Intake::Accepted);
     }
     let (Some(group), Some(sender), Some(mid)) = (
         json_id(event.get("group_id")),
         json_id(event.get("user_id")),
         json_id(event.get("message_id")),
     ) else {
-        return Ok(());
+        return Ok(Intake::Accepted);
     };
     if &sender == account
         || number(&sender, "sender").is_err()
@@ -302,7 +312,7 @@ pub(super) async fn ingest(store: &Store, cfg: &QqBridgeConfig, event: &Value) -
         || mid.len() > 128
         || mid == "0"
     {
-        return Ok(());
+        return Ok(Intake::Accepted);
     }
     let message = event
         .get("message")
@@ -310,7 +320,7 @@ pub(super) async fn ingest(store: &Store, cfg: &QqBridgeConfig, event: &Value) -
         .unwrap_or(&event["raw_message"]);
     let (mentioned, text) = parse(message, account);
     if text.is_empty() || text.chars().count() > 4000 {
-        return Ok(());
+        return Ok(Intake::Accepted);
     }
     // Reject unrelated groups before taking the write lock. Trigger mode
     // selects how to handle an authorized message, not whether we receive it.
@@ -322,11 +332,11 @@ pub(super) async fn ingest(store: &Store, cfg: &QqBridgeConfig, event: &Value) -
     .fetch_optional(&store.pool)
     .await?;
     let Some(key) = key else {
-        return Ok(());
+        return Ok(Intake::Accepted);
     };
     let mut tx = store.write().await?;
     if !read_settings(&mut *tx).await?.developer_mode {
-        return Ok(());
+        return Ok(Intake::Accepted);
     }
     let agent = sqlx::query_as::<_, Agent>(
         "SELECT a.* FROM qq_group_agents a
@@ -337,10 +347,10 @@ pub(super) async fn ingest(store: &Store, cfg: &QqBridgeConfig, event: &Value) -
     .fetch_optional(&mut *tx)
     .await?;
     let Some(agent) = agent else {
-        return Ok(());
+        return Ok(Intake::Accepted);
     };
     if !agent.members.is_empty() && !agent.members.contains(&sender) {
-        return Ok(());
+        return Ok(Intake::Accepted);
     }
     let nickname = ["card", "nickname"]
         .into_iter()
@@ -386,24 +396,52 @@ pub(super) async fn ingest(store: &Store, cfg: &QqBridgeConfig, event: &Value) -
         .await?;
         // No worker wakeup, UI event or model request for background speech.
         tx.commit().await?;
-        return Ok(());
+        return Ok(Intake::Accepted);
+    }
+    let duplicate: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM qq_group_context WHERE agent_id=?1 AND message_id=?2
+                       UNION ALL SELECT 1 FROM qq_group_turns WHERE agent_id=?1 AND message_id=?2)",
+    )
+    .bind(&key)
+    .bind(&mid)
+    .fetch_one(&mut *tx)
+    .await?;
+    if duplicate {
+        return Ok(Intake::Duplicate);
+    }
+    // Preserve FIFO position and pinned passive context in the existing journal.
+    // Only this pre-execution failure is retryable, never a failed/ambiguous send.
+    let (active, waiting): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*) FILTER (WHERE state IN ('queued','running','sending')),
+                COUNT(*) FILTER (WHERE state='failed' AND error='group_queue_full')
+           FROM qq_group_turns WHERE agent_id=?",
+    )
+    .bind(&key)
+    .fetch_one(&mut *tx)
+    .await?;
+    let deferred = active + waiting >= ACTIVE_LIMIT;
+    if deferred {
+        let retained = waiting < RETRY_LIMIT;
+        emit(&mut tx, "qq_bridge.changed", json!({
+            "reason":"group_queue_full","agent_id":key,"auto_retry":retained
+        })).await?;
+        if !retained {
+            store.commit(tx).await?;
+            return Err(Fault::rate_limited("QQ 群重试队列已满，请稍后重新投递", Some(5000)));
+        }
     }
     let inserted = sqlx::query(
-        "INSERT INTO qq_group_turns(agent_id,message_id,sender,nickname,text,state,created_at)
-        SELECT ?,?,?,?,?,'queued',? WHERE (SELECT COUNT(*) FROM qq_group_turns
-             WHERE agent_id=? AND state IN ('queued','running','sending')) < 12
-        AND NOT EXISTS (SELECT 1 FROM qq_group_context WHERE agent_id=? AND message_id=?)
-        ON CONFLICT(agent_id,message_id) DO NOTHING",
+        "INSERT INTO qq_group_turns(agent_id,message_id,sender,nickname,text,state,error,created_at)
+         VALUES (?,?,?,?,?,?,?,?)",
     )
     .bind(&key)
     .bind(&mid)
     .bind(sender)
     .bind(nickname)
     .bind(text)
+    .bind(if deferred { "failed" } else { "queued" })
+    .bind(deferred.then_some("group_queue_full"))
     .bind(at)
-    .bind(&key)
-    .bind(&key)
-    .bind(&mid)
     .execute(&mut *tx)
     .await?;
     if inserted.rows_affected() != 0 {
@@ -413,6 +451,7 @@ pub(super) async fn ingest(store: &Store, cfg: &QqBridgeConfig, event: &Value) -
             "DELETE FROM qq_group_context WHERE seq IN (
                 SELECT c.seq FROM qq_group_context c JOIN qq_group_turns t ON t.seq=c.turn_seq
                 WHERE c.agent_id=? AND t.state NOT IN ('queued','running','sending')
+                  AND t.error IS NOT 'group_queue_full'
                 ORDER BY c.seq DESC LIMIT -1 OFFSET ?)",
         )
         .bind(&key)
@@ -429,12 +468,12 @@ pub(super) async fn ingest(store: &Store, cfg: &QqBridgeConfig, event: &Value) -
         sqlx::query(
         "DELETE FROM qq_group_turns WHERE agent_id=?
             AND seq <= (SELECT seq FROM qq_group_turns WHERE agent_id=? ORDER BY seq DESC LIMIT 1 OFFSET 500)
-            AND state NOT IN ('queued','running','sending')",
+            AND state NOT IN ('queued','running','sending') AND error IS NOT 'group_queue_full'",
     )
         .bind(&key)
         .bind(&key)
         .execute(&mut *tx).await?;
         store.commit(tx).await?;
     }
-    Ok(())
+    Ok(if deferred { Intake::Deferred } else { Intake::Accepted })
 }

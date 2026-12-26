@@ -218,6 +218,7 @@ async fn isolated_replay_disambiguates_and_delivers_only_expected_changes() -> R
         }
     }
     assert_eq!(errors, Errors::default());
-    assert_eq!(activity(&store).await?, baseline);
+    // Only the unmuted reminder posts to the coordinator. No model or IM work.
+    assert_eq!(activity(&store).await?, (baseline.0, baseline.1 + 1, baseline.2, baseline.3));
     Ok(())
 }

@@ -160,6 +160,7 @@ export const desktopBridge = {
     }
   },
   openExternal: (url: string) => getBridge().openExternal(url),
+  openChatgptUsage: () => getBridge().openExternal("https://chatgpt.com/settings/usage"),
   windowAction: (action: "minimize" | "maximize" | "close" | "getState") =>
     getBridge().windowAction(action),
   onWindowState: (listener: Parameters<SubwakeDesktopBridge["onWindowState"]>[0]) =>
@@ -339,14 +340,6 @@ export const desktopBridge = {
           lastAutoSwitch: null,
           accounts: [],
         }),
-  addChatgptAccount: (label?: string): Promise<{ ok: boolean; state?: AccountsState }> =>
-    getBridge().addChatgptAccount
-      ? getBridge().addChatgptAccount!(label)
-      : Promise.reject(new Error("Account manager unavailable")),
-  cancelChatgptAccountAdd: (): Promise<{ ok: boolean; state?: AccountsState }> =>
-    getBridge().cancelChatgptAccountAdd
-      ? getBridge().cancelChatgptAccountAdd!()
-      : Promise.resolve({ ok: false }),
   addApiAccount: (
     input: AddApiAccountInput
   ): Promise<{ ok: boolean; account?: ManagedAccount; state: AccountsState }> =>
@@ -442,10 +435,10 @@ export const desktopBridge = {
     if (!fn) return Promise.reject(new Error("MCP OAuth bridge unavailable"));
     return fn(serverId);
   },
-  v1StartChatgptLogin: (): Promise<{ ok: boolean; expires_at?: number; callback_port?: number }> => {
+  v1StartChatgptLogin: (options?: { account_id?: string; consent?: boolean }): Promise<{ ok: boolean; expires_at?: number; callback_port?: number }> => {
     const fn = getBridge().v1StartChatgptLogin;
     if (!fn) return Promise.reject(new Error("ChatGPT login bridge unavailable"));
-    return fn();
+    return fn(options);
   },
   pickSingleFile: (options?: {
     title?: string;

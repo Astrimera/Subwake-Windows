@@ -467,6 +467,7 @@ async fn write_config(store: &Store, cfg: &QqBridgeConfig) -> Result<QqBridgeCon
     .bind(ts)
     .execute(&mut *tx)
     .await?;
+    super::inbox::revoke_unbound(&mut tx).await?;
     cancel_unauthorized_outgoing(&mut tx).await?;
     emit(&mut tx, "qq_bridge.changed", json!({"reason":"config"})).await?;
     store.commit(tx).await?;
@@ -869,6 +870,11 @@ pub(crate) async fn upsert_chat_binding(
         .bind(ts)
         .execute(&mut *tx)
         .await?;
+        sqlx::query("DELETE FROM qq_bridge_state WHERE key IN (?,?)")
+            .bind(format!("recovery_anchor:{qq_user}"))
+            .bind(format!("recovery_gap:{qq_user}"))
+            .execute(&mut *tx)
+            .await?;
         (current_max, ts)
     };
 
@@ -942,6 +948,7 @@ pub(crate) async fn upsert_chat_binding(
         .await?;
     }
 
+    super::inbox::revoke_unbound(&mut tx).await?;
     cancel_unauthorized_outgoing(&mut tx).await?;
     emit(
         &mut tx,
@@ -987,6 +994,7 @@ pub(crate) async fn delete_chat_binding(
     if !removed && expected_chat_id.is_some() {
         return Err(Fault::conflict("QQ binding changed since selection"));
     }
+    super::inbox::revoke_unbound(&mut tx).await?;
     cancel_unauthorized_outgoing(&mut tx).await?;
     emit(
         &mut tx,
@@ -1122,7 +1130,7 @@ pub(crate) async fn claim_next_outgoing(store: &Store) -> Result<Option<Outgoing
     let mut tx = store.write().await?;
     let cancelled = cancel_unauthorized_outgoing(&mut tx).await?;
     let row: Option<OutgoingRecord> = sqlx::query_as(
-        "SELECT * FROM qq_bridge_outgoing WHERE status = 'queued' ORDER BY created_at ASC, id ASC LIMIT 1",
+        "SELECT * FROM qq_bridge_outgoing WHERE status = 'queued' ORDER BY enqueue_seq LIMIT 1",
     )
     .fetch_optional(&mut *tx)
     .await?;
@@ -1261,7 +1269,7 @@ pub(crate) async fn clear_uncertain_outgoing(
 
 pub(crate) async fn recent_incoming(store: &Store, limit: i64) -> Result<Vec<IncomingRecord>> {
     Ok(sqlx::query_as(
-        "SELECT * FROM qq_bridge_incoming ORDER BY created_at DESC LIMIT ?",
+        "SELECT * FROM qq_bridge_incoming ORDER BY created_at DESC, rowid DESC LIMIT ?",
     )
     .bind(limit.clamp(1, 50))
     .fetch_all(&store.pool)
@@ -1270,7 +1278,7 @@ pub(crate) async fn recent_incoming(store: &Store, limit: i64) -> Result<Vec<Inc
 
 pub(crate) async fn recent_outgoing(store: &Store, limit: i64) -> Result<Vec<OutgoingRecord>> {
     Ok(sqlx::query_as(
-        "SELECT * FROM qq_bridge_outgoing ORDER BY created_at DESC LIMIT ?",
+        "SELECT * FROM qq_bridge_outgoing ORDER BY enqueue_seq DESC LIMIT ?",
     )
     .bind(limit.clamp(1, 50))
     .fetch_all(&store.pool)
@@ -1279,7 +1287,7 @@ pub(crate) async fn recent_outgoing(store: &Store, limit: i64) -> Result<Vec<Out
 
 pub(crate) async fn uncertain_outgoing(store: &Store) -> Result<Vec<OutgoingRecord>> {
     Ok(sqlx::query_as(
-        "SELECT * FROM qq_bridge_outgoing WHERE status = 'uncertain' ORDER BY created_at ASC LIMIT 50",
+        "SELECT * FROM qq_bridge_outgoing WHERE status = 'uncertain' ORDER BY enqueue_seq LIMIT 50",
     )
     .fetch_all(&store.pool)
     .await?)

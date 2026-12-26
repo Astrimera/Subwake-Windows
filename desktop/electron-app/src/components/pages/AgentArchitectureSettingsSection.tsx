@@ -20,6 +20,7 @@ export function AgentArchitectureSettingsSection({ onDraft }: { onDraft?: DraftL
       (settings) => {
         if (controller.signal.aborted) return;
         setSaved(settings);
+        // Legacy architectures remain readable. Offer an explicit switch on save.
         setDraft(settings);
       },
       (failure: unknown) => {
@@ -33,10 +34,8 @@ export function AgentArchitectureSettingsSection({ onDraft }: { onDraft?: DraftL
   const options = [
     { value: "codex", label: t("settings.architecture.codex") },
     { value: "ledger", label: t("settings.architecture.ledger") },
-    { value: "checkpoint", label: t("settings.architecture.checkpoint") },
-    { value: "rolling_history", label: t("settings.architecture.rolling") },
   ] as const;
-  const usesThresholds = draft?.architecture === "checkpoint" || draft?.architecture === "ledger";
+  const usesThresholds = draft?.architecture === "ledger";
   const dirty = draft !== null && saved !== null && (
     draft.architecture !== saved.architecture ||
     (usesThresholds && (
@@ -44,14 +43,8 @@ export function AgentArchitectureSettingsSection({ onDraft }: { onDraft?: DraftL
       draft.retain_recent_tokens !== saved.retain_recent_tokens
     ))
   );
-  const hintKey =
-    draft?.architecture === "codex"
-      ? "settings.architecture.codexHint"
-      : draft?.architecture === "ledger"
-        ? "settings.architecture.ledgerHint"
-        : draft?.architecture === "checkpoint"
-          ? "settings.architecture.checkpointHint"
-          : "settings.architecture.rollingHint";
+  const hintKey = usesThresholds ? "settings.architecture.ledgerHint"
+    : draft?.architecture === "codex" ? "settings.architecture.codexHint" : "settings.architecture.keepLegacy";
   const maxRetained = Math.floor((draft?.compact_after_tokens ?? 0) / 2);
   const inRange = (value: number, min: number, max: number) =>
     Number.isInteger(value) && value >= min && value <= max;
@@ -120,6 +113,7 @@ export function AgentArchitectureSettingsSection({ onDraft }: { onDraft?: DraftL
                 ariaLabel={t("settings.architecture.mode")}
                 ariaDescribedBy="agent-architecture-hint"
                 value={draft.architecture}
+                placeholder={t("settings.architecture.legacyMode")}
                 options={options}
                 disabled={saving}
                 onChange={(value) => {

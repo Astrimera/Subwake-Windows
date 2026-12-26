@@ -7,7 +7,7 @@ mod trajectory;
 mod virtual_desktop;
 mod windows;
 
-use super::{Mode, session::Identity};
+use super::{Mode, session::{Dispatch, Identity}};
 use ::windows::Win32::{
     Foundation::{HWND, RECT},
     System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize, RoUninitialize},
@@ -369,11 +369,19 @@ impl Desktop {
         capture::capture_signature(window)
     }
 
-    pub(super) fn perform(&mut self, args: Value) -> Result<Value> {
-        self.perform_with_options(args, false)
+    pub(super) fn perform(&mut self, args: Value, dispatch: &Dispatch<'_>) -> Result<Value> {
+        let target = args["window_id"].as_str().map(str::to_owned);
+        let result = self.perform_with_options(args, false, dispatch);
+        // Even a cancelled first step may have sent part of a drag or text input.
+        if dispatch.was_cancelled() && let Some(id) = target {
+            self.invalidate_window_snapshots(&id);
+            self.last_children.remove(&id);
+            self.bg_cursors.remove(&id);
+        }
+        result
     }
 
-    fn perform_with_options(&mut self, mut args: Value, inside_batch: bool) -> Result<Value> {
+    fn perform_with_options(&mut self, mut args: Value, inside_batch: bool, dispatch: &Dispatch<'_>) -> Result<Value> {
         windows::require_interactive()?;
         let mode: Mode = args
             .as_object_mut()
@@ -416,7 +424,7 @@ impl Desktop {
             Action::PreviewWindow { window_id } => {
                 let mut window = windows::get(&window_id)?;
                 if window.minimized {
-                    window = windows::ensure_renderable_in_background(&window)?;
+                    window = windows::ensure_renderable_in_background(&window, dispatch)?;
                 }
                 let frame = capture::thumbnail(&window)?;
                 return Ok(json!({
@@ -444,6 +452,7 @@ impl Desktop {
                     annotate,
                     text_offset,
                     crop,
+                    dispatch,
                 );
             }
             Action::FindElements {
@@ -510,11 +519,12 @@ impl Desktop {
                 let clamped = ms.clamp(50, 10_000);
                 let deadline = Instant::now() + Duration::from_millis(clamped);
                 if title_contains.is_none() && window_id.is_none() {
-                    std::thread::sleep(Duration::from_millis(clamped));
+                    dispatch.wait(Duration::from_millis(clamped))?;
                     return Ok(json!({"ok": true, "waited_ms": clamped, "method": "wait"}));
                 }
                 let needle = title_contains.as_deref().map(str::to_ascii_lowercase);
                 loop {
+                    dispatch.check()?;
                     if let Some(ref wid) = window_id
                         && let Ok(win) = windows::get(wid)
                     {
@@ -538,11 +548,11 @@ impl Desktop {
                             json!({"ok": true, "matched": false, "waited_ms": clamped, "method": "wait"}),
                         );
                     }
-                    std::thread::sleep(Duration::from_millis(150));
+                    dispatch.wait(Duration::from_millis(150))?;
                 }
             }
             Action::LaunchApp { app } => {
-                apps::launch(&app, is_bg)?;
+                apps::launch(&app, is_bg, dispatch)?;
                 return Ok(json!({
                     "ok": true,
                     "method": if is_bg { "launch_background" } else { "launch_foreground" }
@@ -554,7 +564,7 @@ impl Desktop {
                     !is_bg,
                     "background mode does not steal foreground focus; use foreground session only if you explicitly want to bring this window to the front"
                 );
-                input::activate(&window)?;
+                input::activate(&window, dispatch)?;
                 if !inside_batch {
                     self.invalidate_window_snapshots(&window_id);
                 }
@@ -588,6 +598,7 @@ impl Desktop {
                     height,
                     desktop_id.as_deref(),
                     !is_bg,
+                    dispatch,
                 )?;
                 MutationOutcome {
                     method: m,
@@ -617,7 +628,7 @@ impl Desktop {
                     (Some(index), None, None) => {
                         let snapshot = self.bound_elements(&window, snapshot_id.as_deref())?;
                         let el = snapshot.element(index)?;
-                        resolve_element_target(&window, el, from_hint, humanize)?
+                        resolve_element_target(&window, el, from_hint, humanize, dispatch)?
                     }
                     (None, Some(ix), Some(iy)) => (
                         self.resolve_coords(&window, snapshot_id.as_deref(), coordinate_space, ix, iy)?,
@@ -632,6 +643,7 @@ impl Desktop {
                     target_rect,
                     humanize,
                     overlay: show_cursor.then_some(&self.overlay),
+                    dispatch,
                 };
                 let m = if is_bg {
                     let outcome = input::bg_hover(&window, preferred_hwnd, point, &ctx)?;
@@ -681,21 +693,21 @@ impl Desktop {
                             // requests session="foreground", deliver real foreground pointer input
                             // rather than short-circuiting into a potentially no-op UIA DefaultAction.
                             if is_bg && count == 1 && button == input::Button::Left {
-                                if let Some(method) = accessibility::try_direct_click(element)? {
+                                if let Some(method) = accessibility::try_direct_click(element, dispatch)? {
                                     let pt_hint =
-                                        resolve_element_target(&window, element, from_hint, humanize)
+                                        resolve_element_target(&window, element, from_hint, humanize, dispatch)
                                             .ok()
                                             .map(|(pt, _, _)| pt);
                                     (Some(method), child_opt, pt_hint, None, None)
                                 } else {
                                     // Re-read element bounds AFTER try_direct_click's ScrollIntoView().
                                     let (pt, rect_opt, elem_hwnd) =
-                                        resolve_element_target(&window, element, from_hint, humanize)?;
+                                        resolve_element_target(&window, element, from_hint, humanize, dispatch)?;
                                     (None, elem_hwnd.or(child_opt), Some(pt), Some(pt), rect_opt)
                                 }
                             } else {
                                 let (pt, rect_opt, elem_hwnd) =
-                                    resolve_element_target(&window, element, from_hint, humanize)?;
+                                    resolve_element_target(&window, element, from_hint, humanize, dispatch)?;
                                 (None, elem_hwnd.or(child_opt), Some(pt), Some(pt), rect_opt)
                             }
                         };
@@ -715,6 +727,7 @@ impl Desktop {
                                 target_rect: rect_opt,
                                 humanize,
                                 overlay: show_cursor.then_some(&self.overlay),
+                                dispatch,
                             };
                             if is_bg {
                                 let outcome =
@@ -744,6 +757,7 @@ impl Desktop {
                             target_rect: None,
                             humanize,
                             overlay: show_cursor.then_some(&self.overlay),
+                            dispatch,
                         };
                         if is_bg {
                             let outcome = input::bg_click(&window, None, pt, button, count, &ctx)?;
@@ -792,6 +806,7 @@ impl Desktop {
                     target_rect: None,
                     humanize,
                     overlay: show_cursor.then_some(&self.overlay),
+                    dispatch,
                 };
                 let m = if is_bg {
                     let outcome = input::bg_drag(&window, from, to, &ctx)?;
@@ -842,11 +857,11 @@ impl Desktop {
                 let pre_sig = self.pre_signature_for(&window, should_observe);
                 let m = if is_bg {
                     let child =
-                        input::bg_press_key(&window, self.preferred_child(&window_id), &key)?;
+                        input::bg_press_key(&window, self.preferred_child(&window_id), &key, dispatch)?;
                     self.remember_child(&window_id, child);
                     "background_message"
                 } else {
-                    input::press_key(&window, &key, restore_focus)?;
+                    input::press_key(&window, &key, restore_focus, dispatch)?;
                     "foreground_send_input"
                 };
                 MutationOutcome {
@@ -869,11 +884,11 @@ impl Desktop {
                 let pre_sig = self.pre_signature_for(&window, should_observe);
                 let m = if is_bg {
                     let child =
-                        input::bg_type_text(&window, self.preferred_child(&window_id), &text)?;
+                        input::bg_type_text(&window, self.preferred_child(&window_id), &text, dispatch)?;
                     self.remember_child(&window_id, child);
                     "background_message"
                 } else {
-                    input::type_text(&window, &text, restore_focus)?;
+                    input::type_text(&window, &text, restore_focus, dispatch)?;
                     "foreground_send_input"
                 };
                 MutationOutcome {
@@ -914,6 +929,7 @@ impl Desktop {
                     target_rect: None,
                     humanize,
                     overlay: show_cursor.then_some(&self.overlay),
+                    dispatch,
                 };
                 let m = if is_bg {
                     let outcome = input::bg_scroll(&window, point, scroll_x, scroll_y, &ctx)?;
@@ -949,6 +965,7 @@ impl Desktop {
                     self.bound_elements(&window, snapshot_id.as_deref())?
                         .element(element_index)?,
                     &value,
+                    dispatch,
                 )?;
                 MutationOutcome {
                     method: m,
@@ -972,7 +989,7 @@ impl Desktop {
                 let element = self
                     .bound_elements(&window, snapshot_id.as_deref())?
                     .element(element_index)?;
-                let m = accessibility::action(&window, element, &name, !is_bg)?;
+                let m = accessibility::action(&window, element, &name, !is_bg, dispatch)?;
                 MutationOutcome {
                     method: m,
                     window_id: window_id.clone(),
@@ -998,6 +1015,7 @@ impl Desktop {
                     restore_focus,
                     observe_after,
                     annotate,
+                    dispatch,
                 );
             }
         };
@@ -1011,7 +1029,7 @@ impl Desktop {
             "window_title": outcome.window_title
         });
         if let Some(wid) = outcome.observe_window_id {
-            std::thread::sleep(Duration::from_millis(150));
+            dispatch.wait(Duration::from_millis(150))?;
             self.attach_post_observation(
                 &mut out,
                 &wid,
@@ -1020,6 +1038,7 @@ impl Desktop {
                 &outcome.window_title,
                 outcome.method,
                 outcome.pre_signature.as_deref(),
+                dispatch,
             );
         }
         Ok(out)
@@ -1036,6 +1055,7 @@ impl Desktop {
         restore_focus: bool,
         observe_after: bool,
         annotate: bool,
+        dispatch: &Dispatch<'_>,
     ) -> Result<Value> {
         ensure!(
             !steps.is_empty() && steps.len() <= MAX_BATCH_STEPS,
@@ -1050,13 +1070,80 @@ impl Desktop {
         // focus never flickers between sub-steps and modifiers/text stay atomic.
         let batch_guard = if !is_bg {
             input::ensure_injectable(&window)?;
-            let guard = input::FocusGuard::capture_with_settle(restore_focus, window.hwnd, 65);
-            input::activate(&window)?;
+            let guard = input::FocusGuard::capture_with_settle(restore_focus, window.hwnd, 65, dispatch);
+            input::activate(&window, dispatch)?;
             Some(guard)
         } else {
             None
         };
 
+        let (step_results, failure) = Self::run_batch_steps(
+            window_id, mode, show_cursor, humanize, steps, dispatch,
+            |step| self.perform_with_options(step, true, dispatch),
+        );
+
+        // Release FocusGuard (settle + restore user focus) before post-observation capture.
+        drop(batch_guard);
+        // Only invalidate snapshots if at least one step executed (preserve snapshots when step 0
+        // returned `background_unavailable: true` without mutating the window).
+        if !step_results.is_empty() || failure.is_none() {
+            self.invalidate_window_snapshots(window_id);
+        }
+
+        if let Some((failed_idx, err_obj)) = failure {
+            let mut out = json!({
+                "ok": false,
+                "method": "batch",
+                "window_title": pre_title,
+                "completed_steps": step_results.len(),
+                "failed_step_index": failed_idx,
+                "steps": step_results,
+                "error": err_obj["error"].as_str().unwrap_or("batch step failed")
+            });
+            if err_obj["background_unavailable"].as_bool().unwrap_or(false) {
+                out["background_unavailable"] = json!(true);
+                out["escalation_recommended"] = err_obj["escalation_recommended"].clone();
+            }
+            return Ok(out);
+        }
+
+        let mut out = json!({
+            "ok": true,
+            "method": if is_bg { "batch_background" } else { "batch_foreground" },
+            "window_title": pre_title,
+            "completed_steps": step_results.len(),
+            "steps": step_results
+        });
+        if observe_after && dispatch.wait(Duration::from_millis(120)).is_ok() {
+            let batch_method = if is_bg {
+                "batch_background"
+            } else {
+                "batch_foreground"
+            };
+            self.attach_post_observation(
+                &mut out,
+                window_id,
+                mode,
+                annotate,
+                &pre_title,
+                batch_method,
+                pre_sig.as_deref(),
+                dispatch,
+            );
+        }
+        Ok(out)
+    }
+
+    pub(super) fn run_batch_steps(
+        window_id: &str,
+        mode: Mode,
+        show_cursor: bool,
+        humanize: bool,
+        steps: Vec<Value>,
+        dispatch: &Dispatch<'_>,
+        mut perform: impl FnMut(Value) -> Result<Value>,
+    ) -> (Vec<Value>, Option<(usize, Value)>) {
+        let total = steps.len();
         let mut step_results = Vec::with_capacity(steps.len());
         let mut failure: Option<(usize, Value)> = None;
 
@@ -1122,7 +1209,7 @@ impl Desktop {
                 obj.insert("observe_after".into(), json!(false));
             }
 
-            match self.perform_with_options(step, true) {
+            match dispatch.check().and_then(|_| perform(step)) {
                 Ok(res) => {
                     let ok = res["ok"].as_bool().unwrap_or(true);
                     if !ok {
@@ -1140,61 +1227,15 @@ impl Desktop {
                     break;
                 }
             }
-            if sub_action != "wait" && idx + 1 < step_results.capacity() {
-                std::thread::sleep(Duration::from_millis(25));
+            if sub_action != "wait" && idx + 1 < total
+                && let Err(err) = dispatch.wait(Duration::from_millis(25))
+            {
+                failure = Some((idx + 1, json!({"ok": false, "error": err.to_string()})));
+                break;
             }
         }
 
-        // Release FocusGuard (settle + restore user focus) before post-observation capture.
-        drop(batch_guard);
-        // Only invalidate snapshots if at least one step executed (preserve snapshots when step 0
-        // returned `background_unavailable: true` without mutating the window).
-        if !step_results.is_empty() || failure.is_none() {
-            self.invalidate_window_snapshots(window_id);
-        }
-
-        if let Some((failed_idx, err_obj)) = failure {
-            let mut out = json!({
-                "ok": false,
-                "method": "batch",
-                "window_title": pre_title,
-                "completed_steps": step_results.len(),
-                "failed_step_index": failed_idx,
-                "steps": step_results,
-                "error": err_obj["error"].as_str().unwrap_or("batch step failed")
-            });
-            if err_obj["background_unavailable"].as_bool().unwrap_or(false) {
-                out["background_unavailable"] = json!(true);
-                out["escalation_recommended"] = err_obj["escalation_recommended"].clone();
-            }
-            return Ok(out);
-        }
-
-        let mut out = json!({
-            "ok": true,
-            "method": if is_bg { "batch_background" } else { "batch_foreground" },
-            "window_title": pre_title,
-            "completed_steps": step_results.len(),
-            "steps": step_results
-        });
-        if observe_after {
-            std::thread::sleep(Duration::from_millis(120));
-            let batch_method = if is_bg {
-                "batch_background"
-            } else {
-                "batch_foreground"
-            };
-            self.attach_post_observation(
-                &mut out,
-                window_id,
-                mode,
-                annotate,
-                &pre_title,
-                batch_method,
-                pre_sig.as_deref(),
-            );
-        }
-        Ok(out)
+        (step_results, failure)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1207,8 +1248,9 @@ impl Desktop {
         pre_title: &str,
         method: &str,
         pre_sig: Option<&[u8]>,
+        dispatch: &Dispatch<'_>,
     ) {
-        if let Ok(mut observed) = self.snapshot(wid, mode, true, false, annotate, 0, None) {
+        if let Ok(mut observed) = self.snapshot(wid, mode, true, false, annotate, 0, None, dispatch) {
             let after_title = observed["window"]["title"]
                 .as_str()
                 .unwrap_or(pre_title)
@@ -1341,6 +1383,7 @@ impl Desktop {
         annotate: bool,
         text_offset: usize,
         crop: Option<Region>,
+        dispatch: &Dispatch<'_>,
     ) -> Result<Value> {
         ensure!(
             screenshot || text,
@@ -1348,7 +1391,7 @@ impl Desktop {
         );
         let mut window = windows::get(window_id)?;
         if mode == Mode::Background && window.minimized && screenshot {
-            window = windows::ensure_renderable_in_background(&window)?;
+            window = windows::ensure_renderable_in_background(&window, dispatch)?;
         }
         let rect = window.rect;
         let region = crop.unwrap_or(Region {
@@ -1435,9 +1478,10 @@ fn resolve_element_target(
     element: &::windows::Win32::UI::Accessibility::IUIAutomationElement,
     from_hint: Option<(i32, i32)>,
     humanize: bool,
+    dispatch: &Dispatch<'_>,
 ) -> Result<((i32, i32), Option<(i32, i32, i32, i32)>, Option<HWND>)> {
     // Scroll into view FIRST so bounding_rect / clickable_point reflect live post-scroll coordinates.
-    accessibility::scroll_into_view(element);
+    accessibility::scroll_into_view(element, dispatch)?;
     let elem_hwnd = accessibility::native_hwnd(element);
     let win_l = window.rect.left;
     let win_t = window.rect.top;

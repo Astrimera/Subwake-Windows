@@ -40,6 +40,33 @@ async fn replace_recipients(store: &Store, users: &[&str]) -> Result<()> {
 }
 
 #[tokio::test]
+async fn text_chunks_and_media_keep_enqueue_order_after_reopen() -> Result<()> {
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(temp.path().into()).await?;
+    let user = "100001";
+    replace_recipients(&store, &[user]).await?;
+    let mut keys: Vec<String> = (0..14).map(|i| format!("tool:test:text:{i}")).collect();
+    keys.extend(["tool:test:cap:0", "tool:test:cap:1", "tool:test:media"].map(str::to_owned));
+    let batch = keys.iter().map(|key| {
+        draft(key, user, if key.ends_with("media") { "file" } else { "text" })
+    }).collect();
+    assert_eq!(enqueue_outgoing(&store, batch).await?, keys.len());
+    // Force the UUID and clock tie breakers to give the wrong answer.
+    sqlx::query("UPDATE qq_bridge_outgoing SET id=printf('id-%03d',100-rowid),created_at=42")
+        .execute(&store.pool)
+        .await?;
+    store.pool.close().await;
+    let store = Store::open(temp.path().into()).await?;
+    for key in keys {
+        let item = claim_next_outgoing(&store).await?.unwrap();
+        assert_eq!(item.dedup_key, key);
+        finish_outgoing_sent(&store, &item.id, None).await?;
+    }
+    assert!(claim_next_outgoing(&store).await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn removing_recipient_cancels_backlog_without_replaying_it_after_regrant() -> Result<()> {
     let temp = tempfile::tempdir().unwrap();
     let store = Store::open(temp.path().into()).await?;

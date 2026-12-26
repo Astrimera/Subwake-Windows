@@ -74,10 +74,12 @@ internal static class SubwakeUninstallerProgram
 
         try
         {
-            PerformUninstall(installDir, dataDir, removeData);
+            bool retained = PerformUninstall(installDir, dataDir, removeData);
             if (!silent)
             {
-                MessageBox.Show(SubwakeI18n.T("UninstDoneMsg"), SubwakeI18n.T("UninstTitle"), MessageBoxButton.OK, MessageBoxImage.Information);
+                string result = SubwakeI18n.T("UninstDoneMsg");
+                if (retained) result += Environment.NewLine + SubwakeI18n.F("UninstRetained", dataDir);
+                MessageBox.Show(result, SubwakeI18n.T("UninstTitle"), MessageBoxButton.OK, MessageBoxImage.Information);
             }
             return 0;
         }
@@ -151,7 +153,7 @@ internal static class SubwakeUninstallerProgram
             || File.Exists(System.IO.Path.Combine(installDir, "Uninstall-Subwake.exe"));
     }
 
-    private static void PerformUninstall(string installDir, string dataDir, bool removeData)
+    private static bool PerformUninstall(string installDir, string dataDir, bool removeData)
     {
         if (!IsSafeInstallDir(installDir))
         {
@@ -166,9 +168,10 @@ internal static class SubwakeUninstallerProgram
         RemoveShortcutsAndRegistry(installDir, Registry.CurrentUser,
             Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory),
             Environment.GetFolderPath(Environment.SpecialFolder.Programs));
+        bool retained = false;
         if (removeData)
         {
-            SubwakeUninstallFiles.RemoveData(dataDir, installDir);
+            retained = SubwakeUninstallFiles.RemoveData(dataDir, installDir);
             string profile = System.IO.Path.Combine(
                 Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Subwake", "profile");
             if (!SubwakeUninstallFiles.Within(installDir, profile))
@@ -176,6 +179,7 @@ internal static class SubwakeUninstallerProgram
         }
 
         ScheduleSelfDelete(Assembly.GetExecutingAssembly().Location);
+        return retained;
     }
 
     private static void StopProcessesInDir(string installDir, string dataDir)
@@ -282,7 +286,7 @@ internal static class SubwakeUninstallerProgram
 
         using (RegistryKey run = user.OpenSubKey(RunRegKey, true))
         {
-            if (run != null && string.Equals(run.GetValue("Subwake") as string, "\"" + launcher + "\"", StringComparison.OrdinalIgnoreCase))
+            if (run != null && SubwakeUninstallFiles.OwnsStartup(run.GetValue("Subwake") as string, installDir))
                 run.DeleteValue("Subwake", false);
         }
         string location;

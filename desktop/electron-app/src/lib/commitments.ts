@@ -132,22 +132,35 @@ export function asLocalDateTime(timestamp: number): string {
   return new Date(timestamp - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
 }
 
-export function reminderPreset(now: number, when: 10 | 60 | "tomorrow"): string {
+export function reminderPresetAt(now: number, when: 10 | 60 | "tomorrow"): number {
   if (when === "tomorrow") {
     const tomorrow = new Date(now);
     tomorrow.setDate(tomorrow.getDate() + 1);
     tomorrow.setHours(9, 0, 0, 0);
-    return asLocalDateTime(tomorrow.getTime());
+    return tomorrow.getTime();
   }
   // The picker only displays minutes. Round up to avoid an early reminder.
-  return asLocalDateTime((Math.ceil(now / 60_000) + when) * 60_000);
+  return (Math.ceil(now / 60_000) + when) * 60_000;
 }
 
-export function parseReminderTime(local: string, now: number): number | null {
-  const at = Date.parse(local);
-  // A local time in a daylight-saving gap must not silently jump to a later hour.
-  return Number.isFinite(at) && at > now && at <= now + 30 * 86_400_000 &&
-    asLocalDateTime(at) === local ? at : null;
+export function reminderPreset(now: number, when: 10 | 60 | "tomorrow"): string {
+  return asLocalDateTime(reminderPresetAt(now, when));
+}
+
+export function reminderTimeChoices(local: string): number[] {
+  // Date.parse chooses the earlier occurrence in a fold and normalizes gaps.
+  if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(local)) return [];
+  const first = Date.parse(local);
+  if (!Number.isFinite(first) || asLocalDateTime(first) !== local) return [];
+  const shift = new Date(first + 86_400_000).getTimezoneOffset() - new Date(first).getTimezoneOffset();
+  const second = first + shift * 60_000;
+  return shift > 0 && asLocalDateTime(second) === local ? [first, second] : [first];
+}
+
+export function parseReminderTime(value: string | number, now: number): number | null {
+  // Presets and explicit offset choices already identify an exact instant.
+  const choices = typeof value === "number" ? [value] : reminderTimeChoices(value);
+  return choices.find(at => Number.isSafeInteger(at) && at > now && at <= now + 30 * 86_400_000) ?? null;
 }
 
 export function reminderActionBody(item: Commitment, action: ReminderAction | FollowupAction, at?: number) {

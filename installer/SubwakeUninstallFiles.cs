@@ -13,6 +13,23 @@ internal static class SubwakeUninstallFiles
         return full.Length == Path.GetPathRoot(full).Length ? full : full.TrimEnd('\\', '/');
     }
 
+    internal static bool OwnsStartup(string command, string installDir)
+    {
+        if (string.IsNullOrWhiteSpace(command)) return false;
+        command = command.Trim();
+        if (command.Length >= 2 && command[0] == '"' && command[command.Length - 1] == '"')
+            command = command.Substring(1, command.Length - 2);
+        if (command.IndexOf('"') >= 0) return false;
+        try
+        {
+            return Path.IsPathRooted(command) && Normalize(command).Equals(
+                Normalize(Path.Combine(installDir, "Subwake.exe")), StringComparison.OrdinalIgnoreCase);
+        }
+        catch (ArgumentException) { return false; }
+        catch (NotSupportedException) { return false; }
+        catch (IOException) { return false; }
+    }
+
     internal static bool Within(string path, string root)
     {
         string full = Normalize(path);
@@ -97,11 +114,57 @@ internal static class SubwakeUninstallFiles
             File.WriteAllText(Path.Combine(dataDir, DataMarker), Normalize(dataDir));
     }
 
-    internal static void RemoveData(string data, string install)
+    // The backend writes snapshots/<sha256> and
+    // tool_outputs/<run-or-chat-id>/<call-id or term-session-id>.log.
+    // User-created files can coexist here, even in a marked data directory.
+    private static bool IsId(string name)
     {
-        if (!Directory.Exists(data) || HasLink(data)) return;
+        Guid id;
+        return Guid.TryParseExact(name, "N", out id);
+    }
+
+    private static void RemoveHistoryArtifacts(string data)
+    {
+        string snapshots = Path.Combine(data, "snapshots");
+        if (Directory.Exists(snapshots) && !HasLink(snapshots))
+        {
+            foreach (string path in Directory.EnumerateFiles(snapshots))
+            {
+                string name = Path.GetFileName(path);
+                if (name.Length != 64 || HasLink(path) || new FileInfo(path).Length > 2 * 1024 * 1024) continue;
+                byte[] hash;
+                using (var sha = System.Security.Cryptography.SHA256.Create())
+                using (var file = File.OpenRead(path)) hash = sha.ComputeHash(file);
+                if (BitConverter.ToString(hash).Replace("-", "").Equals(name, StringComparison.OrdinalIgnoreCase))
+                    File.Delete(path);
+            }
+            RemoveEmpty(snapshots);
+        }
+
+        string logs = Path.Combine(data, "tool_outputs");
+        if (!Directory.Exists(logs) || HasLink(logs)) return;
+        foreach (string group in Directory.EnumerateDirectories(logs))
+        {
+            if (!IsId(Path.GetFileName(group)) || HasLink(group)) continue;
+            foreach (string path in Directory.EnumerateFiles(group))
+            {
+                if (!Path.GetExtension(path).Equals(".log", StringComparison.OrdinalIgnoreCase) || HasLink(path)) continue;
+                string name = Path.GetFileNameWithoutExtension(path);
+                if (name.StartsWith("term-", StringComparison.Ordinal)) name = name.Substring(5);
+                if (IsId(name)) File.Delete(path);
+            }
+            RemoveEmpty(group);
+        }
+        RemoveEmpty(logs);
+    }
+
+    // Return true when the user should be informed of retained data.
+    internal static bool RemoveData(string data, string install)
+    {
+        if (!Directory.Exists(data)) return false;
+        if (HasLink(data)) return true;
         data = Normalize(data);
-        if (data.Equals(Path.GetPathRoot(data), StringComparison.OrdinalIgnoreCase)) return;
+        if (data.Equals(Path.GetPathRoot(data), StringComparison.OrdinalIgnoreCase)) return true;
         string marker = Path.Combine(data, DataMarker);
         bool marked = !HasLink(marker) && File.Exists(marker)
             && string.Equals(File.ReadAllText(marker), data, StringComparison.OrdinalIgnoreCase);
@@ -115,6 +178,7 @@ internal static class SubwakeUninstallFiles
             foreach (string sub in new[] { "files", "computer-use-ultra", "qq-bridge", @"skills\responsibilities" })
                 RemoveDataTree(Path.Combine(data, sub));
             RemoveEmpty(Path.Combine(data, "skills"));
+            RemoveHistoryArtifacts(data);
         }
         var state = new List<string> { "connection-v1.json", "coordinator-profile.json", "backend.lock",
             "cancel-agents-on-quit", "database-choice.txt" };
@@ -127,6 +191,7 @@ internal static class SubwakeUninstallFiles
             if (!HasLink(path) && File.Exists(path)) File.Delete(path);
         }
         RemoveEmpty(data);
+        return Directory.Exists(data);
     }
 
     internal static void RemoveDataTree(string dir)

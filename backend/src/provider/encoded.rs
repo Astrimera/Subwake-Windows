@@ -7,7 +7,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::ops::Range;
 
-const MAX_BODY_BYTES: usize = 28 * 1024 * 1024;
+pub(super) const MAX_BODY_BYTES: usize = 28 * 1024 * 1024;
 
 pub(super) type Hash = [u8; 32];
 

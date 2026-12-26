@@ -442,7 +442,7 @@ impl Turn {
             params["model"] = json!(model);
         }
         if let Some(effort) = &opts.effort_override {
-            params["effort"] = json!(effort);
+            params["effort"] = json!(if effort == "ultra" { "max" } else { effort.as_str() });
         }
         let r = self.server.call("turn/start", params).await?;
         let id = r["turn"]["id"]

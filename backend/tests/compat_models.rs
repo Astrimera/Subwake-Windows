@@ -12,6 +12,165 @@ use support::{Answer, Backend, Server, array, chat_sse, id, stream};
 
 const KEY: &str = "synthetic-service-key";
 
+async fn fixture_run(b: &Backend, chat: &Value, body: Value) -> Result<Value> {
+    let run = b.post(&format!("/chats/{}/runs", id(chat)), body).await?;
+    b.poll(&format!("/runs/{}", id(&run)), finished).await
+}
+
+#[tokio::test]
+async fn text_only_turns_omit_tools_and_reject_unsolicited_calls_in_both_engines() -> Result<()> {
+    let handler = |Json(body): Json<Value>| async move {
+        let chat = body["messages"].is_array();
+        let level = if chat { &body["reasoning_effort"] } else { &body["reasoning"]["effort"] };
+        if ["tools", "tool_choice", "parallel_tool_calls"].iter().any(|key| body.get(*key).is_some())
+            || !matches!(level.as_str(), Some("high" | "low"))
+            || (chat && body["stream_options"] != json!({"include_usage":true}))
+            || (!chat && body.get("stream_options").is_some())
+        {
+            return (axum::http::StatusCode::BAD_REQUEST, "unexpected wire fields").into_response();
+        }
+        if level == "low" {
+            let call = support::call("unsolicited", "list_files", json!({}));
+            return if chat { chat_sse(call) } else { support::responses_sse(call) };
+        }
+        if chat {
+            stream(vec![
+                json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}),
+                json!({"choices":[],"usage":{"prompt_tokens":71,"completion_tokens":8}}),
+            ], true)
+        } else {
+            support::responses_sse(Answer::Text("ok"))
+        }
+    };
+    let server = Server::start(Router::new()
+        .route("/v1/chat/completions", post(handler))
+        .route("/v1/responses", post(handler))).await?;
+    let dir = tempfile::tempdir()?;
+    let b = Backend::start(&dir.path().join("data"), &dir.path().join("home")).await?;
+    b.put("/summary-settings", json!({"automatic":false})).await?;
+    for wire in ["chat_completions", "responses"] {
+        let model = b.post("/models", json!({"spec":{
+            "name":wire,"model":wire,"wire":wire,"url":format!("{}/v1",server.url),
+            "efforts":["low","high"],"default_reasoning_level":"high"
+        }})).await?;
+        b.put(&format!("/models/{}/capabilities", id(&model)), json!({"overrides":{"tools":false}})).await?;
+        for mode in ["subwake", "codex"] {
+            let chat = b.post("/chats", json!({"mode":"quick","settings":{
+                "model_id":id(&model),"agent_mode":mode
+            }})).await?;
+            let result = fixture_run(&b, &chat, json!({"request_id":"default","input":{"text":"hi"}})).await?;
+            assert_eq!(result["state"], "succeeded", "{mode} {wire} {result}");
+            if wire == "chat_completions" {
+                let events = b.replay_successful_run(id(&result)).await?;
+                assert!(events.iter().any(|e| e["kind"] == "model.completed"
+                    && e["data"]["usage"]["prompt_tokens"] == 71));
+            }
+            let denied = fixture_run(&b, &chat, json!({
+                "request_id":"override","effort":"low","input":{"text":"hello"},"step_budget":1
+            })).await?;
+            assert_eq!(denied["state"], "failed", "{mode} {wire} {denied}");
+            assert_eq!(denied["steps"], 0);
+            assert!(denied["error"].as_str().unwrap_or_default().contains("tools were disabled"), "{denied}");
+        }
+    }
+    b.stop().await
+}
+
+#[tokio::test]
+async fn stream_usage_negotiates_once_per_binding_and_preserves_the_prompt() -> Result<()> {
+    use std::sync::{Arc, Mutex};
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let seen = calls.clone();
+    let server = Server::start(Router::new().route("/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let unrelated = body["model"] == "strict";
+            let usage = body["stream_options"]["include_usage"] == true;
+            seen.lock().unwrap().push(body);
+            async move {
+                if usage {
+                    let param = if unrelated { "temperature" } else { "stream_options.include_usage" };
+                    (axum::http::StatusCode::BAD_REQUEST, Json(json!({"error":{
+                        "message":"parameter not available","code":"unsupported_parameter","param":param
+                    }}))).into_response()
+                } else {
+                    chat_sse(Answer::Text("ok"))
+                }
+            }
+        }))).await?;
+    let dir = tempfile::tempdir()?;
+    let b = Backend::start(&dir.path().join("data"), &dir.path().join("home")).await?;
+    b.put("/summary-settings", json!({"automatic":false})).await?;
+    for name in ["legacy", "strict"] {
+        let model = b.add_model(&server.url, name, "chat_completions").await?;
+        for mode in ["codex", "subwake"] {
+            let chat = b.post("/chats", json!({"mode":"quick","settings":{
+                "model_id":model,"agent_mode":mode
+            }})).await?;
+            let result = fixture_run(&b, &chat, json!({"request_id":"test","input":{"text":"hello"}})).await?;
+            assert_eq!(result["state"], if name == "legacy" { "succeeded" } else { "failed" }, "{result}");
+        }
+    }
+    {
+        let mut sent = calls.lock().unwrap();
+        assert_eq!(sent.len(), 5);
+        assert_eq!(sent[0].as_object_mut().unwrap().remove("stream_options"), Some(json!({"include_usage":true})));
+        assert_eq!(sent[0], sent[1]);
+        assert!(sent[2].get("stream_options").is_none());
+        assert!(sent[3..].iter().all(|body| body["stream_options"]["include_usage"] == true));
+    }
+    b.stop().await
+}
+
+#[tokio::test]
+async fn temporary_responses_rejections_keep_the_upstream_error_and_leave_chat_usable() -> Result<()> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let seen = calls.clone();
+    let server = Server::start(Router::new()
+        .route("/v1/chat/completions", post(|| async { chat_sse(Answer::Text("ok")) }))
+        .route("/v1/responses", post(move || {
+            seen.fetch_add(1, Ordering::Relaxed);
+            async {
+                (axum::http::StatusCode::BAD_REQUEST, Json(json!({"error":{
+                    "param":"reasoning.effort","code":"unsupported_value","message":"fixture effort rejected"
+                }})))
+            }
+        }))).await?;
+    let dir = tempfile::tempdir()?;
+    let b = Backend::start(&dir.path().join("data"), &dir.path().join("home")).await?;
+    b.put("/summary-settings", json!({"automatic":false})).await?;
+    for mode in ["subwake", "codex"] {
+        let model = b.post("/models", json!({"spec":{
+            "name":mode,"model":"gpt-6.3-astra","wire":"chat_completions",
+            "url":format!("{}/v1/chat/completions",server.url),"efforts":["high"]
+        }})).await?;
+        let settings = json!({"mode":"quick","settings":{"model_id":id(&model),"agent_mode":mode}});
+        let chat = b.post("/chats", settings.clone()).await?;
+        let audio = b.post(&format!("/chats/{}/files",id(&chat)), json!({
+            "name":"sample.wav","data_base64":STANDARD.encode(b"RIFF1234WAVE synthetic sample")
+        })).await?;
+        for (effort, files) in [("persistent", vec![]), ("high", vec![id(&audio)])] {
+            let result = fixture_run(&b, &chat, json!({
+                "request_id":effort,"effort":effort,"input":{"text":"test","files":files}
+            })).await?;
+            assert_eq!(result["state"], "failed", "{result}");
+            assert!(result["error"].as_str().unwrap_or_default().contains("fixture effort rejected"), "{result}");
+        }
+        let repeat = fixture_run(&b, &chat, json!({
+            "request_id":"repeat","effort":"high","input":{"text":"retry","files":[id(&audio)]}
+        })).await?;
+        assert_eq!(repeat["state"], "failed");
+        let text_chat = b.post("/chats", settings).await?;
+        let text = fixture_run(&b, &text_chat, json!({
+            "request_id":"text","effort":"high","input":{"text":"test"}
+        })).await?;
+        assert_eq!(text["state"], "succeeded", "{text}");
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 4);
+    b.stop().await
+}
+
 #[tokio::test]
 async fn rejected_effort_retries_only_the_current_run_on_the_same_model() -> Result<()> {
     use std::sync::{Arc, Mutex};

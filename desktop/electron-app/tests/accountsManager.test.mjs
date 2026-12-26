@@ -18,62 +18,8 @@ const {
   AccountsManager,
   computePriorityPreferences,
   detectProviderFromUrl,
-  parseJwtClaimsFromAuthJson,
-  isQuotaExhausted,
-  selectFailoverChatgptAccount,
   PROVIDER_PRESETS,
 } = accountsMod;
-
-function makeJwt(payload) {
-  const header = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT" })).toString("base64url");
-  const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
-  return `${header}.${body}.signature_placeholder`;
-}
-
-function makeAuthJson({
-  email,
-  accountId,
-  planType = "plus",
-  sub = "user-sub",
-  refreshToken = "rt_test",
-}) {
-  const idToken = makeJwt({
-    sub,
-    email,
-    "https://api.openai.com/auth": {
-      chatgpt_account_id: accountId,
-      chatgpt_plan_type: planType,
-    },
-  });
-  return JSON.stringify(
-    {
-      auth_mode: "chatgpt",
-      OPENAI_API_KEY: null,
-      tokens: {
-        id_token: idToken,
-        access_token: makeJwt({ sub, exp: 2_000_000_000 }),
-        refresh_token: refreshToken,
-        account_id: accountId,
-      },
-    },
-    null,
-    2
-  );
-}
-
-function createMockSafeStorage() {
-  return {
-    isEncryptionAvailable: () => true,
-    encryptString: (str) => Buffer.from(`MOCKENC:${str}`, "utf8"),
-    decryptString: (buf) => {
-      const text = Buffer.from(buf).toString("utf8");
-      if (!text.startsWith("MOCKENC:")) {
-        throw new Error("Invalid mock ciphertext");
-      }
-      return text.slice("MOCKENC:".length);
-    },
-  };
-}
 
 describe("electron/main.cjs — closeToTray default & Accounts IPC contract", () => {
   it("defaults closeToTray to true and preserves explicit false in preferences.json", () => {
@@ -114,8 +60,7 @@ describe("electron/main.cjs — closeToTray default & Accounts IPC contract", ()
 
     const channels = [
       "subwake:accounts-list",
-      "subwake:accounts-add-chatgpt",
-      "subwake:accounts-cancel-chatgpt",
+      "subwake:v1-chatgpt-login-start",
       "subwake:accounts-add-api",
       "subwake:accounts-update",
       "subwake:accounts-remove",
@@ -149,14 +94,13 @@ describe("electron/main.cjs — closeToTray default & Accounts IPC contract", ()
       );
     }
 
-    assert.match(mainSource, /safeStorage/);
+    assert.doesNotMatch(mainSource, /accounts-add-chatgpt|authFilePath|model-connections\x2fchatgpt/);
     assert.match(mainSource, /startAutoMonitor\(\)/);
     assert.match(mainSource, /stopAutoMonitor\(\)/);
 
     for (const method of [
       "listAccounts(",
-      "addChatgptAccount(",
-      "cancelChatgptAccountAdd(",
+      "v1StartChatgptLogin(",
       "addApiAccount(",
       "updateAccount(",
       "removeAccount(",
@@ -230,64 +174,6 @@ describe("electron/accountsManager.cjs — detectProviderFromUrl & PROVIDER_PRES
       "custom"
     );
     assert.equal(detectProviderFromUrl("", ""), "custom");
-  });
-});
-
-describe("electron/accountsManager.cjs — parseJwtClaimsFromAuthJson", () => {
-  it("extracts email, planType, accountId, isChatgpt, and SHA-256 fingerprint from nested JWT claims", () => {
-    const raw = makeAuthJson({
-      email: "alice@example.com",
-      accountId: "acct_alice_001",
-      planType: "pro",
-    });
-
-    const parsed = parseJwtClaimsFromAuthJson(raw);
-    assert.equal(parsed.valid, true);
-    assert.equal(parsed.isChatgpt, true);
-    assert.equal(parsed.email, "alice@example.com");
-    assert.equal(parsed.accountId, "acct_alice_001");
-    assert.equal(parsed.planType, "pro");
-    assert.match(parsed.fingerprint, /^[0-9a-f]{64}$/);
-  });
-
-  it("supports flat OpenAI JWT claim keys and fallback sub/profile claims", () => {
-    const idToken = makeJwt({
-      sub: "user-flat-123",
-      "https://api.openai.com/profile.email": "bob@example.com",
-      "https://api.openai.com/auth.chatgpt_account_id": "acct_bob_flat",
-      "https://api.openai.com/auth.chatgpt_plan_type": "team",
-    });
-    const raw = JSON.stringify({
-      auth_mode: "chatgpt",
-      tokens: { id_token: idToken },
-    });
-
-    const parsed = parseJwtClaimsFromAuthJson(raw);
-    assert.equal(parsed.valid, true);
-    assert.equal(parsed.isChatgpt, true);
-    assert.equal(parsed.email, "bob@example.com");
-    assert.equal(parsed.accountId, "acct_bob_flat");
-    assert.equal(parsed.planType, "team");
-  });
-
-  it("handles non-ChatGPT API key auth.json and malformed input safely", () => {
-    const apiKeyOnly = JSON.stringify({
-      auth_mode: "apikey",
-      OPENAI_API_KEY: "sk-test-key",
-    });
-    const res1 = parseJwtClaimsFromAuthJson(apiKeyOnly);
-    assert.equal(res1.valid, true);
-    assert.equal(res1.isChatgpt, false);
-    assert.equal(res1.email, null);
-    assert.equal(res1.accountId, null);
-
-    const bad = parseJwtClaimsFromAuthJson("{not-valid-json");
-    assert.equal(bad.valid, false);
-    assert.equal(bad.isChatgpt, false);
-
-    const empty = parseJwtClaimsFromAuthJson("");
-    assert.equal(empty.valid, false);
-    assert.equal(empty.fingerprint, null);
   });
 });
 
@@ -412,530 +298,39 @@ describe("electron/accountsManager.cjs — computePriorityPreferences", () => {
   });
 });
 
-describe("electron/accountsManager.cjs — isQuotaExhausted & selectFailoverChatgptAccount", () => {
-  const now = 1_750_000_000_000;
 
-  it("detects threshold exhaustion, rateLimitReachedType, ordinaryUsageAllowed=false, and past resetsAt recovery", () => {
-    // Primary over threshold with future reset (epoch ms)
-    assert.equal(
-      isQuotaExhausted(
-        { primaryUsedPercent: 98, primaryResetsAt: now + 60_000 },
-        98,
-        now
-      ),
-      true
-    );
-
-    // Below threshold
-    assert.equal(
-      isQuotaExhausted(
-        { primaryUsedPercent: 97, primaryResetsAt: now + 60_000 },
-        98,
-        now
-      ),
-      false
-    );
-
-    // Secondary over threshold with future reset (epoch seconds)
-    assert.equal(
-      isQuotaExhausted(
-        {
-          primaryUsedPercent: 20,
-          secondaryUsedPercent: 99,
-          secondaryResetsAt: Math.floor((now + 3_600_000) / 1000),
-        },
-        98,
-        now
-      ),
-      true
-    );
-
-    // Primary over threshold but resetsAt (epoch seconds) is in the past -> recovered!
-    assert.equal(
-      isQuotaExhausted(
-        {
-          primaryUsedPercent: 100,
-          primaryResetsAt: Math.floor((now - 5_000) / 1000),
-          rateLimitReachedType: "primary_window",
-          ordinaryUsageAllowed: false,
-        },
-        98,
-        now
-      ),
-      false
-    );
-
-    // Primary reset passed, but secondary STILL over threshold with future reset -> still exhausted!
-    assert.equal(
-      isQuotaExhausted(
-        {
-          primaryUsedPercent: 100,
-          primaryResetsAt: now - 5_000,
-          secondaryUsedPercent: 100,
-          secondaryResetsAt: now + 3_600_000,
-        },
-        98,
-        now
-      ),
-      true
-    );
-
-    // Explicit ordinaryUsageAllowed=false / rateLimitReachedType without passed window reset
-    assert.equal(
-      isQuotaExhausted({ ordinaryUsageAllowed: false }, 98, now),
-      true
-    );
-    assert.equal(
-      isQuotaExhausted({ rateLimitReachedType: "usage_limit_reached" }, 98, now),
-      true
-    );
-  });
-
-  it("selects highest-priority healthy ChatGPT account with stored credentials", () => {
-    const accounts = [
-      {
-        id: "c1",
-        kind: "chatgpt",
-        enabled: true,
-        status: "limited",
-        encryptedAuthBlob: "plain:e30=",
-        quota: { primaryUsedPercent: 100, primaryResetsAt: now + 60_000 },
-      },
-      {
-        id: "c2",
-        kind: "chatgpt",
-        enabled: true,
-        status: "ready",
-        encryptedAuthBlob: null, // missing stored creds
-        quota: null,
-      },
-      {
-        id: "c3",
-        kind: "chatgpt",
-        enabled: false,
-        status: "disabled",
-        encryptedAuthBlob: "plain:e30=",
-        quota: null,
-      },
-      {
-        id: "c4",
-        kind: "chatgpt",
-        enabled: true,
-        status: "ready",
-        encryptedAuthBlob: "plain:e30=",
-        quota: { primaryUsedPercent: 35, primaryResetsAt: now + 60_000 },
-      },
-    ];
-
-    const selected = selectFailoverChatgptAccount(accounts, "c1", 98, now);
-    assert.equal(selected?.id, "c4");
-
-    // Once c1's resetsAt passes, c1 becomes top priority again!
-    const recovered = selectFailoverChatgptAccount(
-      accounts,
-      "c4",
-      98,
-      now + 120_000
-    );
-    assert.equal(recovered?.id, "c1");
-  });
-});
-
-describe("electron/accountsManager.cjs — AccountsManager end-to-end lifecycle", () => {
-  it("syncs ChatGPT + API accounts, strips secrets, reorders, fails over on quota limit, and recovers after reset", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "subwake-accounts-e2e-"));
+describe("API account isolation", () => {
+  it("does not import, change, or authorize a subscription through an external credential file", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "subwake-no-import-"));
     const storagePath = path.join(tmp, "accounts.json");
-    const authFilePath = path.join(tmp, "auth.json");
-    const mockSafeStorage = createMockSafeStorage();
-
-    const authAlice = makeAuthJson({
-      email: "alice@example.com",
-      accountId: "acct_alice",
-      planType: "pro",
-      refreshToken: "rt_alice_secret",
-    });
-    const authBob = makeAuthJson({
-      email: "bob@example.com",
-      accountId: "acct_bob",
-      planType: "plus",
-      refreshToken: "rt_bob_secret",
-    });
-
-    let fakeNow = 1_760_000_000_000;
-    const backendCalls = [];
-    const notifications = [];
-    const updates = [];
-    let nativeRestarts = 0;
-
-    let customModels = [
-      {
-        id: "subwake-custom-aws-1",
-        model: "claude-opus-4-6",
-        name: "AWS Quick Opus",
-        url: "https://quick.aws-proxy.internal/v1",
-        protocol: "chat_completions",
-        context_window: 200000,
-        efforts: ["high"],
-        vision: true,
-      },
-    ];
-    let savedPreferences = [null, null, null, null, null];
-    let mockRateLimits = {
-      ordinaryUsageAllowed: true,
-      accountId: "acct_alice",
-      rateLimits: {
-        limitId: "primary",
-        limitName: "5h",
-        primary: { usedPercent: 25, windowDurationMins: 300, resetsAt: Math.floor((fakeNow + 3600_000) / 1000) },
-        secondary: { usedPercent: 10, windowDurationMins: 10080, resetsAt: Math.floor((fakeNow + 86400_000) / 1000) },
-      },
-    };
-
-    const requestBackend = async (routePath, body) => {
-      backendCalls.push({ routePath, body });
-      if (routePath === "/api/model-connections") {
-        return {
-          chatgpt: fs.existsSync(authFilePath),
-          openai: fs.existsSync(authFilePath),
-          models: customModels,
-          preferenceModels: [
-            { id: "gpt-5.4", name: "GPT-5.4", model: "gpt-5.4", source: "openai" },
-            { id: "gpt-5.3-codex", name: "GPT-5.3 Codex", model: "gpt-5.3-codex", source: "openai" },
-            ...customModels.map((m) => ({
-              id: m.id,
-              name: m.name,
-              model: m.model,
-              source: "api",
-            })),
-          ],
-          modelPreferences: savedPreferences,
-        };
-      }
-      if (routePath === "/api/model-preferences") {
-        savedPreferences = body.preferences;
-        return { ok: true, modelPreferences: savedPreferences };
-      }
-      if (routePath === "/api/custom-models/connect") {
-        const added = {
-          id: "subwake-custom-ds-1",
-          model: body.model || "deepseek-reasoner",
-          name: body.name || "DeepSeek Reasoner",
-          url: body.url,
-          protocol: body.protocol || "chat_completions",
-          context_window: 128000,
-          efforts: ["medium"],
-          vision: false,
-        };
-        customModels = [...customModels, added];
-        return added;
-      }
-      if (routePath === "/api/custom-models/remove") {
-        customModels = customModels.filter((m) => m.id !== body.id);
-        return { ok: true };
-      }
-      if (routePath === "/api/model-connections/chatgpt") {
-        if (body.action === "start") {
-          return {
-            loginId: "login-uuid-001",
-            authUrl: "https://auth.openai.com/oauth/authorize?client_id=test",
-          };
+    const external = path.join(tmp, "external.json");
+    try {
+      fs.writeFileSync(external, "external credential sentinel");
+      fs.writeFileSync(storagePath, JSON.stringify({ version: 2, autoManage: true,
+        accounts:[{id:"legacy",kind:"chatgpt",label:"Retained profile",enabled:true,
+        encryptedAuthBlob:"plain:legacy-sentinel",authFingerprint:"fixture"}]}));
+      const manager = new AccountsManager({
+        storagePath, authFilePath: external,
+        requestBackend: async p => {
+          assert.equal(p, "/api/model-connections");
+          return { models: [], preferenceModels: [] };
         }
-        return { ok: true };
-      }
-      return {};
-    };
-
-    try {
-      // Seed Alice's auth.json
-      fs.writeFileSync(authFilePath, authAlice, "utf8");
-
-      const openedUrls = [];
-      const mgr = new AccountsManager({
-        storagePath,
-        authFilePath,
-        safeStorage: mockSafeStorage,
-        requestBackend,
-        syncConnectionsAndNative: async (state, opts) => {
-          if (opts?.forceRestartIfRunning) {
-            nativeRestarts += 1;
-          }
-          return state;
-        },
-        readNativeRateLimits: async () => mockRateLimits,
-        openExternal: async (u) => {
-          openedUrls.push(u);
-        },
-        onUpdate: (state) => updates.push(state),
-        onNotify: (n) => notifications.push(n),
-        nowFn: () => fakeNow,
-        pollIntervalMs: 25,
       });
-
-      const initial = await mgr.syncFromRuntime({ checkFailover: false });
-      assert.equal(initial.accounts.some((a) => a.kind === "chatgpt"), false);
-      const state1 = await mgr.setAutoManage({ autoManage: true });
-      assert.equal(state1.accounts.length, 2);
-      const alice = state1.accounts.find((a) => a.kind === "chatgpt");
-      const aws = state1.accounts.find((a) => a.kind === "api");
-      assert.ok(alice);
-      assert.ok(aws);
-      assert.equal(alice.email, "alice@example.com");
-      assert.equal(alice.planType, "pro");
-      assert.equal(alice.status, "active");
-      assert.equal(alice.quota?.primaryUsedPercent, 25);
-      assert.equal(aws.provider, "aws");
-      assert.equal(aws.label, "AWS Quick");
-      assert.deepEqual(aws.modelIds, ["subwake-custom-aws-1"]);
-
-      // Verify getPublicState() NEVER leaks encryptedAuthBlob or authFingerprint
-      for (const acct of state1.accounts) {
-        assert.equal("encryptedAuthBlob" in acct, false);
-        assert.equal("authFingerprint" in acct, false);
-      }
-      assert.equal(JSON.stringify(state1).includes("rt_alice_secret"), false);
-
-      // Verify disk vault encrypted Alice's blob with "enc:" prefix
-      const disk1 = JSON.parse(fs.readFileSync(storagePath, "utf8"));
-      const diskAlice = disk1.accounts.find((a) => a.id === alice.id);
-      assert.ok(diskAlice.encryptedAuthBlob.startsWith("enc:"));
-
-      // 2) Add a second ChatGPT account (Bob) via OAuth poll flow
-      const startRes = await mgr.addChatgptAccount("Bob Work");
-      assert.equal(startRes.ok, true);
-      assert.equal(startRes.state.pendingChatgptAdd, true);
-      assert.equal(openedUrls.length, 1);
-      assert.match(openedUrls[0], /^https:\/\/auth\.openai\.com\//);
-
-      // Simulate OAuth callback writing Bob's auth.json
-      fs.writeFileSync(authFilePath, authBob, "utf8");
-      await new Promise((r) => setTimeout(r, 90));
-
-      const afterBob = mgr.getPublicState();
-      assert.equal(afterBob.pendingChatgptAdd, false);
-      assert.equal(afterBob.accounts.length, 3);
-      const bob = afterBob.accounts.find((a) => a.email === "bob@example.com");
-      assert.ok(bob);
-      assert.equal(bob.label, "Bob Work");
-      assert.equal(afterBob.activeChatgptAccountId, bob.id);
-
-      // 3) Add an API account (DeepSeek)
-      const apiRes = await mgr.addApiAccount({
-        provider: "deepseek",
-        label: "DeepSeek Prod",
-        url: "https://api.deepseek.com/v1",
-        api_key: "sk-ds-test",
-        model: "deepseek-reasoner",
-        name: "DeepSeek Reasoner",
-      });
-      assert.equal(apiRes.ok, true);
-      assert.equal(apiRes.account.provider, "deepseek");
-      assert.equal(apiRes.account.label, "DeepSeek Prod");
-      assert.deepEqual(apiRes.account.modelIds, ["subwake-custom-ds-1"]);
-
-      // 4) Reorder accounts so priority is: [Alice, Bob, DeepSeek, AWS]
-      const reordered = await mgr.reorderAccounts([
-        alice.id,
-        bob.id,
-        apiRes.account.id,
-        aws.id,
-      ]);
-      assert.deepEqual(
-        reordered.accounts.map((a) => a.id),
-        [alice.id, bob.id, apiRes.account.id, aws.id]
-      );
-      // Reordering Alice above Bob swapped auth.json back to Alice!
-      assert.equal(reordered.activeChatgptAccountId, alice.id);
-      assert.equal(
-        parseJwtClaimsFromAuthJson(fs.readFileSync(authFilePath, "utf8")).email,
-        "alice@example.com"
-      );
-      // And pushed updated /api/model-preferences strictly matching top-to-bottom order
-      assert.deepEqual(savedPreferences, [
-        "gpt-5.4",
-        "gpt-5.3-codex",
-        "subwake-custom-ds-1",
-        "subwake-custom-aws-1",
-        null,
-      ]);
-
-      // 5) Simulate Alice hitting 100% quota -> auto failover switches to Bob & notifies!
-      const aliceResetAt = fakeNow + 3_600_000;
-      mockRateLimits = {
-        ordinaryUsageAllowed: false,
-        accountId: "acct_alice",
-        rateLimits: {
-          limitId: "primary",
-          limitName: "5h",
-          rateLimitReachedType: "primary_window",
-          primary: {
-            usedPercent: 100,
-            windowDurationMins: 300,
-            resetsAt: Math.floor(aliceResetAt / 1000),
-          },
-          secondary: {
-            usedPercent: 30,
-            windowDurationMins: 10080,
-            resetsAt: Math.floor((fakeNow + 86400_000) / 1000),
-          },
-        },
-      };
-
-      const afterFailover = await mgr.syncFromRuntime({ checkFailover: true });
-      assert.equal(afterFailover.activeChatgptAccountId, bob.id);
-      assert.equal(
-        parseJwtClaimsFromAuthJson(fs.readFileSync(authFilePath, "utf8")).email,
-        "bob@example.com"
-      );
-      assert.equal(
-        afterFailover.accounts.find((a) => a.id === alice.id)?.status,
-        "limited"
-      );
-      assert.equal(
-        afterFailover.accounts.find((a) => a.id === bob.id)?.status,
-        "active"
-      );
-      assert.equal(afterFailover.lastAutoSwitch?.fromAccountId, alice.id);
-      assert.equal(afterFailover.lastAutoSwitch?.toAccountId, bob.id);
-      assert.equal(afterFailover.lastAutoSwitch?.reason, "quota_exhausted");
-      assert.equal(notifications.length, 1);
-      assert.match(notifications[0].body, /Bob Work/);
-      assert.ok(nativeRestarts >= 2);
-
-      // 6) Advance time past Alice's resetsAt -> Alice recovers & auto-restores as higher-priority account!
-      fakeNow = aliceResetAt + 60_000;
-      mockRateLimits = {
-        ordinaryUsageAllowed: true,
-        accountId: "acct_bob",
-        rateLimits: {
-          limitId: "primary",
-          limitName: "5h",
-          primary: {
-            usedPercent: 15,
-            windowDurationMins: 300,
-            resetsAt: Math.floor((fakeNow + 3_600_000) / 1000),
-          },
-          secondary: null,
-        },
-      };
-
-      const afterRecovery = await mgr.syncFromRuntime({ checkFailover: true });
-      assert.equal(afterRecovery.activeChatgptAccountId, alice.id);
-      assert.equal(
-        parseJwtClaimsFromAuthJson(fs.readFileSync(authFilePath, "utf8")).email,
-        "alice@example.com"
-      );
-      assert.equal(
-        afterRecovery.accounts.find((a) => a.id === alice.id)?.status,
-        "active"
-      );
-      assert.equal(afterRecovery.lastAutoSwitch?.reason, "priority_recovered");
-      assert.equal(notifications.length, 2);
-
-      // 7) Remove DeepSeek account with deleteModels=true removes custom model in backend
-      const afterRemoveApi = await mgr.removeAccount(apiRes.account.id, true);
-      assert.equal(
-        afterRemoveApi.accounts.some((a) => a.id === apiRes.account.id),
-        false
-      );
-      assert.equal(
-        customModels.some((m) => m.id === "subwake-custom-ds-1"),
-        false
-      );
-
-      // 8) Reload from disk on a fresh AccountsManager instance preserves persisted state
-      const mgr2 = new AccountsManager({
-        storagePath,
-        authFilePath,
-        safeStorage: mockSafeStorage,
-        requestBackend,
-        nowFn: () => fakeNow,
-      });
-      const reloaded = await mgr2.load();
-      assert.equal(reloaded.accounts.length, 3);
-      assert.equal(reloaded.activeChatgptAccountId, alice.id);
-      assert.equal(reloaded.autoManage, true);
-
-      // 9) Removing active ChatGPT account (Alice) automatically activates next available ChatGPT account (Bob)
-      const afterRemoveActive = await mgr.removeAccount(alice.id, false);
-      assert.equal(afterRemoveActive.activeChatgptAccountId, bob.id);
-      assert.equal(
-        parseJwtClaimsFromAuthJson(fs.readFileSync(authFilePath, "utf8")).email,
-        "bob@example.com"
-      );
-
-      mgr.stopAutoMonitor();
-      mgr2.stopAutoMonitor();
+      const state = await manager.syncFromRuntime({checkFailover:true});
+      assert.equal(state.activeChatgptAccountId,null);
+      assert.equal(state.accounts[0].status,"needs_auth");
+      assert.equal(state.accounts[0].label,"Retained profile");
+      await assert.rejects(manager.activateAccount("legacy"), /Sign in with ChatGPT/);
+      assert.doesNotMatch(fs.readFileSync(storagePath,"utf8"),/legacy-sentinel|encryptedAuthBlob/);
+      assert.equal(fs.readFileSync(external,"utf8"),"external credential sentinel");
+      assert.equal(manager.addChatgptAccount, undefined);
     } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
+      fs.rmSync(tmp, {recursive:true,force:true});
     }
   });
-
-  it("rejects untrusted ChatGPT OAuth URLs and cancels cleanly without disturbing auth.json", async () => {
-    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "subwake-accounts-sec-"));
-    const storagePath = path.join(tmp, "accounts.json");
-    const authFilePath = path.join(tmp, "auth.json");
-    const authAlice = makeAuthJson({
-      email: "alice@example.com",
-      accountId: "acct_alice",
-    });
-
-    try {
-      fs.writeFileSync(authFilePath, authAlice, "utf8");
-      const canceledIds = [];
-      let returnedUrl = "https://evil.example.com/oauth";
-
-      const mgr = new AccountsManager({
-        storagePath,
-        authFilePath,
-        safeStorage: createMockSafeStorage(),
-        requestBackend: async (routePath, body) => {
-          if (routePath === "/api/model-connections/chatgpt") {
-            if (body.action === "start") {
-              return { loginId: "login-sec-1", authUrl: returnedUrl };
-            }
-            if (body.action === "cancel") {
-              canceledIds.push(body.loginId);
-              return { ok: true };
-            }
-          }
-          return {};
-        },
-        openExternal: async () => {},
-        pollIntervalMs: 5000,
-      });
-
-      // Untrusted host must be rejected and login canceled
-      await assert.rejects(
-        () => mgr.addChatgptAccount("Evil"),
-        /untrusted ChatGPT authorization URL/i
-      );
-      assert.deepEqual(canceledIds, ["login-sec-1"]);
-      assert.equal(mgr.getPublicState().pendingChatgptAdd, false);
-
-      // Valid auth.openai.com URL starts cleanly; cancel preserves auth.json intact
-      returnedUrl = "https://auth.openai.com/authorize?state=ok";
-      const started = await mgr.addChatgptAccount("Second Account");
-      assert.equal(started.ok, true);
-      assert.equal(started.state.pendingChatgptAdd, true);
-
-      const canceled = await mgr.cancelChatgptAccountAdd();
-      assert.equal(canceled.ok, true);
-      assert.equal(canceled.state.pendingChatgptAdd, false);
-      assert.equal(canceledIds.length, 2);
-      assert.equal(fs.readFileSync(authFilePath, "utf8"), authAlice);
-
-      mgr.stopAutoMonitor();
-    } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
-    }
-  });
-
-  it("handles array connect returns, activateAccount (API & ChatGPT), updateAccount, setAutoManage, and secure vault requirements", async () => {
+  it("preserves discovery, editing, preferences and activation for API accounts", async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "subwake-accounts-extra-"));
     const storagePath = path.join(tmp, "accounts.json");
-    const authFilePath = path.join(tmp, "auth.json");
-    const authA = makeAuthJson({ email: "a@example.com", accountId: "acct_a" });
-    const authB = makeAuthJson({ email: "b@example.com", accountId: "acct_b" });
 
     let customModels = [];
     let savedPreferences = [null, null, null, null, null];
@@ -943,8 +338,8 @@ describe("electron/accountsManager.cjs — AccountsManager end-to-end lifecycle"
     const requestBackend = async (routePath, body) => {
       if (routePath === "/api/model-connections") {
         return {
-          chatgpt: fs.existsSync(authFilePath),
-          openai: fs.existsSync(authFilePath),
+          chatgpt: false,
+          openai: false,
           models: customModels,
           preferenceModels: [
             { id: "gpt-5.4", name: "GPT-5.4", model: "gpt-5.4", source: "openai" },
@@ -986,36 +381,9 @@ describe("electron/accountsManager.cjs — AccountsManager end-to-end lifecycle"
       return {};
     };
 
+
+    const mgr = new AccountsManager({storagePath,requestBackend});
     try {
-      // A missing OS key store must never create a reversible credential backup.
-      fs.writeFileSync(authFilePath, authA, "utf8");
-      const headless = new AccountsManager({ storagePath, authFilePath, safeStorage: null, requestBackend });
-      await assert.rejects(headless.setAutoManage({ autoManage: true }), /secure credential storage/i);
-      assert.equal(fs.existsSync(storagePath), false);
-
-      const mgr = new AccountsManager({ storagePath, authFilePath, safeStorage: createMockSafeStorage(), requestBackend });
-      const s1 = await mgr.setAutoManage({ autoManage: true });
-      const acctA = s1.accounts[0];
-      const disk = JSON.parse(fs.readFileSync(storagePath, "utf8"));
-      assert.ok(disk.accounts[0].encryptedAuthBlob.startsWith("enc:"));
-
-      // Add second ChatGPT account by writing authB and syncing
-      fs.writeFileSync(authFilePath, authB, "utf8");
-      const unchanged = await mgr.syncFromRuntime({checkFailover:false});
-      assert.equal(unchanged.accounts.some((a)=>a.email === "b@example.com"), false);
-      const s2 = await mgr.setAutoManage({ autoManage: true });
-      const acctB = s2.accounts.find((a) => a.email === "b@example.com");
-      assert.ok(acctB);
-      assert.equal(s2.activeChatgptAccountId, acctB.id);
-
-      // Manually activate Account A (ChatGPT) -> swaps auth.json back to A
-      const s3 = await mgr.activateAccount(acctA.id);
-      assert.equal(s3.activeChatgptAccountId, acctA.id);
-      assert.equal(
-        parseJwtClaimsFromAuthJson(fs.readFileSync(authFilePath, "utf8")).email,
-        "a@example.com"
-      );
-
       // Add API account with array return from /api/custom-models/connect
       const apiRes = await mgr.addApiAccount({
         provider: "openrouter",
@@ -1034,35 +402,14 @@ describe("electron/accountsManager.cjs — AccountsManager end-to-end lifecycle"
       assert.equal(s4.accounts[0].id, apiRes.account.id);
       assert.equal(savedPreferences[0], "subwake-custom-or-1");
 
-      // updateAccount: rename & disable active ChatGPT Account A -> auto-switches ChatGPT to Account B
-      const s5 = await mgr.updateAccount(acctA.id, {
-        label: "Alice Archived",
-        enabled: false,
-      });
-      const updatedA = s5.accounts.find((a) => a.id === acctA.id);
-      assert.equal(updatedA.label, "Alice Archived");
-      assert.equal(updatedA.enabled, false);
-      assert.equal(updatedA.status, "disabled");
-      assert.equal(s5.activeChatgptAccountId, acctB.id);
-
-      // setAutoManage updates policy & clamps threshold
-      const s6 = await mgr.setAutoManage({
-        autoManage: false,
-        failoverThresholdPct: 120,
-      });
-      assert.equal(s6.autoManage, false);
-      assert.equal(s6.failoverThresholdPct, 100);
-
-      const s7 = await mgr.setAutoManage({
-        autoManage: true,
-        failoverThresholdPct: 10,
-      });
-      assert.equal(s7.autoManage, true);
-      assert.equal(s7.failoverThresholdPct, 50);
-
-      mgr.stopAutoMonitor();
+      const edited = await mgr.updateAccount(apiRes.account.id, {label:"Team API",enabled:false});
+      assert.equal(edited.accounts[0].label,"Team API");
+      assert.equal(edited.accounts[0].status,"disabled");
+      assert.equal((await mgr.setAutoManage({autoManage:false,failoverThresholdPct:120})).failoverThresholdPct,100);
+      assert.equal((await mgr.removeAccount(apiRes.account.id)).accounts.length,0);
+      assert.doesNotMatch(fs.readFileSync(storagePath,"utf8"), /sk-or-test/);
     } finally {
-      fs.rmSync(tmp, { recursive: true, force: true });
+      fs.rmSync(tmp, {recursive:true,force:true});
     }
   });
 });

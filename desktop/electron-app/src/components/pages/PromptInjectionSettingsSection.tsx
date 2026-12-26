@@ -164,14 +164,23 @@ export function PromptInjectionSettingsSection({
   useSectionDraft("prompts", dirty, onDraft);
   const stale = (promptInjectionSettings?.revision ?? 0) > saved.revision;
   useEffect(() => {
-    if (!dirty && !saving && !loading && promptInjectionSettings && stale) {
+    if (!saving && !loading && promptInjectionSettings && stale) {
       const norm = normalizePromptInjectionSettings(promptInjectionSettings);
+      if (dirty) {
+        // Toggling Developer Mode increments the revision. Adopt it only if
+        // neither the saved global prompt nor any preset has changed.
+        if (norm.enabled === saved.enabled && norm.layer === saved.layer &&
+            norm.content === saved.content && JSON.stringify(norm.presets) === JSON.stringify(saved.presets)) {
+          setSaved(norm);
+        }
+        return;
+      }
       setSaved(norm);
       setDraft(norm);
       setUndoImport(null);
       setDeleting(null);
     }
-  }, [dirty, saving, loading, promptInjectionSettings, stale]);
+  }, [dirty, saving, loading, promptInjectionSettings, saved, stale]);
 
   const globalMetrics = useMemo(() => estimatePromptMetrics(draft.content), [draft.content]);
 

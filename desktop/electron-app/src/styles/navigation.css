@@ -166,9 +166,6 @@
 .cy-tb-tools-menu .cy-tb-popover-item { gap: 10px; height: 34px; font-size: 13px; }
 .cy-tb-tools-menu small { color: var(--nav-muted); font-weight: 400; font-size: 12px; }
 .cy-tb-tools-menu .cy-tb-popover-label { flex: 1; text-align: left; }
-.cy-app-root[data-room-mode]:not(:is([data-workspace-page="subwake"], [data-workspace-page="quick"])) > .cy-spatial-viewport {
-  padding-top: var(--window-row);
-}
 .cy-app-root:is([data-workspace-page="subwake"], [data-workspace-page="quick"]) .cy-tb-left { margin-left: 54px; }
 .cy-app-root .cy-chat-workspace.has-codex-header > .cy-chat-header.cy-chat-header-codex {
   height: var(--window-row);
@@ -223,20 +220,39 @@
   .cy-app-root .cy-chat-header .cy-chat-back-btn .cy-chat-back-label { display: none; }
   .cy-app-root .cy-chat-header .cy-chat-title { font-size: 14px; }
 }
-.cy-app-root:not(:is([data-workspace-page="subwake"],[data-workspace-page="quick"])) .cy-reopen-sidebar { display: none; }
 .cy-titlebar .cy-tb-left:has(.has-retry) { z-index: 2; margin-left: 52px; }
 .cy-app-root .cy-titlebar .cy-tb-brand.has-retry { height: 35px; box-shadow: var(--shadow-sm); }
 .cy-app-root .cy-chat-header .cy-chat-header-actions { gap: 2px; }
-.cy-app-root[data-browser-split="yes"] .cy-tb-cmd-pill { width: 37px; padding: 0; }
-.cy-app-root[data-browser-split="yes"] .cy-tb-cmd-pill :is(.cy-tb-cmd-label,.cy-tb-cmd-kbd) { display: none; }
-.cy-app-root[data-browser-split="yes"] .cy-browser-tabstrip {
+.cy-app-root[data-browser-split="yes"] .cy-titlebar .cy-tb-cmd-pill { width: 37px; padding: 0; }
+.cy-app-root[data-browser-split="yes"] .cy-titlebar .cy-tb-cmd-pill :is(.cy-tb-cmd-label,.cy-tb-cmd-kbd) { display: none; }
+/* Keep Windows caption controls and draggable space off the tab strip at
+   every width. Only the project name yields to the window controls. */
+.cy-browser-dock-caption {
+  flex: none;
   height: var(--window-row);
-  padding-inline-end: var(--window-tools-w);
+  display: flex;
+  align-items: center;
+  padding: 0 var(--window-tools-w) 0 15px;
   background: var(--bg-main);
-  gap: 6px;
-  -webkit-app-region: no-drag;
+  -webkit-app-region: drag;
 }
-.cy-app-root[data-browser-split="yes"] .cy-browser-tabstrip :is(button,[role=tab],.cy-browser-tabs-scroll,.cy-browser-ai-pill) {
+.cy-browser-dock-caption .cy-browser-dock-group {
+  border: 0;
+  max-width: 100%;
+  padding: 0;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 560;
+  color: var(--fg-primary);
+}
+.cy-browser-dock-caption .cy-browser-group-count {
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--nav-muted);
+}
+.cy-app-root .cy-browser-root.is-docked .cy-browser-tabstrip {
+  padding-inline: 10px;
+  gap: 6px;
   -webkit-app-region: no-drag;
 }
 .cy-app-root[data-browser-split="yes"] .cy-browser-ai-pill {
@@ -248,14 +264,6 @@
 @container browser-dock (max-width: 710px) {
   .cy-app-root[data-browser-split="yes"] .cy-browser-ai-pill { border: 0; padding: 0 3px; }
   .cy-app-root[data-browser-split="yes"] .cy-browser-ai-pill span:last-child { display: none; }
-}
-@container browser-dock (max-width: 580px) {
-  .cy-app-root[data-browser-split="yes"] .cy-browser-dock-group .cy-browser-group-title { display: none; }
-  .cy-app-root[data-browser-split="yes"] .cy-browser-dock-group { flex: none; }
-}
-@container browser-dock (max-width: 448px) {
-  .cy-app-root[data-browser-split="yes"] .cy-browser-tabstrip { margin-top: 48px; height: 40px; padding-inline-end: 10px; }
-  .cy-app-root[data-browser-split="yes"] .cy-browser-dock-group .cy-browser-group-title { display: block; }
 }
 @container thread-stage (min-width: 800px) {
   .cy-app-root[data-browser-split="no"] .cy-inspector[data-mode="normal"]:not([data-view="menu"]) {

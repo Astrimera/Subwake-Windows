@@ -119,7 +119,14 @@ async fn rescheduling_replays_once_and_old_ack_cannot_swallow_the_next_card() ->
     assert_eq!(cards.len(), 2);
     assert!(cards[0]["acked_at"].is_number());
     assert!(cards[1]["acked_at"].is_null());
-    assert_eq!(store.messages("top", None, 10).await?.len(), 1);
+    let messages = store.messages("top", None, 10).await?;
+    assert_eq!(messages.len(), 3);
+    for (message, card) in messages[1..].iter().zip(cards) {
+        assert_eq!(card["payload"]["coordinator_message_seq"], message.seq);
+        assert!(message.run_id.is_none());
+        assert!(matches!(&message.item, crate::types::Item::Assistant { text, .. }
+            if text.contains("到点提醒") && text.contains("看报告")));
+    }
     assert!(store.notices(false, 10).await?.is_empty());
     assert_eq!(
         sqlx::query_scalar::<_, i64>("SELECT count(*) FROM runs")
@@ -127,6 +134,75 @@ async fn rescheduling_replays_once_and_old_ack_cannot_swallow_the_next_card() ->
             .await?,
         1
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn upgrade_mirrors_unread_even_after_popup_claim_but_never_replays() -> Result<()> {
+    let (temp, store) = fresh().await?;
+    let run = begin(&store, "upgrade").await?;
+    for part in 1..=3 {
+        let mut req = request(&format!("create-{part}"));
+        req["part_key"] = json!(part.to_string());
+        store.create_commitment(req, Some(&run)).await?;
+    }
+    for timer in store.due_followups(i64::MAX).await? {
+        store.fire_followup(timer.clone(), timer.due_at).await?;
+    }
+    // Recreate the previous version's three card-only deliveries.
+    let mut tx = store.write().await?;
+    sqlx::query("DELETE FROM messages WHERE seq IN
+        (SELECT json_extract(payload,'$.coordinator_message_seq') FROM commitment_deliveries)")
+        .execute(&mut *tx).await?;
+    sqlx::query("UPDATE commitment_deliveries SET payload='{}',popup_claimed_at=1,
+        acked_at=CASE WHEN seq=2 THEN 1 END, muted=(seq=3)")
+        .execute(&mut *tx).await?;
+    store.commit(tx).await?;
+    let root = store.root.clone();
+    store.pool.close().await;
+    for _ in 0..2 {
+        let reopened = Store::open(root.clone()).await?;
+        let messages = reopened.messages("top", None, 10).await?;
+        assert_eq!(messages.len(), 2);
+        assert!(matches!(&messages[1].item, crate::types::Item::Assistant { text, .. }
+            if text.contains("补发提醒") && text.contains("看报告")));
+        let cards = reopened.commitment_deliveries(0, 10).await?;
+        assert_eq!(cards["deliveries"][0]["popup_claimed_at"], 1);
+        assert_eq!(cards["deliveries"][0]["payload"]["coordinator_message_seq"], messages[1].seq);
+        reopened.pool.close().await;
+    }
+    drop(temp);
+    Ok(())
+}
+
+#[tokio::test]
+async fn deleted_reminder_bubble_stays_deleted_after_recovery() -> Result<()> {
+    let (_temp, store) = fresh().await?;
+    let run = begin(&store, "delete").await?;
+    store.create_commitment(request("due"), Some(&run)).await?;
+    assistant(&store, &run, None).await?;
+    assert!(store.finish_answer(&run).await?);
+    let timer = store.due_followups(i64::MAX).await?.remove(0);
+    store.fire_followup(timer.clone(), timer.due_at).await?;
+    let cards = store.unread_commitment_deliveries(0, 10).await?;
+    let seq = cards["deliveries"][0]["payload"]["coordinator_message_seq"].as_i64().unwrap();
+    let point = json!({"message":seq});
+    let mut tx = store.write().await?;
+    let delete = |confirmation: Value| {
+        Action::Delete(serde_json::from_value(json!({
+            "range":{"between":{"start":point,"end":point}}, "history_revision":0,
+            "confirmation":confirmation
+        })).unwrap())
+    };
+    let preview = change(&mut tx, "top", delete(Value::Null)).await?;
+    if preview["confirmation"].is_string() {
+        change(&mut tx, "top", delete(preview["confirmation"].clone())).await?;
+    }
+    super::recover_reminders(&mut tx).await?;
+    store.commit(tx).await?;
+    assert!(store.message("top", seq).await.is_err());
+    assert_eq!(store.messages("top", None, 10).await?.len(), 2);
+    assert_eq!(store.unread_commitment_deliveries(0, 10).await?, cards);
     Ok(())
 }
 
@@ -282,6 +358,7 @@ async fn mute_posts_locally_without_claim_and_rewind_clears_derived_content() ->
     let timer = store.due_followups(i64::MAX).await?.remove(0);
     store.fire_followup(timer.clone(), timer.due_at).await?;
     let unread = store.unread_commitment_deliveries(0, 10).await?;
+    assert_eq!(store.messages("top", None, 10).await?.len(), 1);
     let seq = unread["deliveries"][0]["change_seq"].as_i64().unwrap();
     assert_eq!(
         store.claim_commitment_popup(id, seq).await?["claimed"],

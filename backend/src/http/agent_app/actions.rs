@@ -902,19 +902,13 @@ pub(super) const GROUPS: &[(&str, &str, &[Action])] = &[
                 "connection.start_login",
                 "POST",
                 "auth/chatgpt/login/start",
-                "Start an interactive sign-in."
+                "Sign in with ChatGPT. Body {account_id?, consent?}."
             ),
             a!(
                 "connection.cancel_login",
                 "POST",
                 "auth/chatgpt/login/cancel",
                 "Cancel pending sign-in."
-            ),
-            a!(
-                "connection.import_codex",
-                "POST",
-                "auth/chatgpt/import-codex",
-                "Import ChatGPT OAuth session from local Codex auth.json. Body {path?, sync_models?}."
             ),
             a!(
                 "connection.disconnect",
@@ -929,28 +923,16 @@ pub(super) const GROUPS: &[(&str, &str, &[Action])] = &[
                 "Refresh ChatGPT model catalog."
             ),
             a!(
-                "connection.quota",
-                "GET",
-                "auth/chatgpt/quota",
-                "Refresh ChatGPT quota."
-            ),
-            a!(
                 "connection.activate_account",
                 "POST",
                 "auth/chatgpt/accounts/{id}/activate",
                 "Switch active ChatGPT account by account id."
             ),
             a!(
-                "connection.account_quota",
-                "POST",
-                "auth/chatgpt/accounts/{id}/quota",
-                "Refresh quota for a specific ChatGPT account by id."
-            ),
-            a!(
                 "connection.remove_account",
                 "DELETE",
                 "auth/chatgpt/accounts/{id}",
-                "Remove a saved ChatGPT account by id."
+                "Sign out of the selected ChatGPT profile."
             ),
         ],
     ),

@@ -4,6 +4,7 @@ import path from "node:path";
 import fs from "node:fs";
 import os from "node:os";
 import http from "node:http";
+import vm from "node:vm";
 import { EventEmitter, once } from "node:events";
 import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
@@ -255,6 +256,7 @@ describe("v1 route allowlist validation", () => {
       ["POST", "/memory/reconcile"],
       ["GET", "/model-preferences"],
       ["PUT", "/model-preferences"],
+      ["PUT", "/model-preferences/default"],
       ["GET", "/intensity-settings"],
       ["PUT", "/intensity-settings"],
       ["GET", "/orchestration-settings"],
@@ -298,10 +300,7 @@ describe("v1 route allowlist validation", () => {
       ["DELETE", "/auth/chatgpt"],
       ["POST", "/auth/chatgpt/login/start"],
       ["POST", "/auth/chatgpt/login/cancel"],
-      ["POST", "/auth/chatgpt/import-codex"],
       ["POST", "/auth/chatgpt/models/sync"],
-      ["GET", "/auth/chatgpt/quota"],
-      ["POST", "/auth/chatgpt/quota"],
       ["GET", "/files/file_1"],
       ["GET", "/files/file_1/content"],
       ["GET", "/files/file_1/svg?revision=rev1"],
@@ -320,6 +319,9 @@ describe("v1 route allowlist validation", () => {
       ["GET", "/api/v1/health"],
       ["DELETE", "/health"],
       ["POST", "/model-preferences"],
+      ["POST", "/model-preferences/default"],
+      ["GET", "/model-preferences/default"],
+      ["PUT", "/model-preferences/default/extra"],
       ["DELETE", "/commitments/c1"],
       ["DELETE", "/project-goals"],
       ["POST", "/project-goals/goal_1"],
@@ -907,13 +909,16 @@ describe("main.cjs and preload.cjs v1 IPC contract", () => {
   });
 
   it("allows credentials and multi-account ChatGPT v1 routes", () => {
+    for (const path of ["/auth/chatgpt/import-codex", "/auth/chatgpt/quota", "/auth/chatgpt/accounts/acc-1/quota"]) {
+      assert.throws(() => client.validateV1Route("POST", path));
+    }
     const allowed = [
       ["GET", "/credentials"],
       ["POST", "/credentials"],
       ["PUT", "/credentials/cred-1"],
       ["DELETE", "/credentials/cred-1"],
       ["POST", "/auth/chatgpt/accounts/acc-1/activate"],
-      ["POST", "/auth/chatgpt/accounts/acc-1/quota"],
+      ["POST", "/auth/chatgpt/accounts/acc-1/resume"],
       ["DELETE", "/auth/chatgpt/accounts/acc-1"],
     ];
     for (const [method, routePath] of allowed) {
@@ -922,7 +927,7 @@ describe("main.cjs and preload.cjs v1 IPC contract", () => {
     }
   });
 
-  it("does not reset ModelsModal form state on background v1Models updates or quota-only SSE events", () => {
+  it("keeps the model form stable across catalog updates and routes usage to ChatGPT", () => {
     const modalSource = fs.readFileSync(
       path.join(appRoot, "src", "components", "ModelsModal.tsx"),
       "utf8"
@@ -940,13 +945,105 @@ describe("main.cjs and preload.cjs v1 IPC contract", () => {
       path.join(appRoot, "src", "components", "ChatgptSubscriptionCard.tsx"),
       "utf8"
     );
-    const sseBlock = cardSource.match(
-      /if \(evt\.kind === "auth\.chatgpt_changed"\) \{([\s\S]{0,180})\}/
-    );
-    assert.ok(sseBlock, "Expected ChatgptSubscriptionCard auth.chatgpt_changed handler");
-    assert.ok(
-      !sseBlock[1].includes("onUpdated"),
-      "Passive auth.chatgpt_changed SSE updates must not call parent onUpdated()"
-    );
+    assert.match(cardSource, /evt\.kind === "auth\.chatgpt_changed"/);
+    assert.match(cardSource, /desktopBridge\.openChatgptUsage\(\)/);
+    const ipc = fs.readFileSync(path.join(appRoot, "src", "lib", "ipc.ts"), "utf8");
+    assert.match(ipc, /openChatgptUsage: \(\) => getBridge\(\)\.openExternal\("https:\/\/chatgpt\.com\/settings\/usage"\)/);
+    assert.doesNotMatch(cardSource, /importCodexAuth|refreshChatgptQuota|auth\.json/);
+  });
+});
+
+describe("Sign in with ChatGPT in the desktop shell", () => {
+  const source = fs.readFileSync(path.join(appRoot, "electron", "main.cjs"), "utf8");
+  const handler = source.slice(
+    source.indexOf("async function handleV1ChatgptLoginStart"),
+    source.indexOf("async function handlePickSingleFile"),
+  );
+  const port = 40192;
+  const origin = "http://127.0.0.1:" + port;
+  const authorization = () => {
+    const url = new URL("https://auth.openai.com/api/accounts/authorize");
+    url.search = new URLSearchParams({
+      client_id: "dynamic_agent_client",
+      ext_agent_host_id: "urn:uuid:308fe705-56d2-491f-85a3-717c50b9a32c",
+      agent_name_hint: "Subwake",
+      response_type: "code",
+      resource: "https://api.openai.com/v1",
+      redirect_uri: origin + "/auth/callback",
+      scope: "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct",
+      code_challenge_method: "S256",
+      code_challenge: "A".repeat(43),
+      state: "test-state",
+      nonce: "test-nonce",
+    }).toString();
+    return url;
+  };
+  function fixture(url, failOpen = false) {
+    const opened = [];
+    const requests = [];
+    const login = vm.runInNewContext(handler + "\nhandleV1ChatgptLoginStart", {
+      URL,
+      async v1Request(method, route, body) {
+        requests.push([method, route, { ...body }]);
+        return { authorization_url: String(url), callback_port: port, expires_at: 12345 };
+      },
+      shell: {
+        async openExternal(href) {
+          if (failOpen) throw new Error("No external browser");
+          opened.push(href);
+        },
+      },
+    });
+    return { login, opened, requests };
+  }
+
+  it("opens the official PKCE URL externally and only returns status to the renderer", async () => {
+    const url = authorization();
+    const { login, opened, requests } = fixture(url);
+    const result = await login({ consent: "true", extra: "ignored" });
+    assert.deepEqual({ ...result }, { ok: true, callback_port: port, expires_at: 12345 });
+    assert.deepEqual(opened, [url.href]);
+    assert.deepEqual(requests, [["POST", "/auth/chatgpt/login/start", { consent: false }]]);
+  });
+
+  it("only accepts a continuation for the requested profile on the assigned loopback port", async () => {
+    const key = "a".repeat(64);
+    const url = origin + "/auth/continue?key=" + key;
+    const { login, opened, requests } = fixture(url);
+    const options = { account_id: "profile-1", consent: true };
+    await login(options);
+    assert.deepEqual(opened, [url]);
+    assert.deepEqual(requests[0][2], options);
+    await assert.rejects(fixture(url).login(), /untrusted/);
+    await assert.rejects(fixture(url.replace(String(port), "40193")).login(options), /untrusted/);
+    await assert.rejects(fixture(url + "&other=1").login(options), /untrusted/);
+    await assert.rejects(login({ account_id: "../not-a-profile" }), /Invalid ChatGPT profile/);
+    assert.equal(requests.length, 1);
+  });
+
+  it("refuses other origins, ambiguous callbacks and flows without plan authorization", async () => {
+    for (const alter of [
+      (u) => { u.host = "example.invalid"; },
+      (u) => { u.searchParams.append("redirect_uri", origin + "/auth/callback"); },
+      (u) => { u.searchParams.set("redirect_uri", origin + "/other"); },
+      (u) => { u.searchParams.set("client_id", "unrelated-client"); },
+      (u) => { u.searchParams.set("scope", "openid"); },
+      (u) => { u.searchParams.set("code_challenge_method", "plain"); },
+      (u) => { u.searchParams.delete("state"); },
+      (u) => { u.searchParams.delete("nonce"); },
+      (u) => { u.searchParams.set("id_token_hint", "example"); },
+    ]) {
+      const url = authorization();
+      alter(url);
+      const { login, opened } = fixture(url);
+      await assert.rejects(login(), /untrusted/);
+      assert.equal(opened.length, 0);
+    }
+  });
+
+  it("cancels the pending callback when the system browser cannot open", async () => {
+    const { login, requests } = fixture(authorization(), true);
+    await assert.rejects(login(), /Unable to open the system browser/);
+    assert.deepEqual(requests[1], ["POST", "/auth/chatgpt/login/cancel", {}]);
   });
 });

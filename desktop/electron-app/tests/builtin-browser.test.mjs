@@ -1,5 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import path from "node:path";
 import fs from "node:fs";
 import os from "node:os";
@@ -605,6 +606,271 @@ describe("electron/humanTrajectory.cjs", () => {
         assert.ok(Math.hypot(p.movementX, p.movementY) <= 1.5, "relax drift step must be <= 1px per axis");
       }
     }
+  });
+});
+
+describe("built-in browser tab lifecycle", () => {
+  function setup(t, options = {}) {
+    const views = [];
+    const attached = new Set();
+    const host = {
+      isDestroyed: () => false,
+      contentView: {
+        addChildView: view => attached.add(view),
+        removeChildView: view => attached.delete(view),
+      },
+    };
+    class Contents extends EventEmitter {
+      url = "about:blank";
+      destroyed = false;
+      loading = false;
+      commands = [];
+      snapshots = 0;
+      debugger = Object.assign(new EventEmitter(), {
+        attach: () => { this.attached = true; },
+        isAttached: () => Boolean(this.attached),
+        detach: () => { this.attached = false; this.debugger.emit("detach"); },
+        sendCommand: async (_method, params) => { this.commands.push(params); },
+      });
+      isDestroyed() { return this.destroyed; }
+      getUserAgent() { return ""; }
+      setWindowOpenHandler() {}
+      getURL() { return this.url; }
+      getTitle() { return this.url; }
+      isLoading() { return this.loading; }
+      canGoBack() { return false; }
+      canGoForward() { return false; }
+      start(url) {
+        this.loading = true;
+        this.emit("did-start-navigation", {}, url, false, true);
+        this.emit("did-start-loading");
+      }
+      commit(url) {
+        this.url = url;
+        this.emit("did-navigate", {}, url);
+        this.emit("dom-ready");
+        this.emit("did-finish-load");
+        this.stop();
+      }
+      async loadURL(url) { this.start(url); this.commit(url); }
+      stop() { this.loading = false; this.emit("did-stop-loading"); }
+      async executeJavaScript() { this.snapshots++; return { url: this.url }; }
+      close() { this.destroyed = true; this.emit("destroyed"); }
+    }
+    class View {
+      webContents = new Contents();
+      constructor() { views.push(this); }
+      setBounds(bounds) { this.bounds = bounds; }
+      getBounds() { return this.bounds; }
+      setVisible(visible) { this.visible = visible; }
+    }
+    const manager = createBuiltinBrowserManager({
+      electron: {
+        app: { getPath: () => appRoot },
+        WebContentsView: View,
+        session: { fromPartition: () => ({ getUserAgent: () => "" }) },
+      },
+      getHostWindow: () => host,
+      getChatProject: async () => "p",
+      ...options,
+    });
+    t.after(() => manager.shutdown());
+    const user = payload => manager.runAction(payload, { fromUser: true });
+    return { manager, views, attached, user, run: manager.runAction };
+  }
+
+  it("protects other chats' active and older tabs, even for explicit and window close", async t => {
+    const { run, user, manager } = setup(t);
+    const a = await run({ action: "open_tab", _chat_id: "a" });
+    await assert.rejects(run({ action: "close_tab", _chat_id: "b" }), /belongs to another chat/);
+    await assert.rejects(run({ action: "window", operation: "close", _chat_id: "b" }), /No browser tab/);
+    assert.equal(manager.getStatus().tab_count, 1);
+    const second = await run({ action: "open_tab", _chat_id: "a" });
+    await assert.rejects(run({ action: "close_tab", _chat_id: "b", tab_id: a.tab_id }), /belongs to another chat/);
+    await run({ action: "switch_tab", _chat_id: "b", tab_id: second.tab_id });
+    await assert.rejects(run({ action: "close_tab", _chat_id: "b" }), /belongs to another chat/);
+    await run({ action: "open_tab", _chat_id: "b" });
+    const scoped = await run({ action: "window", operation: "close", _chat_id: "b" });
+    assert.deepEqual(scoped.tabs.map(tab => tab.id), [a.tab_id, second.tab_id]);
+    await run({ action: "close_tab", _chat_id: "a" });
+    assert.equal((await user({ action: "close_tab", tab_id: a.tab_id })).tab_count, 0);
+    await assert.rejects(run({ action: "close_tab", _chat_id: "a" }), /No browser tab/);
+    assert.equal(manager.getStatus().tab_count, 0);
+  });
+
+  it("drops closed batch targets without creating tabs or evaluating disabled snapshots", async t => {
+    const { run, views, manager } = setup(t);
+    const batch = { action: "batch", actions: [{ action: "close_tab" }] };
+    const one = await run({ action: "open_tab" });
+    const noSnap = await run({ ...batch, tab_id: one.tab_id, include_snapshot: false });
+    assert.equal(noSnap.ok, true);
+    assert.equal(noSnap.steps[0].ok, true);
+    assert.equal(noSnap.tab_id, null);
+    assert.equal(noSnap.snapshot, undefined);
+    assert.equal(manager.getStatus().tab_count, 0);
+    const keep = await run({ action: "open_tab" });
+    const close = await run({ action: "open_tab" });
+    const snap = await run({ ...batch, tab_id: close.tab_id });
+    assert.equal(snap.tab_id, keep.tab_id);
+    assert.equal(snap.snapshot.tab_id, keep.tab_id);
+    const empty = await run(batch);
+    assert.equal(empty.tab_id, null);
+    assert.equal((await run(batch)).ok, false);
+    assert.equal(manager.getStatus().tab_count, 0);
+    assert.deepEqual(views.map(v => v.webContents.snapshots), [0, 1, 0]);
+  });
+
+  it("hides stale views during capture, then recovers a lost mouse_up on the original tab", async t => {
+    const { run, user, views, manager, attached } = setup(t, { pointerHoldTimeoutMs: 30 });
+    const viewport = { owner: "dock", project_id: "p", visible: true, width: 640, height: 400 };
+    manager.setViewport(viewport);
+    const first = await run({ action: "open_tab", _chat_id: "a" });
+    const second = await run({ action: "open_tab", _chat_id: "b", activate: false });
+    const press = { action: "mouse_down", _chat_id: "a", button: "right", humanize: false };
+    await run(press);
+    await user({ action: "switch_tab", tab_id: second.tab_id });
+    assert.equal(views[0].visible, false);
+    assert.deepEqual([...attached], [views[0]]);
+    manager.setViewport({ ...viewport, visible: false });
+    await new Promise(resolve => setTimeout(resolve, 80));
+    const release = views[0].webContents.commands.at(-1);
+    assert.equal(release.type, "mouseReleased");
+    assert.equal(release.button, "right");
+    assert.equal(release.buttons, 0);
+    assert.equal(attached.size, 0);
+    manager.setViewport(viewport);
+    assert.deepEqual([...attached], [views[1]]);
+    await user({ action: "switch_tab", tab_id: first.tab_id });
+    await run(press);
+    manager.setViewport(null);
+    assert.equal(views[0].visible, false);
+    assert.deepEqual([...attached], [views[0]]);
+    views[0].webContents.debugger.detach();
+    assert.equal(attached.size, 0);
+  });
+
+  it("releases a cancelled batch press and flushes a failed mouse_up", async t => {
+    const { run, views, manager, attached } = setup(t);
+    manager.setViewport({ visible: true, width: 640, height: 400 });
+    await run({ action: "open_tab" });
+    const wc = views[0].webContents;
+    const down = { action: "mouse_down", humanize: false };
+    const result = await run({
+      action: "batch", include_snapshot: false,
+      actions: [down, { action: "window", operation: "hide" }, { action: "back" }],
+    });
+    assert.equal(result.failed_at, 2);
+    assert.equal(wc.commands.at(-1).type, "mouseReleased");
+    assert.equal(attached.size, 0);
+    manager.setViewport({ visible: true, width: 640, height: 400 });
+    await run(down);
+    manager.setViewport(null);
+    assert.equal(attached.size, 1);
+    wc.debugger.sendCommand = async () => { throw new Error("Renderer disconnected"); };
+    await assert.rejects(run({ action: "mouse_up", humanize: false }), /Renderer disconnected/);
+    assert.equal(attached.size, 0);
+  });
+
+  it("waits for a slow history commit, in-page forward and both reload modes", async t => {
+    const { run, user, views } = setup(t);
+    await run({ action: "open_tab" });
+    const wc = views[0].webContents;
+    const url = "https://example.test/slow";
+    wc.navigationHistory = {
+      canGoBack: () => true,
+      goBack() {
+        wc.start(url);
+        wc.emit("did-finish-load"); // stale document
+        wc.emit("did-fail-load", {}, -5, "failed", "frame", false);
+        wc.emit("did-navigate-in-page", {}, "frame", false);
+        setTimeout(() => wc.commit(url), 500);
+      },
+      canGoForward: () => true,
+      goForward() {
+        wc.url += "#section";
+        wc.emit("did-navigate-in-page", {}, wc.url, true);
+      },
+    };
+    assert.equal((await run({ action: "back" })).url, url);
+    assert.equal((await user({ action: "forward" })).url, url + "#section");
+    for (const ignore_cache of [false, true]) {
+      const target = url + (ignore_cache ? "/fresh" : "/reload");
+      wc[ignore_cache ? "reloadIgnoringCache" : "reload"] = () => {
+        wc.start(target);
+        setTimeout(() => wc.commit(target), 350);
+      };
+      assert.equal((await user({ action: "reload", ignore_cache })).url, target);
+    }
+  });
+
+  it("distinguishes no history, failed, cancelled, superseded and closed navigations", async t => {
+    const { run, user, manager, views } = setup(t);
+    await assert.rejects(run({ action: "back" }), /No active tab/);
+    assert.equal(manager.getStatus().tab_count, 0);
+    const { tab_id } = await run({ action: "open_tab" });
+    const wc = views[0].webContents;
+    const url = "https://example.test/loading";
+    const listeners = () => wc.eventNames().map(name => [name, wc.listenerCount(name)]);
+    const original = listeners();
+    await assert.rejects(run({ action: "back" }), /no history/);
+    assert.match((await user({ action: "forward" })).error, /no history/);
+    wc.canGoBack = () => true;
+    wc.goBack = () => {
+      wc.start(url);
+      wc.emit("did-fail-load", {}, -105, "failed", url, true);
+      wc.stop();
+    };
+    await assert.rejects(run({ action: "back" }), { code: "NAV_FAILED" });
+    assert.equal(manager.getStatus().tabs[0].can_retry_stopped, false);
+    wc.reload = () => {
+      wc.start(url);
+      wc.emit("did-fail-provisional-load", {}, -3, "aborted", url, true);
+      wc.stop();
+    };
+    assert.equal((await user({ action: "reload" })).cancelled, true);
+    wc.reload = () => wc.start(url);
+    const stopped = user({ action: "reload" });
+    await user({ action: "stop" });
+    assert.equal((await stopped).cancelled, true);
+    const replaced = user({ action: "reload" });
+    const nav = user({ action: "navigate", url, include_snapshot: false });
+    assert.equal((await replaced).cancelled, true);
+    assert.equal((await nav).url, url);
+    assert.deepEqual(listeners(), original);
+    const closing = user({ action: "reload" });
+    await new Promise(resolve => setImmediate(resolve));
+    await user({ action: "close_tab", tab_id });
+    assert.equal((await closing).cancelled, true);
+  });
+
+  it("keeps one retry for a timed-out explicit address, never for a stopped reload", async t => {
+    const { run, user, manager, views } = setup(t);
+    const { tab_id } = await run({ action: "open_tab" });
+    const wc = views[0].webContents;
+    const url = "https://example.test/slow";
+    let attempts = 0;
+    let delayed;
+    wc.loadURL = async target => {
+      wc.start(target);
+      if (++attempts === 1) delayed = setTimeout(() => wc.commit(target), 2500);
+      else wc.commit(target);
+    };
+    wc.once("did-stop-loading", () => clearTimeout(delayed));
+    await assert.rejects(run({ action: "navigate", url, timeout_ms: 1000 }), /Navigation timed out/);
+    const tab = manager.getStatus().tabs[0];
+    assert.equal(tab.navigation_error, "timeout");
+    assert.equal(tab.can_retry_stopped, true);
+    assert.equal(tab.retry_host, "example.test");
+    const retry = { action: "reload", tab_id, retry_stopped: true, navigation_id: tab.navigation_id };
+    const results = await Promise.all([user(retry), user(retry)]);
+    assert.equal(attempts, 2);
+    assert.equal(results.find(result => result.ok).url, url);
+    assert.equal(results.filter(result => result.cancelled).length, 1);
+    wc.reload = () => wc.start(url);
+    const reload = user({ action: "reload", tab_id });
+    await user({ action: "stop", tab_id });
+    assert.equal((await reload).cancelled, true);
+    assert.equal(manager.getStatus().tabs[0].can_retry_stopped, false);
   });
 });
 

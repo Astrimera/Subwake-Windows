@@ -413,6 +413,39 @@ it("applies a portable role effort only where supported and keeps a lead effort 
   assert.equal(inheritedModelEffort(chatModelDefault({ role_id: "portable" }, false, roles), "C", ["high"]), "high");
 });
 
+const { DEFAULT_CONTEXT_TOKENS, defaultAudio, isAstra63, referencePrices, effectivePrices, mediaAsFile } = await load("lib/modelDefaults");
+it("applies defaults to exact model IDs, vendor prefixes and dated releases only", () => {
+  assert.equal(DEFAULT_CONTEXT_TOKENS, 272000);
+  assert.equal(defaultAudio("openai/GPT-6.3-Astra-latest"), true);
+  assert.equal(defaultAudio("gpt-4o-mini-audio-preview-2024-12-17"), true);
+  assert.equal(defaultAudio("gpt-6.3-astra-custom"), false);
+  assert.equal(isAstra63("relay/gpt-6.3-astra-2026-12-25"), true);
+  assert.deepEqual(referencePrices("gpt-6.3-astra"), [8, 40]);
+  assert.deepEqual(referencePrices("anthropic/claude-opus-4.5-20251101"), [5, 25]);
+  for (const id of ["custom-gpt-6.3-astra", "openai/missing", "constructor"]) {
+    assert.equal(referencePrices(id), undefined);
+  }
+});
+it("warns about media sent by reference, while preserving attachments supported by the chosen model", () => {
+  const audio = { audioInput: true, videoInput: false };
+  assert.equal(mediaAsFile("clip.WAV", audio), false);
+  assert.equal(mediaAsFile("clip.webm", audio), false);
+  assert.equal(mediaAsFile("clip.MP4", audio), true);
+  assert.equal(mediaAsFile("clip.mkv", audio), true);
+  assert.equal(mediaAsFile("clip.mp4.txt", audio), false);
+  assert.equal(mediaAsFile("clip.mp4", { ...audio, videoInput: true }), false);
+});
+it("preserves manual prices, including zero, and distinguishes subscription reference prices", () => {
+  const model = { auth: "api_key", model: "gpt-6.3-astra", input_price: 0, output_price: 2 };
+  assert.deepEqual(effectivePrices(model), { input_price: 0, output_price: 2, automatic: false });
+  assert.deepEqual(effectivePrices({ ...model, output_price: null }),
+    { input_price: 0, output_price: 40, automatic: true });
+  assert.deepEqual(effectivePrices({ ...model, auth: "chatgpt" }),
+    { input_price: 8, output_price: 40, automatic: true });
+  assert.deepEqual(effectivePrices({ model: "unlisted" }),
+    { input_price: undefined, output_price: undefined, automatic: false });
+});
+
 it("uses the mapped role, then the top lead, independently of subtask ranking", () => {
   const roles = [{ id: "role", model_id: "R", effort: "low" }, { id: "alias", model_hint: "unmapped" }];
   const orchestration = { enabled: true, roles: { lead: { model_id: "L", effort: "high" } } };
@@ -420,6 +453,10 @@ it("uses the mapped role, then the top lead, independently of subtask ranking", 
     { source: "role", id: "R", effort: "low" });
   assert.deepEqual(chatModelDefault({}, true, roles, orchestration),
     { source: "lead", id: "L", effort: "high" });
+  assert.deepEqual(chatModelDefault({}, false, roles, orchestration, "chosen"), { source: "catalog", id: "chosen" });
+  assert.equal(chatModelDefault({ role_id: "role" }, true, roles, orchestration, "chosen").id, "R");
+  assert.equal(chatModelDefault({}, true, roles, orchestration, "chosen").id, "L");
+  assert.equal(chatModelDefault({ role_id: "alias" }, false, roles, orchestration, "chosen").unresolved, true);
   assert.equal(chatModelDefault({}, false, roles, orchestration).source, "catalog");
   assert.equal(chatModelDefault({ role_id: "alias" }, false, roles, orchestration).unresolved, true);
   assert.equal(chatModelDefault({}, true, roles, { ...orchestration, enabled: false }).source, "catalog");

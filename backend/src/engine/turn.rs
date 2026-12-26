@@ -8,6 +8,30 @@ use crate::types::{Chat, Item, Run, nonempty};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+fn cli_chat_requires_read_only(settings: &crate::types::ChatSettings) -> bool {
+    // Older rows retain the original spelling accepted by settings validation.
+    settings.collaboration_mode.as_deref().is_some_and(|s| s.trim().eq_ignore_ascii_case("plan"))
+        || settings.sandbox_mode.as_deref().is_some_and(|s| s.trim().eq_ignore_ascii_case("read_only"))
+        || settings.permission_ceiling.as_ref().is_some_and(|p| p.write == crate::types::Decision::Deny)
+}
+
+#[test]
+fn cli_read_only_honors_legacy_mode_spelling() {
+    for (collaboration_mode, sandbox_mode, expected) in [
+        (" Plan  ", "host", true),
+        ("default", "\tReAd_OnLy\n", true),
+        ("PLAN", "workspace_write", true),
+        ("default", "host", false),
+    ] {
+        let settings = crate::types::ChatSettings {
+            collaboration_mode: Some(collaboration_mode.into()),
+            sandbox_mode: Some(sandbox_mode.into()),
+            ..Default::default()
+        };
+        assert_eq!(cli_chat_requires_read_only(&settings), expected);
+    }
+}
+
 impl Service {
     pub(super) async fn role_identity(&self, tier: Tier) -> Result<String> {
         let coordinator_name = self.store.coordinator_name().await?;
@@ -46,6 +70,11 @@ impl Service {
             let mut state = self.load_tools(&run, &chat, previous).await?;
             let pending = self.store.pending_calls(&run, 8).await?;
             if !pending.is_empty() {
+                if !run.model_id.starts_with("cli:")
+                    && !self.store.capabilities(&run.model_id).await?.tools_enabled()
+                {
+                    return Err(Fault::invalid("tools are disabled for this model"));
+                }
                 let parallel_count = pending
                     .iter()
                     .take_while(|call| {
@@ -164,14 +193,16 @@ impl Service {
     ) -> Result<()> {
         let mut selected = self
             .store
-            .resolve_model(&self.client, &run.model_id)
+            .resolve_run_model(&self.client, run)
             .await?;
         let profile = self.store.model_profile(&selected.model).await?;
+        provider::multimodal::adapt(&self.store, run, &mut selected.model.spec).await?;
         if self.store.apply_known_effort(run, &selected.model, &profile).await? {
             return Ok(());
         }
         if run.effort.as_ref().is_some_and(|level| {
-            !selected.model.spec.efforts.contains(level) || !profile.permits_effort(level)
+            let level = selected.model.spec.canonical_effort(level);
+            !selected.model.spec.efforts.iter().any(|s| s == level) || !profile.permits_effort(level)
         }) {
             return Err(Fault::invalid(
                 "selected model no longer supports this reasoning effort",
@@ -185,14 +216,14 @@ impl Service {
             .copied()
             .unwrap_or(selected.model.spec.stream);
         let mut owned_tools_for_model: Vec<provider::Definition> =
-            if profile.overrides.get("tools") == Some(&false) {
+            if !profile.tools_enabled() {
                 Vec::new()
             } else {
                 tools.definitions.clone()
             };
         if chat.settings.web_search_enabled
             && selected.model.spec.wire == crate::provider::registry::Wire::Responses
-            && profile.overrides.get("tools") != Some(&false)
+            && profile.tools_enabled()
         {
             owned_tools_for_model.push(provider::Definition {
                 name: "__hosted_web_search__".into(),
@@ -200,7 +231,7 @@ impl Service {
                 parameters: json!({}),
             });
         }
-        if crate::store::persistent::active(run) && profile.overrides.get("tools") != Some(&false) {
+        if crate::store::persistent::active(run) && profile.tools_enabled() {
             let (_, scope) = self.store.execution_policy(run).await?;
             owned_tools_for_model.extend(crate::store::persistent::controls().into_iter()
                 .filter(|tool| scope.allows(&tool.name, None, None)));
@@ -638,7 +669,7 @@ impl Service {
         {
             Ok(reply) => reply,
             Err(err) => {
-                if self.store.retry_rejected_effort(run, &selected, &err).await? {
+                if self.store.retry_rejected_effort(run, &selected, &profile.binding, &err).await? {
                     return Ok(());
                 }
                 if err.is_rate_limited() {
@@ -675,7 +706,9 @@ impl Service {
         );
         let needs_follow_up = response.count_continuation(consecutive_continuations);
         let calls = response.calls;
-        if tools_for_model.is_empty() && !calls.is_empty() {
+        if !calls.is_empty()
+            && (tools_for_model.is_empty() || !self.store.capabilities(&run.model_id).await?.tools_enabled())
+        {
             return Err(Fault::upstream(
                 "model returned tool calls when tools were disabled",
             ));
@@ -898,7 +931,7 @@ impl Service {
         let control = crate::store::persistent::is_control(name)
             && crate::store::persistent::active(run)
             && !self.store.is_goal_worker(run).await?
-            && self.store.capabilities(&run.model_id).await?.overrides.get("tools") != Some(&false);
+            && self.store.capabilities(&run.model_id).await?.tools_enabled();
         if !tools.allowed(&call) && !control {
             let (_, roles) = self.store.execution_policy(run).await?;
             if tools.full_access != roles.full_access {
@@ -1142,45 +1175,20 @@ impl Service {
             .project_id
             .as_deref()
             .unwrap_or("__global__");
-        let origin:Option<String>=sqlx::query_scalar(
-            "SELECT o.cwd FROM cli_session_origins o JOIN acp_sessions s ON o.task_id=s.task_id
-             WHERE s.task_id=? AND s.worker_id=? AND o.external_id=s.external_session_id")
-            .bind(&session_key).bind(&worker_id).fetch_optional(&self.store.pool).await?;
-        let root = if chat.project_id.is_some() {
-            self.store.workspace(chat).await?
-        } else if let Some(cwd) = origin {
-            if cwd.is_empty() {
-                let folder=self.store.root.join("cli-workspaces").join(&worker_id);
-                tokio::fs::create_dir_all(&folder).await.map_err(Fault::internal)?;
-                folder
-            } else {
-                let folder=std::path::PathBuf::from(cwd);
-                if !folder.is_absolute() || !folder.is_dir() {
-                    return Err(Fault::conflict("原 CLI 项目目录已不可用。"));
-                }
-                folder
-            }
-        } else {
-            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."))
-        };
+        let worker = self.store.enabled_acp_worker(&worker_id).await?;
+        let root = self.store.cli_chat_workspace(chat, &worker).await?;
         let fallback_brief = task
             .as_ref()
             .map(|t| t.spec.brief.clone())
             .unwrap_or_default();
-        let desktop = self.store.enabled_acp_worker(&worker_id).await?.protocol == "desktop";
+        let desktop = worker.protocol == "desktop";
         let mut latest_user = self.store.cli_prompt(run, fallback_brief, desktop).await?;
         // The linked desktop chat owns its transcript. Never replay Subwake history into it.
         if !desktop && chat.history_revision > 0 && self.store.acp_session(&session_key).await?.is_none() {
             latest_user = self.store.rebuild_cli_prompt(run, &worker_id, latest_user).await?;
         }
         let read_only = task.as_ref().is_some_and(|t| t.spec.read_only)
-            || chat.settings.collaboration_mode.as_deref() == Some("plan")
-            || chat.settings.sandbox_mode.as_deref() == Some("read_only")
-            || chat
-                .settings
-                .permission_ceiling
-                .as_ref()
-                .is_some_and(|p| p.write == crate::types::Decision::Deny);
+            || cli_chat_requires_read_only(&chat.settings);
         if !self.store.begin_model(run).await? {
             return Ok(true);
         }

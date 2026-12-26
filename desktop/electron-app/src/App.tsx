@@ -1,7 +1,8 @@
 import { translate as translateUi } from "./i18n";
-import { loopDialogTab } from "./lib/dialogFocus";
+import { activeModal, loopDialogTab } from "./lib/dialogFocus";
 import { createChatRefreshQueue, createReadReceiptQueue, createRefreshGuard, streamCursorAfterSnapshot } from "./lib/chatRefresh";
 import { appendTaskHistory, refreshTaskHistory, type TaskHistory } from "./lib/v1TaskPages";
+import { createTimelineCache, loadTimelinePage, mergeTimelinePage, type ChatTimeline } from "./lib/chatTimeline";
 import {
   adoptProjectDraft, draftLocations, focusDraft, getComposerDraft, newDraftKey, observeDrafts, titleFromDraft,
   clearPendingPrefixes, unsentDraftKeys, type DraftLocation,
@@ -114,8 +115,6 @@ import {
   mapV1ProjectToLocal,
   mapV1RunsToAgents,
   mapV1TaskToAgentTask,
-  mergeV1InputsMonotonic,
-  mergeV1MessagesMonotonic,
   normalizeChatgptServiceTier,
   normalizeTaskIntensity,
   pruneMaterializedStreamingDeltas,
@@ -147,6 +146,8 @@ import { ReminderReply, ReminderShortcut, type ReminderControls } from "./compon
 import { type ReminderQuote, loadReminderDraft, saveReminderDraft, usesLocalDelivery } from "./lib/commitments";
 import { WorkProposalCard } from "./components/WorkProposalCard";
 import { workApi, type WorkProposal } from "./lib/responsibilities";
+import { ExternalChatPage, ExternalDraftContext, type ExternalDraft } from "./components/ExternalChatPage";
+import { isDesktopWorker as desktopWorker, isHarnessApp as multiSessionApp, supportsWorkerPlan } from "./lib/desktopWorkers";
 import { DesktopLaunchContext } from "./components/DesktopHarnessBrowser";
 import type { StartCliChatOptions } from "./components/pages/CliWorkersPanel";
 import { RightInspector } from "./components/RightInspector";
@@ -159,6 +160,7 @@ import { CommandPalette } from "./components/CommandPalette";
 import type { SettingsTarget } from "./lib/settingsSearch";
 import { HistoryModal } from "./components/HistoryModal";
 import { updateHistoryActivity } from "./lib/historyRange";
+import { ChatgptPlanWelcome } from "./components/ChatgptSubscriptionCard";
 import { ModelsModal } from "./components/ModelsModal";
 import {
   HarnessImportModal,
@@ -221,6 +223,7 @@ const SettingsPage = React.lazy(() =>
 
 type AsideMode = "collapsed" | "normal" | "expanded";
 
+const LS_CHATGPT_PLAN_NOTICE = "subwake-chatgpt-plan-notice";
 const LS_SESSION = "subwake-dot-session";
 const LS_QUICK_SESSION = "subwake-quick-session";
 const LS_QUICK_TARGET = "subwake-quick-target";
@@ -339,6 +342,7 @@ export function App() {
   const browserProjectRef = useRef<string | null | undefined>(undefined);
   const [browserDockOpen, setBrowserDockOpen] = useState(false);
   const browserDockDismissedRef = useRef(false);
+  const planFastNotified = useRef(false);
   const pushToastRef = useRef<((message: string, tone?: ToastTone) => void) | null>(null);
   const closeBrowserDock = useCallback(() => {
     browserDockDismissedRef.current = true;
@@ -356,6 +360,8 @@ export function App() {
     return Number.isFinite(n) && n >= 360 && n <= 1200 ? n : DEFAULT_BROWSER_DOCK_W;
   });
   const [titlebarPopoverOpen, setTitlebarPopoverOpen] = useState(false);
+  const [chatToolsHost, setChatToolsHost] = useState<HTMLDivElement | null>(null);
+  const [quickToolsHost, setQuickToolsHost] = useState<HTMLDivElement | null>(null);
   const handleChangeBrowserDockWidth = useCallback((nextWidth: number) => {
     setBrowserDockWidth(nextWidth);
     try {
@@ -607,8 +613,12 @@ export function App() {
     const migrated = (raw === "codex" ? "quick" : raw) as AppPageId;
     return VALID_PAGES.has(migrated) ? migrated : "subwake";
   });
+  const [externalDraft, setExternalDraft] = useState<(ExternalDraft & { origin: AppPageId }) | null>(null);
   const navigationVersion = useRef(0);
   const setActivePage = useCallback((next: React.SetStateAction<AppPageId>) => {
+    // Browser reveal/hide uses a functional update that can keep the same
+    // page. Do not discard a typed launch draft when only the dock changes.
+    if (typeof next === "string") setExternalDraft(null);
     navigationVersion.current++;
     if (roomEnabled.current && typeof next === "string") {
       setRoomFocus(next);
@@ -616,6 +626,9 @@ export function App() {
     }
     storeActivePage(next);
   }, []);
+  React.useLayoutEffect(() => {
+    if (activePage !== "subwake" && externalDraft) setExternalDraft(null);
+  }, [activePage, externalDraft]);
   const previousRoomPage = useRef(activePage);
   React.useLayoutEffect(() => {
     if (roomEnabled.current && previousRoomPage.current !== activePage) {
@@ -677,6 +690,9 @@ export function App() {
   const [quickSearchQuery, setQuickSearchQuery] = useState<string>("");
   const [quickProjectFilter, setQuickProjectFilter] = useState<string>("");
   const [quickShowArchived, setQuickShowArchived] = useState<boolean>(false);
+  const quickNewChatButton = useRef<HTMLButtonElement>(null);
+  const quickArchiveTarget = useRef<string | null>(null);
+  quickArchiveTarget.current = isNewQuickDraft || quickShowArchived ? null : selectedQuickChatId;
   const [quickError, setQuickError] = useState<{key: string; message: string} | null>(null);
   const [quickNextCursor, setQuickNextCursor] = useState<string | null>(null);
   const quickQueryKey = JSON.stringify([quickSearchQuery.trim(), quickProjectFilter, quickShowArchived]);
@@ -855,8 +871,15 @@ export function App() {
     () => withModelProviders(registeredModels, serviceNames),
     [registeredModels, serviceNames]
   );
+  const [v1DefaultModelId, setV1DefaultModelId] = useState<string | null>(null);
   const [v1ModelPreferences, setV1ModelPreferences] = useState<(string | null)[]>([]);
   const [v1ChatgptAuth, setV1ChatgptAuth] = useState<V1ChatgptAuthStatus | null>(null);
+  const [planNoticeSeen, setPlanNoticeSeen] = useState(() => readStringStorage(LS_CHATGPT_PLAN_NOTICE, "") === "1");
+  const planWelcomeOpen = !planNoticeSeen && v1ChatgptAuth?.connected === true && !v1ChatgptAuth.account?.limited;
+  const dismissPlanWelcome = () => {
+    setPlanNoticeSeen(true);
+    try { localStorage.setItem(LS_CHATGPT_PLAN_NOTICE, "1"); } catch { /* Session only. */ }
+  };
   const [v1CapabilitiesByModel, setV1CapabilitiesByModel] = useState<
     Record<string, V1ModelCapabilities>
   >({});
@@ -864,6 +887,16 @@ export function App() {
   const [v1Extensions, setV1Extensions] = useState<V1ExtensionsCatalog | null>(null);
   const [v1Roles, setV1Roles] = useState<V1Role[]>([]);
   const [v1CliWorkers, setV1CliWorkers] = useState<V1AcpWorker[]>([]);
+  const openExternalDraft = useCallback((selection: ExternalDraft) => {
+    setActivePage("subwake");
+    setExternalDraft({ ...selection, origin: activePage });
+    setDrawerOpen(false);
+  }, [activePage, setActivePage]);
+  const newExternalDraft = useCallback(() => {
+    const workers = v1CliWorkers.filter(w => w.enabled && (!desktopWorker(w) || multiSessionApp(w)));
+    if (workers.length) openExternalDraft({ workerId: workers[0].id, workers });
+    else handleOpenCliSettings();
+  }, [handleOpenCliSettings, openExternalDraft, v1CliWorkers]);
   const [cliLinks, setCliLinks] = useState<V1CliSessionOverview[]>([]);
   const [desktopRevision, setDesktopRevision] = useState(0);
   const [liveCliTurns, setLiveCliTurns] = useState<Record<string, V1CliStatusSnapshot>>({});
@@ -899,20 +932,14 @@ export function App() {
   }, [backendReady, refreshCliWorkersState]);
 
   // Per-chat caches (messages, input receipts, optimistic sends, files, streaming deltas, recent events)
-  const [messagesByChat, setMessagesByChat] = useState<Record<string, V1Message[]>>({});
-  const messagesByChatRef = useRef<Record<string, V1Message[]>>({});
-  messagesByChatRef.current = messagesByChat;
-  const [hasOlderMessagesByChat, setHasOlderMessagesByChat] = useState<Record<string, boolean>>({});
+  const [timelineCache] = useState(createTimelineCache);
+  const [timelinesByChat, setTimelinesByChat] = useState<Record<string, ChatTimeline>>({});
   const [loadingOlderChatId, setLoadingOlderChatId] = useState<string | null>(null);
-  const [inputsByChat, setInputsByChat] = useState<Record<string, V1InputReceipt[]>>({});
-  const inputsByChatRef = useRef(inputsByChat);
-  inputsByChatRef.current = inputsByChat;
   const [optimisticMessagesByChat, setOptimisticMessagesByChat] = useState<
     Record<string, OptimisticUserMessage[]>
   >({});
   const optimisticMessagesRef = useRef<Record<string, OptimisticUserMessage[]>>({});
   optimisticMessagesRef.current = optimisticMessagesByChat;
-  const chatTimelineGenRef = useRef<Map<string, number>>(new Map());
   const prevSseStateRef = useRef<V1StreamStatusPayload["state"]>("disconnected");
   const [messageJump, setMessageJump] = useState<ChatMessageJump | null>(null);
   const messageJumpNonce = useRef(0);
@@ -1403,6 +1430,7 @@ export function App() {
   const refreshApprovals = useCallback(() => {
     void refreshGuard.load("approvals", v1Api.listApprovals, (r) => setV1Approvals(r.approvals || []));
   }, [refreshGuard]);
+  const defaultModelSeqRef = useRef(0);
   const modelPreferenceSeqRef = useRef(0);
   const activeChatIdRef = useRef<string | null>(null);
   const v1CapabilitiesRef = useRef<V1Capabilities | null>(null);
@@ -1452,7 +1480,12 @@ export function App() {
       const map = new Map(prev.map((c) => [c.id, c]));
       for (const row of incoming) {
         const prior = map.get(row.id);
-        if (!prior || row.updated_at >= prior.updated_at) map.set(row.id, row);
+        if (!prior || row.updated_at >= prior.updated_at) {
+          map.set(row.id, prior && (prior.history_revision ?? 0) > (row.history_revision ?? 0)
+            ? { ...row, history_revision: prior.history_revision } : row);
+        } else if ((row.history_revision ?? 0) > (prior.history_revision ?? 0)) {
+          map.set(row.id, { ...prior, history_revision: row.history_revision });
+        }
       }
       return [...map.values()].sort((a, b) => b.updated_at - a.updated_at);
     });
@@ -1546,9 +1579,8 @@ export function App() {
   useEffect(() => () => {
     refreshQueue.clear();
     readReceipts.clear();
-  }, [refreshQueue, readReceipts]);
-  const loadingDetails = useRef(new Set<string>());
-  const dirtyDetails = useRef(new Set<string>());
+    timelineCache.clear();
+  }, [refreshQueue, readReceipts, timelineCache]);
 
   const refreshChatRow = useCallback((chatId?: string | null) => {
     if (!chatId) return;
@@ -1558,141 +1590,69 @@ export function App() {
     });
   }, [refreshQueue, mergeV1ChatRows]);
 
+  const publishTimeline = useCallback((
+    chatId: string, page: Awaited<ReturnType<typeof loadTimelinePage>>, extraFiles: V1File[] = []
+  ) => {
+    const entry = timelineCache.get(chatId);
+    const data = mergeTimelinePage(entry.data, page);
+    entry.data = data;
+    setTimelinesByChat(prev => ({ ...prev, [chatId]: data }));
+    if (extraFiles.length || page.files.length) {
+      setFilesById(prev => {
+        const next = { ...prev };
+        for (const file of [...extraFiles, ...page.files]) next[file.id] = file;
+        return next;
+      });
+    }
+    if (page.direction !== "older") {
+      pruneConfirmedOptimistic(chatId, page.messages, page.inputs);
+      pruneSettledStreamingDeltas(chatId, page.messages);
+    }
+  }, [timelineCache, pruneConfirmedOptimistic, pruneSettledStreamingDeltas]);
+
   const syncChatTimeline = useCallback(
     (chatId: string) => {
       if (!chatId) return;
       refreshQueue.add("timeline:" + chatId, async () => {
-        if (loadingDetails.current.has(chatId)) {
-          dirtyDetails.current.add(chatId);
+        const entry = timelineCache.get(chatId);
+        if (entry.loading) {
+          entry.dirty = true;
           return;
         }
-        const gen = chatTimelineGenRef.current.get(chatId);
-        const limit = 200;
-        const messages = messagesByChatRef.current[chatId] ?? [];
-        const inputs = inputsByChatRef.current[chatId] ?? [];
-        // Pending receipts can change in place after a steer. Re-read from the
-        // earliest pending input, even when there are no new input sequences.
-        const firstPending = inputs.find(i => i.state === "pending");
-        let inputCursor = firstPending ? firstPending.seq - 1 : inputs.at(-1)?.seq;
-        let messageCursor = messages.at(-1)?.seq;
+        const { signal } = entry.controller;
         try {
-          const [msgRes, inpRes] = await Promise.all([
-            v1Api.getChatMessages(chatId, { after: messageCursor, limit }),
-            v1Api.getChatInputs(chatId, { after: inputCursor, limit }),
-          ]);
-          if (chatTimelineGenRef.current.get(chatId) !== gen) return;
-          const incomingMessages = msgRes.messages || [];
-          const incomingInputs = inpRes.inputs || [];
-          let batch = incomingMessages;
-          while (messageCursor != null && batch.length === limit && batch[0].seq > messageCursor) {
-            messageCursor = batch[batch.length - 1].seq;
-            batch = (await v1Api.getChatMessages(chatId, { after: messageCursor, limit })).messages;
-            if (chatTimelineGenRef.current.get(chatId) !== gen) return;
-            incomingMessages.push(...batch);
-          }
-          let receipts = incomingInputs;
-          while (inputCursor != null && receipts.length === limit && receipts[0].seq > inputCursor) {
-            inputCursor = receipts[receipts.length - 1].seq;
-            receipts = (await v1Api.getChatInputs(chatId, { after: inputCursor, limit })).inputs;
-            if (chatTimelineGenRef.current.get(chatId) !== gen) return;
-            incomingInputs.push(...receipts);
-          }
-          if (incomingMessages.length) setMessagesByChat((prev) => ({
-            ...prev, [chatId]: mergeV1MessagesMonotonic(prev[chatId], incomingMessages),
-          }));
-          if (incomingInputs.length) setInputsByChat((prev) => ({
-            ...prev, [chatId]: mergeV1InputsMonotonic(prev[chatId], incomingInputs),
-          }));
-          pruneConfirmedOptimistic(chatId, incomingMessages, incomingInputs);
-          pruneSettledStreamingDeltas(chatId, incomingMessages);
+          const page = await loadTimelinePage(v1Api, chatId, "tail", entry.data, signal);
+          if (!signal.aborted) publishTimeline(chatId, page);
         } catch {
           // A later stream event or reconnect will reconcile a transient error.
         }
       });
     },
-    [pruneConfirmedOptimistic, pruneSettledStreamingDeltas, refreshQueue]
+    [timelineCache, publishTimeline, refreshQueue]
   );
 
   const loadChatDetails = useCallback(
     async (chatId: string) => {
       if (!chatId) return;
-      const gen = (chatTimelineGenRef.current.get(chatId) || 0) + 1;
-      chatTimelineGenRef.current.set(chatId, gen);
-      loadingDetails.current.add(chatId);
-      const PAGE_SIZE = 300;
-      const countVisible = (list: V1Message[]) =>
-        list.reduce((acc, m) => {
-          if (m.item.type === "user") return acc + 1;
-          if (m.item.type === "assistant" && (m.item.text || "").trim().length > 0) return acc + 1;
-          return acc;
-        }, 0);
+      const entry = timelineCache.refresh(chatId);
+      const { signal } = entry.controller;
+      entry.loading = true;
+      setLoadingOlderChatId(prev => prev === chatId ? null : prev);
       try {
-        const [msgRes, inpRes, fileRes, runRes] = await Promise.all([
-          v1Api.getChatMessages(chatId, { limit: PAGE_SIZE }),
-          v1Api.getChatInputs(chatId, { limit: 200 }),
-          v1Api.listChatFiles(chatId, { limit: 200 }),
+        const [page, fileRes, runRes] = await Promise.all([
+          loadTimelinePage(v1Api, chatId, "head", entry.data, signal),
+          // The message details do not include files on pending inputs.
+          v1Api.listChatFiles(chatId, { limit: 200 }, signal),
           v1Api.getChatRuns(chatId, { limit: 30 }),
         ]);
-        let collected = msgRes.messages || [];
-        let lastBatch = collected;
-        let visibleCount = countVisible(collected);
-        let pagesFetched = 1;
-        // Chats with dense tool/notice logs (e.g. Coordinator) can spend most of a 300-row
-        // page on invisible rows; prefetch up to 2 older pages so recent dialogue is rich.
-        while (
-          lastBatch.length >= PAGE_SIZE &&
-          visibleCount < 40 &&
-          pagesFetched < 3 &&
-          chatTimelineGenRef.current.get(chatId) === gen
-        ) {
-          const oldestSeq = collected[0]?.seq;
-          if (typeof oldestSeq !== "number" || oldestSeq <= 1) break;
-          const olderRes = await v1Api.getChatMessages(chatId, {
-            before: oldestSeq,
-            limit: PAGE_SIZE,
-          });
-          lastBatch = olderRes.messages || [];
-          if (lastBatch.length === 0) break;
-          collected = mergeV1MessagesMonotonic(collected, lastBatch);
-          visibleCount = countVisible(collected);
-          pagesFetched += 1;
-        }
-        if (chatTimelineGenRef.current.get(chatId) !== gen) return;
-        const incomingMessages = collected;
-        const incomingInputs = inpRes.inputs || [];
-        const prevOldest = messagesByChatRef.current[chatId]?.[0]?.seq;
-        const newOldest = incomingMessages[0]?.seq;
-        const hasMore = lastBatch.length >= PAGE_SIZE;
-        setMessagesByChat((prev) => ({
-          ...prev,
-          [chatId]: hasMore && newOldest != null
-            ? [...(prev[chatId] || []).filter(m => m.seq < newOldest), ...incomingMessages]
-            : incomingMessages,
-        }));
-        setHasOlderMessagesByChat((prev) => {
-          if (prev[chatId] === false && typeof prevOldest === "number" && (typeof newOldest !== "number" || newOldest >= prevOldest)) {
-            return prev;
-          }
-          return { ...prev, [chatId]: hasMore };
-        });
-        setInputsByChat((prev) => ({
-          ...prev,
-          [chatId]: incomingInputs,
-        }));
-        pruneConfirmedOptimistic(chatId, incomingMessages, incomingInputs);
-        pruneSettledStreamingDeltas(chatId, incomingMessages);
-        if (fileRes.files?.length) {
-          setFilesById((prev) => {
-            const next = { ...prev };
-            for (const f of fileRes.files) next[f.id] = f;
-            return next;
-          });
-        }
+        if (signal.aborted) return;
+        publishTimeline(chatId, page, fileRes.files);
         if (runRes.runs?.length) {
           setV1Runs((prev) => mergeV1RunUpdates(prev, runRes.runs));
         }
-        setPollError("");
+        if (activeChatIdRef.current === chatId) setPollError("");
       } catch (err) {
+        if (signal.aborted || activeChatIdRef.current !== chatId) return;
         const message = err instanceof Error ? err.message : String(err);
         if (/chat not found/i.test(message) && chatId !== "top" && chatId !== topChatId) {
           setSelectedSessionId((prev) => (prev === chatId ? topChatId || "top" : prev));
@@ -1702,66 +1662,39 @@ export function App() {
         }
         setPollError(message);
       } finally {
-        if (chatTimelineGenRef.current.get(chatId) === gen) {
-          loadingDetails.current.delete(chatId);
-          if (dirtyDetails.current.delete(chatId)) syncChatTimeline(chatId);
+        if (!signal.aborted) {
+          entry.loading = false;
+          if (entry.dirty) {
+            entry.dirty = false;
+            syncChatTimeline(chatId);
+          }
         }
       }
     },
-    [pruneConfirmedOptimistic, pruneSettledStreamingDeltas, topChatId, syncChatTimeline]
+    [timelineCache, publishTimeline, topChatId, syncChatTimeline]
   );
 
   const handleLoadOlderMessages = useCallback(async (chatId: string) => {
-    if (!chatId || loadingOlderChatId === chatId) return;
-    const existing = messagesByChatRef.current[chatId] || [];
-    let cursor = existing[0]?.seq;
-    if (typeof cursor !== "number" || cursor <= 1) {
-      setHasOlderMessagesByChat((prev) => ({ ...prev, [chatId]: false }));
-      return;
-    }
-    const gen = chatTimelineGenRef.current.get(chatId);
+    if (!chatId || activeChatIdRef.current !== chatId) return;
+    const entry = timelineCache.get(chatId);
+    if (entry.paging || entry.loading || !entry.data.hasOlder) return;
+    const { signal } = entry.controller;
+    entry.paging = true;
     setLoadingOlderChatId(chatId);
-    const PAGE_SIZE = 300;
     try {
-      let added: V1Message[] = [];
-      let visibleAdded = 0;
-      let hasMore = false;
-      for (let page = 0; page < 3; page += 1) {
-        const res = await v1Api.getChatMessages(chatId, { before: cursor, limit: PAGE_SIZE });
-        if (chatTimelineGenRef.current.get(chatId) !== gen) return;
-        const batch = res.messages || [];
-        hasMore = batch.length >= PAGE_SIZE;
-        if (batch.length === 0) {
-          hasMore = false;
-          break;
-        }
-        added = mergeV1MessagesMonotonic(added, batch);
-        visibleAdded += batch.filter(
-          (m) =>
-            m.item.type === "user" ||
-            (m.item.type === "assistant" && (m.item.text || "").trim().length > 0)
-        ).length;
-        const nextCursor = batch[0]?.seq;
-        if (typeof nextCursor !== "number" || nextCursor >= cursor || nextCursor <= 1) {
-          hasMore = false;
-          break;
-        }
-        cursor = nextCursor;
-        if (!hasMore || visibleAdded >= 20) break;
-      }
-      if (added.length > 0) {
-        setMessagesByChat((prev) => ({
-          ...prev,
-          [chatId]: mergeV1MessagesMonotonic(prev[chatId], added),
-        }));
-      }
-      setHasOlderMessagesByChat((prev) => ({ ...prev, [chatId]: hasMore }));
+      const page = await loadTimelinePage(v1Api, chatId, "older", entry.data, signal);
+      if (!signal.aborted) publishTimeline(chatId, page);
     } catch (err) {
-      setPollError(err instanceof Error ? err.message : String(err));
+      if (!signal.aborted && activeChatIdRef.current === chatId) {
+        setPollError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setLoadingOlderChatId((prev) => (prev === chatId ? null : prev));
+      if (!signal.aborted) {
+        entry.paging = false;
+        setLoadingOlderChatId(prev => prev === chatId ? null : prev);
+      }
     }
-  }, [loadingOlderChatId]);
+  }, [timelineCache, publishTimeline]);
 
   const refreshV1Snapshot = useCallback(
     async (options?: { startStream?: boolean }) => {
@@ -1846,6 +1779,10 @@ export function App() {
             void loadModelCapabilities(snap.models || [], resolvedCaps);
           }
           if (summaryCurrent()) setV1SummarySettings(snap.summary_settings || null);
+          if (snap.cursor >= defaultModelSeqRef.current) {
+            defaultModelSeqRef.current = snap.cursor;
+            setV1DefaultModelId(snap.default_model_id ?? null);
+          }
           if (snap.cursor >= modelPreferenceSeqRef.current) {
             modelPreferenceSeqRef.current = snap.cursor;
             setV1ModelPreferences(snap.model_preferences ?? []);
@@ -2018,8 +1955,8 @@ export function App() {
     : (isNewDraft ? newTarget : null);
   const activeDraftSettings = isQuickView ? quickDraftSettings : draftSettings;
   const defaultFor = useCallback(
-    (settings: V1ChatSettings, top: boolean) => chatModelDefault(settings, top, v1Roles, v1OrchestrationSettings),
-    [v1Roles, v1OrchestrationSettings]
+    (settings: V1ChatSettings, top: boolean) => chatModelDefault(settings, top, v1Roles, v1OrchestrationSettings, v1DefaultModelId),
+    [v1Roles, v1OrchestrationSettings, v1DefaultModelId]
   );
   const modelDefault = useMemo(
     () => defaultFor(activeChat?.settings ?? activeDraftSettings, activeChat?.kind === "top"),
@@ -2081,30 +2018,25 @@ export function App() {
   // A range edit can remove old, already paged-in rows or insert them below the
   // incremental cursor. Replace the timeline and reject every pre-edit response.
   // HTTP and SSE may arrive in either order. Apply each revision only once.
-  const historyRevisions = useRef(new Map<string, number>());
   const quickHistoryRefresh = useRef<() => void>(() => {});
   quickHistoryRefresh.current = () => {
     if (quickPageVisible && quickSearchQuery.trim()) void fetchQuickChats();
   };
   const handleHistoryChange = useCallback((id: string, revision?: number, activity?: unknown) => {
+    if (!timelineCache.invalidate(id, revision)) return;
     if (revision !== undefined) {
-      if ((historyRevisions.current.get(id) ?? 0) >= revision) return;
-      historyRevisions.current.set(id, revision);
       setV1Chats(prev => prev.map(chat => chat.id === id && (chat.history_revision ?? 0) < revision
         ? { ...chat, history_revision: revision } : chat));
     }
     readReceipts.cancel(id);
-    chatTimelineGenRef.current.set(id, (chatTimelineGenRef.current.get(id) ?? 0) + 1);
-    loadingDetails.current.delete(id);
-    dirtyDetails.current.delete(id);
+    setLoadingOlderChatId(prev => prev === id ? null : prev);
     settledStreamKeysByChatRef.current.delete(id);
     updateStreamingDeltas(prev => Object.fromEntries(
       Object.entries(prev).filter(([, delta]) => delta.chatId !== id)
     ));
-    setMessagesByChat(prev => ({ ...prev, [id]: [] }));
-    setInputsByChat(prev => ({ ...prev, [id]: [] }));
+    const cleared = timelineCache.get(id).data;
+    setTimelinesByChat(prev => ({ ...prev, [id]: cleared }));
     setOptimisticMessagesByChat(prev => ({ ...prev, [id]: [] }));
-    setHasOlderMessagesByChat(prev => ({ ...prev, [id]: false }));
     setMessageJump(prev => prev?.chatId === id ? null : prev);
     if (id === topChatId) setQuotedReminder(null);
     setRecentEvents(prev => updateHistoryActivity(prev, id, activity));
@@ -2121,7 +2053,18 @@ export function App() {
     refreshChatRow(id);
     quickHistoryRefresh.current();
     if (id === activeChatIdRef.current) void loadChatDetails(id);
-  }, [loadChatDetails, readReceipts, refreshChatRow, refreshTasks, topChatId, updateStreamingDeltas]);
+  }, [timelineCache, loadChatDetails, readReceipts, refreshChatRow, refreshTasks, topChatId, updateStreamingDeltas]);
+
+  // A snapshot or a refreshed sidebar row can be the first evidence of a
+  // missed delete/undo. Invalidate inactive chats too, before a later switch.
+  React.useLayoutEffect(() => {
+    for (const chat of savedChats) {
+      const revision = chat.history_revision ?? 0;
+      if (revision > 0 && revision > timelineCache.get(chat.id, revision).revision) {
+        handleHistoryChange(chat.id, revision);
+      }
+    }
+  }, [savedChats, timelineCache, handleHistoryChange]);
 
   // Load messages/inputs/files whenever selected chat changes
   useEffect(() => {
@@ -2355,6 +2298,15 @@ export function App() {
 
         case "model.completed": {
           const runId = ev.run_id;
+          // One notice per window, even for a long run with many tool steps.
+          if (!planFastNotified.current && ev.chat_id && ev.chat_id === activeId) {
+            const usage = ev.data?.usage as { subwake_plan_tier?: { requested?: string; actual?: string } } | undefined;
+            const tier = usage?.subwake_plan_tier;
+            if (tier?.requested === "priority" && (tier.actual === "default" || tier.actual === "standard")) {
+              planFastNotified.current = true;
+              pushToast(t("models.planFastStandard"), "info");
+            }
+          }
           const isSilent = ev.data?.silent === true;
           const messageSeq =
             typeof ev.data?.message_seq === "number" ? ev.data.message_seq : null;
@@ -2493,6 +2445,7 @@ export function App() {
                             title: run.chat_id === topChatId ? coordDisplay || "Subwake"
                               : notificationChats.current.find(chat => chat.id === run.chat_id)?.title || t("chat.defaultTitle"),
                           }),
+                          terminalRunId: run.id,
                           sessionId: run.chat_id,
                           page: "subwake",
                           urgent: true,
@@ -2518,6 +2471,7 @@ export function App() {
                                 ? coordDisplay
                                 : chat.title,
                           }),
+                          terminalRunId: run.id,
                           sessionId: run.chat_id,
                           page: "subwake",
                         });
@@ -2682,6 +2636,15 @@ export function App() {
           break;
         }
 
+        case "model.default_changed": {
+          const id = ev.data?.model_id;
+          if (ev.seq >= defaultModelSeqRef.current && (typeof id === "string" || id === null)) {
+            defaultModelSeqRef.current = ev.seq;
+            setV1DefaultModelId(id);
+          }
+          break;
+        }
+
         case "model.preferences_changed": {
           const slots = ev.data?.preferences;
           if (
@@ -2823,15 +2786,7 @@ export function App() {
 
         case "auth.chatgpt_changed": {
           void refreshGuard.load("auth", v1Api.getChatgptAuth, setV1ChatgptAuth);
-          const quotaOnly =
-            ev.data?.quota_updated_at != null &&
-            ev.data?.model_count == null &&
-            ev.data?.account_id == null &&
-            ev.data?.active_account_id == null &&
-            ev.data?.status !== "disconnected";
-          if (!quotaOnly) {
-            void refreshModelCatalog().catch(() => {});
-          }
+          void refreshModelCatalog().catch(() => {});
           break;
         }
 
@@ -3052,6 +3007,9 @@ export function App() {
     [workOverview.items]
   );
   const activeAsideMode = coordinatorSelected ? coordinatorAsideMode : asideMode;
+  const workspaceHost = ui3dMode && !roomFocus ? null
+    : isQuickView ? quickToolsHost : activePage === "subwake" ? chatToolsHost : null;
+  const workspaceOpen = Boolean(workspaceHost) && (isQuickView ? quickAsideMode : activeAsideMode) !== "collapsed";
   const reminderOverview = useReminders(
     backendReady && remindersSupported,
     (activePage === "automations" && automationsWorkTab === "work") ||
@@ -3132,23 +3090,23 @@ export function App() {
   );
 
   const filesMap = useMemo(() => new Map(Object.entries(filesById)), [filesById]);
+  const activeRole = delegationRole(activeChat, activeChat?.project_id
+    ? projectsById.get(activeChat.project_id)?.manager_chat_id
+    : null);
+  const supervisor = delegationSupported && (activeRole === "coordinator" || activeRole === "manager");
 
   const coordState = useMemo<CoordinatorState | null>(() => {
     if (!backendReady) return null;
     const cid = activeChat?.id || null;
     const activeDeltas = selectActiveStreamingDeltas(streamingDeltasByRun, activeChatRun, cid);
     const settledKeys = cid ? settledStreamKeysByChatRef.current.get(cid) ?? null : null;
-    const role = delegationRole(activeChat, activeChat?.project_id
-      ? projectsById.get(activeChat.project_id)?.manager_chat_id
-      : null);
-    const supervisor = delegationSupported && (role === "coordinator" || role === "manager");
-    const history = cid ? messagesByChat[cid] || [] : [];
+    const history = cid ? timelinesByChat[cid]?.messages || [] : [];
 
     const messages = cid
       ? buildV1ConversationMessages({
           chatId: cid,
           messages: history,
-          inputs: inputsByChat[cid] || [],
+          inputs: timelinesByChat[cid]?.inputs || [],
           optimisticMessages: optimisticMessagesByChat[cid],
           filesById: filesMap,
           streamingDeltas: activeDeltas,
@@ -3299,13 +3257,13 @@ export function App() {
     activeChatRun,
     isQuickView,
     delegationSupported,
+    supervisor,
     singleProjectManager,
     modelStartedByRun,
     modelRetryingByRun,
     toolProgress,
     streamingDeltasByRun,
-    messagesByChat,
-    inputsByChat,
+    timelinesByChat,
     optimisticMessagesByChat,
     filesMap,
     v1Chats,
@@ -3338,9 +3296,9 @@ export function App() {
     [v1Extensions]
   );
 
-  const readOwner = activeChat?.id;
+  const readOwner = externalDraft ? undefined : activeChat?.id;
   const readThrough = activeChat?.read_seq ?? 0;
-  const timeline = readOwner && messagesByChat[readOwner];
+  const timeline = readOwner && timelinesByChat[readOwner]?.messages;
   const pendingRead = useMemo(() => {
     if (!readOwner || !timeline || drawerOpen || !backendReady) return;
     const through = timeline.reduce((max, message) => Math.max(max, message.seq ?? 0), 0);
@@ -3353,25 +3311,21 @@ export function App() {
     setActivePage(page);
   }, [quickSupported, setActivePage]);
 
+  const appOverlayOpen =
+    planWelcomeOpen || harnessImportOpen || titlebarPopoverOpen || historyOpen || modelsOpen ||
+    Boolean(summarySessionId || renameSession || branchSource || removingProject ||
+      artifactPreview || svgDocument || goalPanel || usage);
+
   // Global keyboard shortcuts
   useEffect(() => {
-    const hasOpenModal =
-      harnessImportOpen ||
-      titlebarPopoverOpen ||
-      historyOpen ||
-      modelsOpen ||
-      Boolean(summarySessionId) ||
-      Boolean(renameSession) ||
-      Boolean(branchSource || removingProject) ||
-      Boolean(artifactPreview) ||
-      Boolean(svgDocument);
-
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Tab") return loopDialogTab(e);
       const mod = e.ctrlKey || e.metaKey;
-      if (!mod || e.altKey || e.defaultPrevented || hasOpenModal || e.isComposing || e.keyCode === 229) return;
+      if (!mod || e.altKey || e.defaultPrevented || appOverlayOpen || e.isComposing || e.keyCode === 229) return;
       const key = e.key.toLowerCase();
       if (commandOpen && key !== "k") return;
+      const modal = activeModal();
+      if (modal && !(commandOpen && modal.matches(".cy-cmd-backdrop"))) return;
       const railPage = !e.shiftKey && !e.altKey ? navRailPageForKey(key) : undefined;
       if (key === "k") {
         e.preventDefault();
@@ -3400,7 +3354,7 @@ export function App() {
       } else if (key === "f" && !e.shiftKey && !isQuickView && activePage !== "subwake") {
         const search = Array.from(document.querySelectorAll<HTMLInputElement>(".cy-page-stage input[data-page-search]"))
           .find(input => input.checkVisibility() && !input.closest("[inert]"));
-        if (search && !document.querySelector('[role="dialog"][aria-modal="true"]')) {
+        if (search) {
           e.preventDefault();
           search.focus();
           search.select();
@@ -3413,7 +3367,7 @@ export function App() {
         if (!editor?.matches("input,textarea,[contenteditable=true]") || editor.matches(".cy-composer-textarea, .cy-sidebar-search input")) {
           e.preventDefault();
           if (!e.repeat) {
-            if (isQuickView) handleStartNewQuickChat();
+            if (isQuickView) quickNewChatButton.current?.click();
             else openStandalone();
           }
         }
@@ -3427,19 +3381,10 @@ export function App() {
   }, [
     toggleInspector,
     handleToggleSidebar,
-    openStandalone, handleStartNewQuickChat, isQuickView, activePage, visibleSidebar,
+    openStandalone, isQuickView, activePage, visibleSidebar,
     selectRailPage,
     commandOpen,
-    titlebarPopoverOpen,
-    historyOpen,
-    modelsOpen,
-    harnessImportOpen,
-    summarySessionId,
-    renameSession,
-    branchSource,
-    removingProject,
-    artifactPreview,
-    svgDocument,
+    appOverlayOpen,
   ]);
 
   /* ============================================================================
@@ -3547,6 +3492,7 @@ export function App() {
   } : undefined;
 
   const handleStartNewChat = useCallback((target: NewChatTarget) => {
+    setExternalDraft(null);
     setOperationError("");
     if (target.kind === "project") {
       const matchedProject =
@@ -3807,12 +3753,13 @@ export function App() {
 
   const handleQuickArchive = useCallback(
     async (chatId: string, archived: boolean) => {
+      const version = navigationVersion.current;
       setV1Chats((prev) =>
         prev.map((c) => (c.id === chatId ? { ...c, archived } : c))
       );
       try {
         await v1Api.patchChat(chatId, { archived });
-        if (archived && selectedQuickChatId === chatId && !quickShowArchived) {
+        if (archived && version === navigationVersion.current && quickArchiveTarget.current === chatId) {
           setIsNewQuickDraft(true);
           setSelectedQuickChatId(null);
         }
@@ -3823,7 +3770,7 @@ export function App() {
         pushToast(error instanceof Error ? error.message : String(error), "error");
       }
     },
-    [pushToast, quickShowArchived, selectedQuickChatId]
+    [pushToast]
   );
 
   const handleQuickRename = useCallback(
@@ -4043,7 +3990,7 @@ export function App() {
   );
 
   const sendView = useMemo(() => ({}), [
-    activePage, isNewDraft, isNewQuickDraft, selectedSessionId, selectedQuickChatId, newTarget, quickNewTarget,
+    activePage, externalDraft, isNewDraft, isNewQuickDraft, selectedSessionId, selectedQuickChatId, newTarget, quickNewTarget,
   ]);
   const currentSendView = useRef(sendView);
   currentSendView.current = sendView;
@@ -4056,6 +4003,11 @@ export function App() {
       const encoder = new TextEncoder();
       if (encoder.encode(promptTrimmed).length > 128 * 1024) throw new Error(t("chat.inputTooLong"));
       if (!opts.desktopCommand && suppliedTitle && encoder.encode(suppliedTitle).length > 256) throw new Error(t("chat.titleTooLong"));
+      const workers = opts.readOnly ? (await workApi.acpWorkers()).items : v1CliWorkers;
+      const worker = workers.find(w => w.id === opts.workerId);
+      if (opts.readOnly && (opts.desktopCommand || !supportsWorkerPlan(worker))) {
+        throw new Error(t("cli.planUnsupported"));
+      }
       let projectId: string | null = opts.projectId ?? null;
       if (!projectId && opts.projectRoot) {
         const matched = v1Projects.find(
@@ -4073,7 +4025,6 @@ export function App() {
         }
       }
 
-      const worker = v1CliWorkers.find((w) => w.id === opts.workerId);
       const workerLabel = opts.workerName || worker?.name || t("cli.external");
       const projLabel =
         opts.projectLabel ||
@@ -4088,6 +4039,8 @@ export function App() {
         ...defaultV1ChatSettings(v1IntensitySettings),
         agent_mode: "subwake",
         acp_worker_id: opts.workerId,
+        acp_model: opts.model || null,
+        acp_effort: opts.effort || null,
         ...(opts.readOnly ? { collaboration_mode: "plan" as const } : {}),
       };
       const settings = prepareV1SettingsForWire(initialSettings);
@@ -5015,17 +4968,9 @@ export function App() {
   const isPrismTheme = resolvedTheme === "prism" || resolvedTheme === "prism-light";
 
   const browserOccluded =
+    appOverlayOpen ||
     !backendReady ||
     commandOpen ||
-    modelsOpen ||
-    historyOpen ||
-    harnessImportOpen ||
-    Boolean(summarySessionId) ||
-    Boolean(renameSession) ||
-    Boolean(branchSource || removingProject) ||
-    Boolean(svgDocument) ||
-    Boolean(artifactPreview) ||
-    titlebarPopoverOpen ||
     (ui3dMode && (!roomFocus || settledStation !== roomFocus || roomNavOpen));
 
   const browserPaneMounted = backendReady && (activePage === "browser" || browserDockOpen);
@@ -5057,6 +5002,7 @@ export function App() {
   }, [bridgeAvailable, browserPaneMounted]);
 
   return (
+    <ExternalDraftContext.Provider value={openExternalDraft}>
     <DesktopLaunchContext.Provider value={handleStartCliChat}>
     <ConnectedChatsProvider workers={v1CliWorkers} links={cliLinks} visible={backendReady && (activePage === "subwake" || isQuickView)}>
     <div className="cy-app-root" data-workspace-page={activePage} data-room-mode={ui3dMode || undefined}
@@ -5069,8 +5015,12 @@ export function App() {
         />
       ) : null}
       <TitleBar
+        workspaceHost={workspaceHost}
+        workspaceOpen={workspaceOpen}
+        onDismissWorkspace={workspaceOpen && !detailOpen ? toggleInspector : undefined}
         desktopPrompt={
           <DesktopConnectionPrompt
+            onManage={workspaceHost ? handleOpenCliSettings : undefined}
             active={backendReady && (activePage === "subwake" || activePage === "quick" || (ui3dMode && !roomFocus))}
             revision={desktopRevision}
             onChoose={(desktop) => {
@@ -5080,8 +5030,8 @@ export function App() {
           />
         }
         {...snowControls}
-        sidebarOpen={(isQuickView || activePage === "subwake") && visibleSidebar}
-        onToggleSidebar={handleToggleSidebar}
+        sidebarOpen={visibleSidebar}
+        onToggleSidebar={isQuickView || activePage === "subwake" ? handleToggleSidebar : undefined}
         onOpenCommandPalette={() => setCommandOpen(true)}
         onToggleBrowserDock={() => {
           if (activePage === "browser") {
@@ -5247,7 +5197,7 @@ export function App() {
                 onOpenSummary={handleOpenSummary}
                 cliWorkers={v1CliWorkers}
                 liveCliTurns={liveCliTurns}
-                onOpenCliWorkers={handleOpenCliSettings}
+                onOpenCliWorkers={newExternalDraft}
               />
             </ErrorBoundary>
 
@@ -5269,10 +5219,15 @@ export function App() {
             ) : null}
 
             <div className="cy-thread-stage">
+              {externalDraft ? (
+                <ExternalChatPage key={externalDraft.workerId} draft={externalDraft} projects={projects}
+                  onStart={handleStartCliChat} onBack={() => setActivePage(externalDraft.origin)} />
+              ) : <>
               <ErrorBoundary label="ChatWorkspace">
                 <ChatWorkspace
                   chatStyle={activePage === "subwake" || ui3dMode ? chatStyle : undefined}
                   historyRevision={activeChat?.history_revision ?? 0}
+                  supervisor={supervisor}
                   onBranch={canBranch && !isQuickView ? openBranch : undefined}
                   onHistoryChange={canEditHistory ? handleHistoryChange : undefined}
                   onRetryModel={retryModel}
@@ -5339,10 +5294,10 @@ export function App() {
                   onRetryMessage={async () => {
                     if (activeChat?.id) await loadChatDetails(activeChat.id);
                   }}
-                  hasOlderMessages={Boolean(activeChat?.id && hasOlderMessagesByChat[activeChat.id])}
+                  hasOlderMessages={Boolean(activeChat?.id && timelinesByChat[activeChat.id]?.hasOlder)}
                   loadingOlderMessages={Boolean(activeChat?.id && loadingOlderChatId === activeChat.id)}
                   onLoadOlderMessages={
-                    activeChat?.id ? () => void handleLoadOlderMessages(activeChat.id) : undefined
+                    activeChat?.id ? () => handleLoadOlderMessages(activeChat.id) : undefined
                   }
                   onReplyRequest={handleReplyRequest}
                   onChangeSettings={handleChangeSettings}
@@ -5377,6 +5332,7 @@ export function App() {
 
               <ErrorBoundary label="RightInspector">
                 <RightInspector
+                  toolsRef={setChatToolsHost}
                   mode={activeAsideMode}
                   onDetailVisible={setDetailVisible}
                   workerWorkspace={workerWorkspace}
@@ -5455,6 +5411,7 @@ export function App() {
                   onReviewGitChanges={handleReviewGitChanges}
                 />
               </ErrorBoundary>
+              </>}
             </div>
           </RoomStation>
 
@@ -5468,6 +5425,7 @@ export function App() {
             <RoomStation page="quick" selected={activePage === "quick"} className={cn("cy-quick-shell", !(isQuickView ? visibleSidebar : quickSidebarOpen) && "is-sidebar-closed")}>
               <ErrorBoundary label="QuickChatSidebar">
                 <QuickChatSidebar
+                  newChatButtonRef={quickNewChatButton}
                   onToggleSidebar={handleToggleSidebar}
                   draftButton={draftButton}
                   sessions={quickSessions}
@@ -5521,6 +5479,7 @@ export function App() {
                   <ChatWorkspace
                     chatStyle={quickPageVisible ? chatStyle : undefined}
                     historyRevision={activeChat?.history_revision ?? 0}
+                    supervisor={supervisor}
                     onBranch={canBranch && isQuickView ? openBranch : undefined}
                     onHistoryChange={canEditHistory ? handleHistoryChange : undefined}
                     onRetryModel={retryModel}
@@ -5592,11 +5551,11 @@ export function App() {
                     onRetryMessage={async () => {
                       if (activeChat?.id) await loadChatDetails(activeChat.id);
                     }}
-                    hasOlderMessages={Boolean(isQuickView && activeChat?.id && hasOlderMessagesByChat[activeChat.id])}
+                    hasOlderMessages={Boolean(isQuickView && activeChat?.id && timelinesByChat[activeChat.id]?.hasOlder)}
                     loadingOlderMessages={Boolean(isQuickView && activeChat?.id && loadingOlderChatId === activeChat.id)}
                     onLoadOlderMessages={
                       isQuickView && activeChat?.id
-                        ? () => void handleLoadOlderMessages(activeChat.id)
+                        ? () => handleLoadOlderMessages(activeChat.id)
                         : undefined
                     }
                     onReplyRequest={handleReplyRequest}
@@ -5607,6 +5566,7 @@ export function App() {
 
                 <ErrorBoundary label="QuickRightInspector">
                   <RightInspector
+                    toolsRef={setQuickToolsHost}
                     mode={quickAsideMode}
                     onDetailVisible={setQuickDetailVisible}
                     workerWorkspace={isQuickView ? workerWorkspace : null}
@@ -5838,6 +5798,8 @@ export function App() {
                     onOrchestrationSettingsSaved={applyOrchestrationSettings}
                     v1PromptInjectionSettings={v1PromptInjectionSettings}
                     onPromptInjectionSettingsSaved={applyPromptInjectionSettings}
+                    defaultModelId={v1DefaultModelId}
+                    onDefaultModelSaved={setV1DefaultModelId}
                     onModelPreferencesSaved={setV1ModelPreferences}
                     onV1Refresh={() => refreshV1Snapshot({ startStream: false })}
                     onOpenHarnessImport={(tab) => handleOpenHarnessImport(tab || "chats")}
@@ -5918,6 +5880,7 @@ export function App() {
       )}
 
       {/* Modals */}
+      {planWelcomeOpen && <ChatgptPlanWelcome onDismiss={dismissPlanWelcome} />}
       <SummaryModal
         models={nativeModelsList}
         session={summarySession}
@@ -6142,6 +6105,7 @@ export function App() {
     </div>
     </ConnectedChatsProvider>
     </DesktopLaunchContext.Provider>
+    </ExternalDraftContext.Provider>
   );
 }
 

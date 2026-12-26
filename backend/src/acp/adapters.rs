@@ -457,6 +457,53 @@ pub fn effective_protocol(kind: &str, protocol: &str) -> EffectiveProtocol {
     }
 }
 
+pub(super) fn supports_read_only(kind: &str, protocol: &str) -> bool {
+    effective_protocol(kind, protocol) == EffectiveProtocol::Cli
+        && catalog_entry(kind).is_some_and(|entry| entry.supports_read_only)
+}
+
+// Keep this list limited to invocation branches that actually pass the model.
+pub(super) fn supports_cli_model(kind: &str) -> bool {
+    matches!(
+        kind,
+        "claude" | "codex" | "gemini" | "antigravity" | "opencode" | "kilo"
+            | "qwen" | "cline" | "copilot" | "auggie" | "droid" | "pi" | "iflow"
+            | "crush" | "aider" | "vibe" | "kimi" | "goose" | "cursor" | "roocode"
+            | "openhands"
+    )
+}
+
+pub(super) fn check_cli_model(kind: &str, model: Option<&str>) -> Result<()> {
+    if model.is_some_and(|m| !m.trim().is_empty()) && !supports_cli_model(kind) {
+        return Err(Fault::invalid(format!(
+            "{kind} 适配器不支持指定模型，请清除模型设置并使用 CLI 默认值。"
+        )));
+    }
+    Ok(())
+}
+
+fn read_only_args_conflict(kind: &str, args: &[String]) -> bool {
+    args.iter().enumerate().any(|(index, arg)| {
+        let (flag, value) = match arg.split_once('=') {
+            Some((flag, value)) => (flag, Some(value)),
+            None => (arg.as_str(), args.get(index + 1).map(String::as_str)),
+        };
+        match (kind, flag) {
+            (_, "--dangerously-skip-permissions" | "--dangerously-bypass-approvals-and-sandbox"
+                | "--yolo" | "-y" | "--skip-permissions-unsafe" | "--auto-approve"
+                | "--autoEdit" | "--no-dry-run" | "--full-auto") => true,
+            ("claude", "--permission-mode") | ("antigravity", "--mode")
+            | ("gemini" | "qwen", "--approval-mode") => value != Some("plan"),
+            ("codex", "--sandbox" | "-s") => value != Some("read-only"),
+            ("codex", short) if short.starts_with("-s") => short != "-sread-only",
+            ("pi", "--tools") => value != Some("read"),
+            ("vibe", "--approval-policy") => value != Some("ask"),
+            ("droid", "--auto") => value != Some("low"),
+            _ => false,
+        }
+    })
+}
+
 /// Ordered directories searched when discovering installed coding CLIs on this machine.
 pub fn cli_search_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
@@ -792,6 +839,10 @@ pub fn build_cli_invocation(p: CliRunParams<'_>) -> Result<CliInvocation> {
         .unwrap_or_else(|| format!("{}-{}", p.kind, p.task_id));
 
     let model = p.model.map(str::trim).filter(|m| !m.is_empty());
+    check_cli_model(p.kind, model)?;
+    if p.read_only && read_only_args_conflict(p.kind, p.user_args) {
+        return Err(Fault::invalid("CLI 附加参数与只读模式冲突，请检查权限参数。"));
+    }
     let has_flag = |needle: &str| p.user_args.iter().any(|a| a == needle);
 
     match p.kind {
@@ -824,6 +875,10 @@ pub fn build_cli_invocation(p: CliRunParams<'_>) -> Result<CliInvocation> {
         }
         "codex" => {
             args.push("exec".into());
+            if p.read_only {
+                // --sandbox belongs to exec, including when followed by resume.
+                args.extend(["-s".into(), "read-only".into()]);
+            }
             if let Some(sid) = p.existing_session_id {
                 args.push("resume".into());
                 args.push(sid.into());
@@ -834,15 +889,12 @@ pub fn build_cli_invocation(p: CliRunParams<'_>) -> Result<CliInvocation> {
                 args.push("-m".into());
                 args.push(m.into());
             }
-            if p.existing_session_id.is_none()
+            if !p.read_only && p.existing_session_id.is_none()
                 && !has_flag("--sandbox")
                 && !has_flag("-s")
                 && !has_flag("--dangerously-bypass-approvals-and-sandbox")
             {
-                if p.read_only {
-                    args.push("-s".into());
-                    args.push("read-only".into());
-                } else if p.full_access {
+                if p.full_access {
                     args.push("--dangerously-bypass-approvals-and-sandbox".into());
                 } else {
                     args.push("-s".into());
@@ -1543,6 +1595,33 @@ mod tests {
             ("agy".to_owned(), vec!["acp".to_owned()])
         );
         assert_eq!(effective_protocol("custom", "cli"), EffectiveProtocol::Cli);
+    }
+
+    #[test]
+    fn amp_never_silently_discards_a_model() {
+        let params = |model| CliRunParams {
+            kind: "amp", command: "offline", user_args: &[], model,
+            cwd: Path::new("."), task_id: "fixture", prompt: "test",
+            existing_session_id: Some("session"), read_only: false, full_access: false,
+        };
+        assert!(build_cli_invocation(params(Some("selected"))).is_err());
+        let invocation = build_cli_invocation(params(None)).unwrap();
+        assert_eq!(&invocation.args[0..3], &["threads", "continue", "session"]);
+        assert_eq!(invocation.stdin_prompt.as_deref(), Some("test"));
+    }
+
+    #[test]
+    fn read_only_codex_resume_keeps_exec_sandbox() {
+        let invocation = build_cli_invocation(CliRunParams {
+            kind: "codex", command: "offline", user_args: &[], model: None,
+            cwd: Path::new("."), task_id: "fixture", prompt: "test",
+            existing_session_id: Some("session"), read_only: true, full_access: true,
+        }).unwrap();
+        assert_eq!(&invocation.args[0..5], &["exec", "-s", "read-only", "resume", "session"]);
+        assert!(read_only_args_conflict("codex", &["--sandbox=workspace-write".into()]));
+        assert!(read_only_args_conflict("claude", &["--dangerously-skip-permissions".into()]));
+        assert!(read_only_args_conflict("gemini", &["--approval-mode".into(), "yolo".into()]));
+        assert!(!read_only_args_conflict("claude", &["--permission-mode".into(), "plan".into()]));
     }
 
     #[test]

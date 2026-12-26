@@ -147,9 +147,14 @@ export function desktopTextValid(text: string) {
 }
 
 export function requiresReadOnly(settings?: V1ChatSettings | null) {
-  return settings?.collaboration_mode === "plan"
-    || settings?.sandbox_mode === "read_only"
+  return settings?.collaboration_mode?.trim().toLowerCase() === "plan"
+    || settings?.sandbox_mode?.trim().toLowerCase() === "read_only"
     || settings?.permission_ceiling?.write === "deny";
+}
+
+export function supportsWorkerPlan(worker?: V1AcpWorker | null) {
+  return !!worker?.enabled && worker.read_only_supported === true
+    && (worker.protocol === "cli" || (worker.protocol === "auto" && worker.kind !== "custom"));
 }
 
 export function desktopPeers(

@@ -78,6 +78,27 @@ try {
         Assert-Identity $link.WorkingDirectory $install 'Working directory'
     }
     $user = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($regPath)
+    $runPath = $program.GetField('RunRegKey', $flags).GetValue($null)
+    $run = $user.CreateSubKey($runPath)
+    try {
+        $otherLauncher = '"' + $root + '\Other\Subwake.exe"'
+        $run.SetValue('Subwake',$otherLauncher)
+        $apply = $engine.GetMethod('ApplyStartupPreference',$flags)
+        $options.LaunchAtStartup = $false
+        $apply.Invoke($null,[object[]]@($options,$install,$user))
+        Assert-Identity $run.GetValue('Subwake') $otherLauncher 'Unrelated startup remains'
+        $options.LaunchAtStartup = $true
+        $apply.Invoke($null,[object[]]@($options,$install,$user))
+        Assert-Identity $run.GetValue('Subwake') $otherLauncher 'Implicit upgrade retains other registration'
+        $options.StartupExplicit = $true
+        $apply.Invoke($null,[object[]]@($options,$install,$user))
+        Assert-Identity $run.GetValue('Subwake') ('"'+$launcher+'"') 'Explicit opt in'
+        $options.LaunchAtStartup = $false
+        $apply.Invoke($null,[object[]]@($options,$install,$user))
+        if ($null -ne $run.GetValue('Subwake')) { throw 'Own startup is still enabled' }
+    } finally { $run.Dispose() }
+    Write-Output 'PASS startup selection only modifies the chosen installation'
+
     $keyName = $program.GetField('UninstallRegKey', $flags).GetValue($null)
     $engine.GetMethod('RegisterWindowsUninstaller', $flags).Invoke($null, [object[]]@($user,$install,'QA',$size))
     $registration = $user.OpenSubKey($keyName)
@@ -103,6 +124,37 @@ try {
         [object[]]@($other,"$env:WINDIR\System32\notepad.exe",$env:WINDIR,$null,'Other'))
     $remover = [Reflection.Assembly]::Load([IO.File]::ReadAllBytes($uninstall))
     $files = $remover.GetType('SubwakeUninstallFiles',$true)
+    $removeData = $files.GetMethod('RemoveData',$flags)
+    $prepare = $files.GetMethod('PrepareDataDirectory',$flags)
+    foreach ($owned in @($true,$false)) {
+        [string]$data = Join-Path $root "data-$owned"
+        if (!$owned) { [void][IO.Directory]::CreateDirectory($data) }
+        $prepare.Invoke($null,[object[]]@($data))
+        $snapshots = Join-Path $data 'snapshots'
+        $logDir = Join-Path $data ('tool_outputs\' + [Guid]::NewGuid().ToString('N'))
+        [void][IO.Directory]::CreateDirectory($snapshots)
+        [void][IO.Directory]::CreateDirectory($logDir)
+        $contents = [Text.Encoding]::UTF8.GetBytes('synthetic snapshot')
+        $hash = [Security.Cryptography.SHA256]::Create()
+        try { $id = [BitConverter]::ToString($hash.ComputeHash($contents)).Replace('-','').ToLowerInvariant() }
+        finally { $hash.Dispose() }
+        $blob = Join-Path $snapshots $id
+        $log = Join-Path $logDir ([Guid]::NewGuid().ToString('N') + '.log')
+        $terminal = Join-Path $logDir ('term-' + [Guid]::NewGuid().ToString('N') + '.log')
+        $different = Join-Path $snapshots ('f' * 64)
+        $personal = Join-Path $logDir 'personal.log'
+        foreach ($entry in @($blob,$log,$terminal,$different,$personal)) { [IO.File]::WriteAllBytes($entry,$contents) }
+        $retained = $removeData.Invoke($null,[object[]]@($data,$install))
+        Assert-Identity $retained $true 'Report retained files'
+        foreach ($entry in @($blob,$log,$terminal)) {
+            Assert-Identity ([IO.File]::Exists($entry)) (!$owned) 'Only remove owned history files'
+        }
+        foreach ($entry in @($different,$personal)) {
+            Assert-Identity ([IO.File]::Exists($entry)) $true 'Keep user files'
+        }
+    }
+    Write-Output 'PASS owned snapshots and tool logs, unknown files and mixed directories'
+
     $manifest = $files.GetMethod('Manifest',$flags).Invoke($null,$null)
     $files.GetMethod('RemovePayload',$flags).Invoke($null,[object[]]@($install,"$root\data",$manifest))
     $remover.GetType('SubwakeUninstallerProgram',$true).GetMethod('RemoveShortcutsAndRegistry',$flags).Invoke(

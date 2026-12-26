@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n";
 import {
   type Commitment, type ReminderAction, type ReminderDelivery, type ReminderQuote,
-  asLocalDateTime, parseReminderTime, reminderActionBody, reminderApi, reminderPreset,
+  asLocalDateTime, parseReminderTime, reminderActionBody, reminderApi, reminderPresetAt, reminderTimeChoices,
   isReminder, reminderError, reminderQuote, unreadDelivery,
 } from "../lib/commitments";
 import { useDeliveryFocus, type ReminderOverview } from "./useReminders";
@@ -115,7 +115,9 @@ function LocalReminderCard({ controls, initial, delivery, inline = false }: Card
   const loaded = current && current.change_seq >= initial.change_seq ? current : initial;
   const item = updated && updated.change_seq >= loaded.change_seq ? updated : loaded;
   const [editing, setEditing] = useState<{ kind: "time" | "stop"; item: Commitment } | null>(null);
-  const [date, setDate] = useState("");
+  const [date, setDate] = useState<string | number>("");
+  const localDate = typeof date === "number" ? asLocalDateTime(date) : date;
+  const times = editing?.kind === "time" ? reminderTimeChoices(localDate) : [];
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const pending = useRef<ReturnType<typeof reminderActionBody> | null>(null);
@@ -215,14 +217,26 @@ function LocalReminderCard({ controls, initial, delivery, inline = false }: Card
           ? <p>{display("停止这条提醒？项目中的工作会继续。", "Stop this reminder? Project work will continue.")}</p>
           : <>
             <label>{display("新的本机时间", "New local time")}
-              <input type="datetime-local" value={date} required disabled={busy || !!obsoleteEdit}
-                onChange={event => { setDate(event.currentTarget.value); setError(""); }} />
+              <input type="datetime-local" value={localDate} required disabled={busy || !!obsoleteEdit}
+                onChange={event => {
+                  const value = event.currentTarget.value;
+                  setDate(parseReminderTime(value, Date.now()) ?? value);
+                  setError("");
+                }} />
             </label>
+            {times.length > 1 && <label>{display("此时间出现两次，请核对时区偏移", "This time occurs twice. Check the UTC offset.")}
+              <select value={typeof date === "number" ? date : times[0]} disabled={busy || !!obsoleteEdit}
+                onChange={event => { setDate(Number(event.currentTarget.value)); setError(""); }}>
+                {times.map(at => <option key={at} value={at} disabled={parseReminderTime(at, Date.now()) == null}>
+                  {new Date(at).toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit", timeZoneName: "shortOffset" })}
+                </option>)}
+              </select>
+            </label>}
             <div className="cy-work-actions">
               {([10, 60, "tomorrow"] as const).map(when => (
                 <button key={when} type="button" className="cy-btn cy-btn-sm cy-btn-ghost"
                   disabled={busy || !!obsoleteEdit}
-                  onClick={() => { setDate(reminderPreset(Date.now(), when)); setError(""); }}>
+                  onClick={() => { setDate(reminderPresetAt(Date.now(), when)); setError(""); }}>
                   {when === "tomorrow" ? display("明早 9 点", "Tomorrow 9 AM")
                     : when === 10 ? display("10 分钟后", "In 10 min") : display("1 小时后", "In 1 hour")}
                 </button>
@@ -244,7 +258,7 @@ function LocalReminderCard({ controls, initial, delivery, inline = false }: Card
         {more && !controls.followupsReadonly && <button type="button" className="cy-btn cy-btn-sm" disabled={busy} onClick={() => {
           cancel();
           setEditing({ kind: "time", item });
-          setDate(asLocalDateTime(Math.max(item.due_at, Date.now() + 30 * 60_000)));
+          setDate(Math.ceil(Math.max(item.due_at, Date.now() + 30 * 60_000) / 60_000) * 60_000);
         }}>{posted ? display("再提醒", "Remind again") : display("改期", "Reschedule")}</button>}
         {more && <button type="button" className="cy-btn cy-btn-sm" disabled={busy}
           onClick={() => void perform(item.muted ? "unmute" : "mute")}>

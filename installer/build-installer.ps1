@@ -108,9 +108,10 @@ if (-not $SkipFrontendBuild -and -not $FrontendDist) {
     if ($LASTEXITCODE -ne 0) { throw 'Frontend Vite build failed.' }
 }
 $distDir = if ($FrontendDist) { (Resolve-Path -LiteralPath $FrontendDist).Path } else { Join-Path $electronAppDir 'dist' }
-$distIndex = Join-Path $distDir 'index.html'
-if (-not (Test-Path $distIndex)) {
-    throw "Missing built frontend: $distIndex"
+foreach ($artifact in 'index.html', 'configToml.mjs', 'confbox-LICENSE.txt') {
+    if (-not (Test-Path -LiteralPath (Join-Path $distDir $artifact) -PathType Leaf)) {
+        throw "Missing frontend artifact $artifact in $distDir. Rebuild the frontend before packaging."
+    }
 }
 
 Write-Host '[2/6] Checking release Rust backend binary...' -ForegroundColor Cyan
@@ -194,6 +195,13 @@ $package | Add-Member -NotePropertyName productName -NotePropertyValue 'Subwake'
 [IO.File]::WriteAllText((Join-Path $resourcesAppDir 'package.json'), ($package | ConvertTo-Json -Depth 20))
 Copy-Item -Path (Join-Path $electronAppDir 'electron') -Destination (Join-Path $resourcesAppDir 'electron') -Recurse -Force
 Copy-Item -LiteralPath $distDir -Destination (Join-Path $resourcesAppDir 'dist') -Recurse -Force
+# Check the exact module loaded by the packaged main process, without dev dependencies.
+@'
+import { pathToFileURL } from 'node:url';
+const { parseConfigToml } = await import(pathToFileURL(process.argv[2]).href);
+if (parseConfigToml('probe = true').probe !== true) throw new Error('TOML parser smoke test failed');
+'@ | & node --input-type=module - (Join-Path $resourcesAppDir 'dist\configToml.mjs')
+if ($LASTEXITCODE -ne 0) { throw 'The bundled config.toml parser failed to load or parse the probe.' }
 $feedConfig = @{ repository = $UpdateRepository; publicKeyPem = $updatePublicKeyPem } | ConvertTo-Json -Compress
 [IO.File]::WriteAllText((Join-Path $resourcesAppDir 'update-feed.json'), $feedConfig)
 

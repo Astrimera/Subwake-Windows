@@ -57,7 +57,17 @@ impl Backend {
         extra_env: &[(&str, &str)],
         workers: usize,
     ) -> Result<Self> {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_subwake-backend"));
+        Self::start_binary(Path::new(env!("CARGO_BIN_EXE_subwake-backend")), root, excluded_home, extra_env, workers).await
+    }
+
+    pub async fn start_binary(
+        exe: &Path,
+        root: &Path,
+        excluded_home: &Path,
+        extra_env: &[(&str, &str)],
+        workers: usize,
+    ) -> Result<Self> {
+        let mut cmd = Command::new(exe);
         cmd.env_clear()
             .kill_on_drop(true)
             .env("CODEX_HOME", excluded_home)

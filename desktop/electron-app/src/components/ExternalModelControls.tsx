@@ -36,6 +36,10 @@ export function ExternalModelControls({ workerId, worker, chatId, settings, disa
       setStatus("loading");
       void workApi.externalModels(workerId, controller.signal).then(result => {
         if (controller.signal.aborted) return;
+        if (!Array.isArray(result?.items)) {
+          setStatus("failed");
+          return;
+        }
         setCatalog(result);
         setStatus("ready");
       }).catch(() => {

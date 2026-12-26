@@ -24,6 +24,10 @@ const message = (error: unknown) => (error instanceof Error ? error.message : St
 
 function failureMessage(code: string, zh: boolean) {
   switch (code) {
+    case "group_queue_full":
+      return zh
+        ? "群队列已满，已保留原消息，空闲后将自动重试。"
+        : "Group queue full. The message will be retried automatically when space is available.";
     case "timeout":
       return zh ? "本轮处理超时。" : "Turn timed out.";
     case "model_config":
@@ -127,7 +131,7 @@ function History({ id, active, zh }: { id: string; active: boolean; zh: boolean 
                     : undefined
               }
             >
-              {states[t.state]}
+              {t.error === "group_queue_full" ? (zh ? "等待重试" : "Retry pending") : states[t.state]}
             </span>
           </header>
           <p>{t.text}</p>

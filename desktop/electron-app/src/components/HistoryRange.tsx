@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useI18n } from "../i18n";
 import { desktopBridge } from "../lib/ipc";
+import { activeModal } from "../lib/dialogFocus";
 import { v1Api } from "../lib/v1Client";
 import { blockSpan, messagePoint, pickEndpoint, positionInRange, selectedRange,
   type HistoryChange, type HistorySelection, type HistorySpan } from "../lib/historyRange";
@@ -51,7 +52,10 @@ export function useHistoryRange({ chatId, historyRevision, onChange, blocked, es
     setNotice(null);
     setBusy(false);
     setStatus(null);
-    return () => { current.current++; };
+    return () => {
+      current.current++;
+      statusRequest.current++;
+    };
   }, [chatId, cancel]);
 
   const reload = useCallback(async () => {
@@ -59,9 +63,11 @@ export function useHistoryRange({ chatId, historyRevision, onChange, blocked, es
     const seq = ++statusRequest.current;
     try {
       const result = await v1Api.historyStatus(chatId);
-      if (seq !== statusRequest.current || result.chat_id !== chatId) return;
+      if (seq !== statusRequest.current || result.chat_id !== chatId || result.history_revision < historyRevision) return;
       setStatus(result);
-      if (result.history_revision > historyRevision) onChange(chatId, result.history_revision);
+      // The sidebar can already show this revision while the loaded pages
+      // still predate the edit. The cache deduplicates equal revisions.
+      if (result.history_revision > 0) onChange(chatId, result.history_revision);
     } catch {
       // Keep reading and submitting possible during a temporary disconnect.
       // An attempted edit will recheck the revision and report any failure.
@@ -91,7 +97,7 @@ export function useHistoryRange({ chatId, historyRevision, onChange, blocked, es
     if (!active || !escapeEnabled || busy) return;
     const onKey = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
-      if (document.querySelector('[aria-modal="true"]')) return;
+      if (activeModal()) return;
       event.preventDefault();
       if (preview) setPreview(null);
       else cancel();

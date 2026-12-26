@@ -1,4 +1,4 @@
-use super::windows;
+use super::{Dispatch, windows};
 use ::windows::{
     Win32::{
         System::Com::CoTaskMemFree,
@@ -96,7 +96,7 @@ fn installed() -> Result<BTreeMap<String, App>> {
     Ok(apps)
 }
 
-pub(super) fn launch(app: &str, background: bool) -> Result<()> {
+pub(super) fn launch(app: &str, background: bool, dispatch: &Dispatch<'_>) -> Result<()> {
     ensure!(
         !app.contains('\0') && app.len() <= 3072,
         "invalid application identifier"
@@ -118,6 +118,7 @@ pub(super) fn launch(app: &str, background: bool) -> Result<()> {
     } else {
         SW_SHOWNORMAL
     };
+    dispatch.check()?;
     let status = unsafe {
         ShellExecuteW(
             None,

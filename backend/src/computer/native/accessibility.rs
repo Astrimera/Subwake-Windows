@@ -1,6 +1,6 @@
 #![allow(non_upper_case_globals)]
 
-use super::{input, windows::Window};
+use super::{Dispatch, input, windows::Window};
 use ::windows::{
     Win32::{
         Foundation::{HWND, POINT},
@@ -733,26 +733,29 @@ pub(super) fn native_hwnd(element: &IUIAutomationElement) -> Option<HWND> {
     }
 }
 
-pub(super) fn invoke(element: &IUIAutomationElement) -> Result<bool> {
+pub(super) fn invoke(element: &IUIAutomationElement, dispatch: &Dispatch<'_>) -> Result<bool> {
     let Ok(pattern) =
         (unsafe { element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) })
     else {
         return Ok(false);
     };
     unsafe {
+        dispatch.check()?;
         pattern.Invoke()?;
     }
     Ok(true)
 }
 
-pub(super) fn scroll_into_view(element: &IUIAutomationElement) {
+pub(super) fn scroll_into_view(element: &IUIAutomationElement, dispatch: &Dispatch<'_>) -> Result<()> {
     unsafe {
         if let Ok(scroll_item) = element
             .GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId)
         {
+            dispatch.check()?;
             let _ = scroll_item.ScrollIntoView();
         }
     }
+    Ok(())
 }
 
 pub(super) fn is_offscreen(element: &IUIAutomationElement) -> bool {
@@ -781,24 +784,27 @@ pub(super) fn clickable_point(element: &IUIAutomationElement) -> Option<(i32, i3
 /// Tier-1 universal zero-focus element activation.
 /// Tries direct UIA & LegacyIAccessible patterns without activating the window or moving the mouse.
 /// Returns `Ok(Some(method_name))` if handled silently, or `Ok(None)` to fall through to Tier-2 messages.
-pub(super) fn try_direct_click(element: &IUIAutomationElement) -> Result<Option<&'static str>> {
-    scroll_into_view(element);
+pub(super) fn try_direct_click(element: &IUIAutomationElement, dispatch: &Dispatch<'_>) -> Result<Option<&'static str>> {
+    scroll_into_view(element, dispatch)?;
     unsafe {
         if let Ok(pattern) =
             element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
         {
+            dispatch.check()?;
             pattern.Invoke()?;
             return Ok(Some("uia_invoke"));
         }
         if let Ok(pattern) =
             element.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
         {
+            dispatch.check()?;
             pattern.Toggle()?;
             return Ok(Some("uia_toggle"));
         }
         if let Ok(pattern) = element
             .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
         {
+            dispatch.check()?;
             pattern.Select()?;
             return Ok(Some("uia_select"));
         }
@@ -806,6 +812,7 @@ pub(super) fn try_direct_click(element: &IUIAutomationElement) -> Result<Option<
             .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
         {
             let state = pattern.CurrentExpandCollapseState()?;
+            dispatch.check()?;
             if state == ExpandCollapseState_Expanded {
                 pattern.Collapse()?;
             } else {
@@ -822,6 +829,7 @@ pub(super) fn try_direct_click(element: &IUIAutomationElement) -> Result<Option<
                 .ok()
                 .is_some_and(|act| !act.to_string().trim().is_empty())
         {
+            dispatch.check()?;
             legacy.DoDefaultAction()?;
             return Ok(Some("uia_legacy_default_action"));
         }
@@ -840,7 +848,7 @@ pub(super) fn bounding_rect(element: &IUIAutomationElement) -> Option<(i32, i32,
     }
 }
 
-pub(super) fn set_value(element: &IUIAutomationElement, value: &str) -> Result<&'static str> {
+pub(super) fn set_value(element: &IUIAutomationElement, value: &str, dispatch: &Dispatch<'_>) -> Result<&'static str> {
     ensure!(
         value.len() <= 16 * 1024 && !value.contains('\0'),
         "invalid control value"
@@ -849,6 +857,7 @@ pub(super) fn set_value(element: &IUIAutomationElement, value: &str) -> Result<&
         if let Ok(edit) =
             element.GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
         {
+            dispatch.check()?;
             edit.SetValue(&BSTR::from(value))?;
             return Ok("uia_value");
         }
@@ -859,6 +868,7 @@ pub(super) fn set_value(element: &IUIAutomationElement, value: &str) -> Result<&
                 .parse::<f64>()
                 .context("this control requires a number")?;
             ensure!(number.is_finite(), "this control requires a finite number");
+            dispatch.check()?;
             range.SetValue(number)?;
             return Ok("uia_range_value");
         }
@@ -867,6 +877,7 @@ pub(super) fn set_value(element: &IUIAutomationElement, value: &str) -> Result<&
                 UIA_LegacyIAccessiblePatternId,
             )
         {
+            dispatch.check()?;
             legacy.SetValue(&BSTR::from(value))?;
             return Ok("uia_legacy_value");
         }
@@ -879,6 +890,7 @@ pub(super) fn action(
     element: &IUIAutomationElement,
     name: &str,
     allow_activate: bool,
+    dispatch: &Dispatch<'_>,
 ) -> Result<&'static str> {
     let direction = name.trim().to_ascii_lowercase();
     unsafe {
@@ -888,7 +900,8 @@ pub(super) fn action(
                     allow_activate,
                     "background mode does not call UIA SetFocus because it steals foreground focus; use session=\"foreground\" if focus activation is required"
                 );
-                input::activate(window)?;
+                input::activate(window, dispatch)?;
+                dispatch.check()?;
                 element.SetFocus()?;
                 Ok("foreground_focus")
             }
@@ -897,31 +910,32 @@ pub(super) fn action(
                     allow_activate,
                     "background mode does not raise windows to foreground; use foreground session if needed"
                 );
-                input::activate(window)?;
+                input::activate(window, dispatch)?;
                 Ok("foreground_raise")
             }
             "invoke" => {
-                ensure!(invoke(element)?, "element has no Invoke action");
+                ensure!(invoke(element, dispatch)?, "element has no Invoke action");
                 Ok("uia_invoke")
             }
             "defaultaction" | "default action" => {
-                element
-                    .GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
-                        UIA_LegacyIAccessiblePatternId,
-                    )?
-                    .DoDefaultAction()?;
+                let pattern = element.GetCurrentPatternAs::<IUIAutomationLegacyIAccessiblePattern>(
+                    UIA_LegacyIAccessiblePatternId,
+                )?;
+                dispatch.check()?;
+                pattern.DoDefaultAction()?;
                 Ok("uia_legacy_default_action")
             }
             "toggle" => {
-                element
-                    .GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)?
-                    .Toggle()?;
+                let pattern = element.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)?;
+                dispatch.check()?;
+                pattern.Toggle()?;
                 Ok("uia_toggle")
             }
             "expand" | "collapse" => {
                 let pattern = element.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
                     UIA_ExpandCollapsePatternId,
                 )?;
+                dispatch.check()?;
                 if direction == "expand" {
                     pattern.Expand()?;
                 } else {
@@ -933,6 +947,7 @@ pub(super) fn action(
                 let pattern = element.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(
                     UIA_SelectionItemPatternId,
                 )?;
+                dispatch.check()?;
                 match direction.as_str() {
                     "select" => pattern.Select()?,
                     "add to selection" => pattern.AddToSelection()?,
@@ -952,6 +967,7 @@ pub(super) fn action(
                     "scroll up" => (none, decrement),
                     _ => (none, increment),
                 };
+                dispatch.check()?;
                 pattern.Scroll(x, y)?;
                 Ok("uia_scroll")
             }
@@ -965,6 +981,7 @@ pub(super) fn action(
                         "maximize" => WindowVisualState_Maximized,
                         _ => WindowVisualState_Normal,
                     };
+                    dispatch.check()?;
                     pattern.SetWindowVisualState(state)?;
                     Ok("uia_window_state")
                 } else {
@@ -977,6 +994,7 @@ pub(super) fn action(
                         None,
                         None,
                         allow_activate,
+                        dispatch,
                     )
                 }
             }

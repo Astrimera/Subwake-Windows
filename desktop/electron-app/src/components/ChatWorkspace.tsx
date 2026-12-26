@@ -1,6 +1,7 @@
 import { chatMatchRange } from "../lib/chatSearch";
+import { activeModal } from "../lib/dialogFocus";
 import { useChatSearch } from "./useChatSearch";
-import { createTailFollower, switchChatStyle } from "../lib/chatMotion";
+import { captureHistoryAnchor, chatReplySignature, createTailFollower, switchChatStyle } from "../lib/chatMotion";
 import type { ChatStyle } from "../lib/appearanceSettings";
 import { useSmoothPresence } from "../lib/useRoomDisclosure";
 import type { ChatModelDefault, ComposerModel } from "../lib/modelSelection";
@@ -139,6 +140,7 @@ export interface ChatWorkspaceProps {
   onHistoryChange?: HistoryChange;
   onRetryModel?: (run: V1Run, failureSeq: number, modelId: string, effort: string) => Promise<void>;
   historyRevision?: number;
+  supervisor: boolean;
   onUnarchive?: (id: string) => Promise<void>;
   state: CoordinatorState | null;
   session: SessionSummary | null;
@@ -171,7 +173,7 @@ export interface ChatWorkspaceProps {
   onRetryMessage: (sessionId: string, messageId: string) => Promise<void>;
   hasOlderMessages?: boolean;
   loadingOlderMessages?: boolean;
-  onLoadOlderMessages?: () => Promise<void> | void;
+  onLoadOlderMessages?: () => Promise<void>;
   onReplyRequest: (body: Record<string, unknown>) => Promise<void>;
   onChangeSettings: (patch: Record<string, unknown>) => Promise<void>;
   activeRun?: V1Run | null;
@@ -425,6 +427,7 @@ export function ChatWorkspace({
   onHistoryChange,
   onRetryModel,
   historyRevision = 0,
+  supervisor,
   onUnarchive,
   state,
   session,
@@ -923,6 +926,7 @@ export function ChatWorkspace({
   const isEmptyView =
     isDraftingNew ||
     (conversationBlocks.length === 0 &&
+      !hasOlderMessages &&
       pendingRequests.length === 0 &&
       failedInboxItems.length === 0 &&
       !showRecoveryCard &&
@@ -967,7 +971,7 @@ export function ChatWorkspace({
         (event.ctrlKey || event.metaKey) &&
         !event.altKey &&
         !event.shiftKey &&
-        event.key.toLowerCase() === "f"
+        event.key.toLowerCase() === "f" && !activeModal()
       ) {
         event.preventDefault();
         event.stopPropagation();
@@ -975,7 +979,7 @@ export function ChatWorkspace({
         return;
       }
 
-      if (event.key === "Escape" && searchOpen) {
+      if (event.key === "Escape" && searchOpen && !activeModal()) {
         event.preventDefault();
         closeSearchBar();
       }
@@ -1000,7 +1004,7 @@ export function ChatWorkspace({
     displayedBlocks, excerpt, loading: searchLoading, error: searchError, retry: retrySearch,
     leaveExcerpt, locating, unavailable, paging } = useChatSearch(
     isDraftingNew ? null : selectedSessionId, searchOpen && !interruptedSearch ? trimmedSearch : "", searchIndex,
-    state?.messages, conversationBlocks, hierarchyNav?.role === "coordinator" || hierarchyNav?.role === "manager",
+    state?.messages, conversationBlocks, supervisor,
     messageJump, historyRevision
   );
 
@@ -1175,19 +1179,15 @@ export function ChatWorkspace({
 
 
   // Stick to bottom as messages stream or arrive, and flag new replies when scrolled up
-  const lastMsg = state?.messages?.[state.messages.length - 1];
-  const lastMsgStableId =
-    lastMsg?.stable_key ||
-    (lastMsg?.role === "user" && lastMsg.request_id
-      ? `user-req:${lastMsg.request_id}`
-      : lastMsg?.id || "");
-  const replySignature = `${state?.messages?.length || 0}:${lastMsgStableId}:${lastMsg?.text?.length || 0}`;
-  const lastSessionForNewRef = useRef<string | null>(selectedSessionId);
+  const lastMsg = state?.messages?.at(-1);
+  const replySignature = chatReplySignature(state?.messages);
+  const replySource = `${streamKey}:${historyRevision}`;
+  const lastSessionForNewRef = useRef(replySource);
   const prevReplySigRef = useRef<string>(replySignature);
 
   useEffect(() => {
-    if (lastSessionForNewRef.current !== selectedSessionId || isDraftingNew) {
-      lastSessionForNewRef.current = selectedSessionId;
+    if (lastSessionForNewRef.current !== replySource || isDraftingNew) {
+      lastSessionForNewRef.current = replySource;
       prevReplySigRef.current = replySignature;
       setHasNewBelow(false);
       return;
@@ -1195,12 +1195,12 @@ export function ChatWorkspace({
     if (prevReplySigRef.current !== replySignature) {
       const prevSig = prevReplySigRef.current;
       prevReplySigRef.current = replySignature;
-      if (prevSig !== "0::0" && !stickToBottomRef.current) {
+      if (prevSig && replySignature && !stickToBottomRef.current) {
         setHasNewBelow(true);
         setShowScrollBtn(true);
       }
     }
-  }, [isDraftingNew, replySignature, selectedSessionId]);
+  }, [isDraftingNew, replySignature, replySource]);
 
   // React, Markdown, attachments and composer resizing can all move the bottom.
   // Observe actual geometry, not every text delta. The first page always snaps.
@@ -1251,7 +1251,6 @@ export function ChatWorkspace({
       const effort = option?.efforts.includes(selectedEffort) ? selectedEffort : "";
       const tier = v1ChatSettings?.service_tier ?? permissions.serviceTier ?? null;
       const serviceTier = option?.isChatgpt && tier && (
-        !option.serviceTiers.length ||
         option.serviceTiers.some((item) => item.id.toLowerCase() === tier.toLowerCase())
       ) ? tier : null;
 
@@ -1444,24 +1443,29 @@ export function ChatWorkspace({
     ]
   );
 
+  // Resolve after the page's React commit, including locally expanded search
+  // excerpts. A request for a previous session must never scroll the new one.
+  const historyAnchor = useRef<(() => void) | null>(null);
+  const [olderCommit, setOlderCommit] = useState(0);
+  useLayoutEffect(() => () => { historyAnchor.current = null; }, [streamKey, historyRevision]);
+  useLayoutEffect(() => {
+    if (!stickToBottomRef.current) historyAnchor.current?.();
+    historyAnchor.current = null;
+  }, [olderCommit]);
   const handleLoadOlderClick = useCallback(async () => {
-    if ((!onLoadOlderMessages && !excerpt) || loadingOlderMessages) return;
     const el = scrollRef.current;
-    const prevHeight = el?.scrollHeight ?? 0;
-    const prevTop = el?.scrollTop ?? 0;
+    if (!el || historyAnchor.current || (!onLoadOlderMessages && !excerpt) || loadingOlderMessages || paging) return;
+    const restore = captureHistoryAnchor(el);
+    historyAnchor.current = restore;
     cancelAutoScrollGuard();
     setFollowing(false);
-    if (excerpt) await excerpt.earlier();
-    else await onLoadOlderMessages?.();
-    window.requestAnimationFrame(() => {
-      const node = scrollRef.current;
-      if (!node || prevHeight <= 0) return;
-      const delta = node.scrollHeight - prevHeight;
-      if (delta > 0) {
-        node.scrollTop = prevTop + delta;
-      }
-    });
-  }, [cancelAutoScrollGuard, loadingOlderMessages, onLoadOlderMessages, excerpt, setFollowing]);
+    try {
+      if (excerpt) await excerpt.earlier();
+      else await onLoadOlderMessages?.();
+    } finally {
+      if (historyAnchor.current === restore) setOlderCommit(n => n + 1);
+    }
+  }, [cancelAutoScrollGuard, loadingOlderMessages, onLoadOlderMessages, excerpt, paging, setFollowing]);
 
   const handleOpenLightbox = useCallback((img: LightboxImage) => {
     setLightboxZoomed(false);
@@ -1544,7 +1548,7 @@ export function ChatWorkspace({
   }, [isDraftingNew, newTarget, session?.cwd, workspacePath]);
 
   const exportRequest = useRef<AbortController | null>(null);
-  useEffect(() => () => { exportRequest.current?.abort(); }, [session?.id, historyRevision]);
+  useLayoutEffect(() => () => { exportRequest.current?.abort(); }, [session?.id, historyRevision, supervisor]);
   const handleExportMarkdown = useCallback(async () => {
     if (exporting || !session?.id) return;
     const controller = new AbortController();
@@ -1567,7 +1571,7 @@ export function ChatWorkspace({
 
       const history = await loadChatExport(session.id, controller.signal);
       if (controller.signal.aborted) return;
-      const blocks = groupConversationMessages(buildV1ConversationMessages(history));
+      const blocks = groupConversationMessages(buildV1ConversationMessages({ ...history, supervisor }));
       for (const block of blocks) {
         if (block.kind !== "message") continue;
         const msg = block.message;
@@ -1613,6 +1617,7 @@ export function ChatWorkspace({
     session?.id,
     effectiveWorkspacePath,
     exporting,
+    supervisor,
     headerTitle,
     locale,
     onToast,
@@ -1759,7 +1764,7 @@ export function ChatWorkspace({
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.defaultPrevented) return;
       if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && e.key === "ArrowLeft") {
-        if (document.querySelector('[role="dialog"][aria-modal="true"]')) return;
+        if (activeModal()) return;
         e.preventDefault();
         onBack();
       }

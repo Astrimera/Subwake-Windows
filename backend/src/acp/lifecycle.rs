@@ -278,6 +278,19 @@ impl Store {
         let mut existing = self.acp_session(task_id).await?;
         let prompt_hash = format!("{:x}", Sha256::digest(prompt.as_bytes()));
         let proto = effective_protocol(&worker.kind, &worker.protocol);
+        // ACP peers may run tools without ever asking the client for permission.
+        // Refuse before launching the peer or changing a saved session.
+        if opts.read_only && proto == EffectiveProtocol::Acp {
+            return Err(Fault::invalid("此 ACP 连接无法强制只读，请改用支持只读的 CLI。"));
+        }
+        if opts.read_only && proto == EffectiveProtocol::Cli
+            && !super::adapters::supports_read_only(&worker.kind, &worker.protocol)
+        {
+            return Err(Fault::invalid("此 CLI 不支持只读模式，请改用支持只读的 CLI。"));
+        }
+        if proto == EffectiveProtocol::Cli {
+            super::adapters::check_cli_model(&worker.kind, worker.model.as_deref())?;
+        }
         super::choices::validate(&worker.kind, opts.model_override.as_deref(), opts.effort_override.as_deref())?;
         if proto == EffectiveProtocol::Acp && (opts.model_override.is_some() || opts.effort_override.is_some()) {
             return Err(Fault::invalid("此 ACP 连接没有开放模型选择。"));
@@ -369,6 +382,7 @@ impl Store {
                     task_id,
                     prompt,
                     &prompt_hash,
+                    opts.read_only,
                     idle_timeout,
                     max_timeout,
                 )
@@ -404,6 +418,7 @@ impl Store {
         task_id: &str,
         prompt: &str,
         prompt_hash: &str,
+        read_only: bool,
         idle_timeout: Duration,
         max_timeout: Duration,
     ) -> Result<AcpTurnOutcome> {
@@ -532,6 +547,7 @@ impl Store {
                 Some(self),
                 run,
                 Some(task_id),
+                read_only,
                 Some(idle_timeout),
                 &mut stdin,
                 &mut reader,
@@ -1004,12 +1020,13 @@ impl Store {
                     .clone()
                     .or_else(|| resumable_sid.map(str::to_owned))
                     .unwrap_or_else(|| invocation.fallback_session_id.clone());
+                let failed = acc.failed(status.success());
                 let stream_err = acc.error_message.clone();
                 let had_streamed_text = !acc.streamed_text.trim().is_empty();
                 let output_text = acc.into_final_text();
 
                 let incomplete = waiting_for_background && output_text.trim().is_empty();
-                if !status.success() || incomplete {
+                if failed || incomplete {
                     let detail = stream_err
                         .filter(|s| !s.trim().is_empty())
                         .or_else(|| (!stderr_diag.is_empty()).then_some(stderr_diag))
@@ -1270,6 +1287,31 @@ fn uncertain(task_id: &str) -> Fault {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn read_only_rejects_acp_before_starting_or_resetting_session() -> anyhow::Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = Store::open(dunce::canonicalize(tmp.path())?).await?;
+        store.change_global_permissions(serde_json::from_value(json!({"full_access":true}))?).await?;
+        let worker = store.save_acp_worker(serde_json::from_value(json!({
+            "kind":"gemini","name":"Fixture","command":"offline","protocol":"acp"
+        }))?).await?;
+        assert!(!worker.read_only_supported);
+        sqlx::query("UPDATE acp_workers SET read_only_supported=1 WHERE id=?")
+            .bind(&worker.id).execute(&store.pool).await?;
+        assert!(!store.acp_workers().await?.iter().find(|w| w.id == worker.id).unwrap().read_only_supported);
+        store.mark_acp_pending("chat:fixture", &worker, "__global__", "original", "pending").await?;
+        let err = store.run_acp_turn_with_options(
+            None, &worker.id, "__global__", tmp.path(), "chat:fixture", "test",
+            CliTurnOptions { read_only: true, resume_after_interruption: true, ..Default::default() },
+            Duration::from_secs(1),
+        ).await.unwrap_err();
+        assert_eq!(err.code, "invalid_request");
+        assert!(err.message.contains("只读"));
+        let session = store.acp_session("chat:fixture").await?.unwrap();
+        assert_eq!(session.pending_prompt_hash.as_deref(), Some("pending"));
+        Ok(())
+    }
 
     #[test]
     fn only_a_positive_automatic_wait_notice_can_suspend_idle() {

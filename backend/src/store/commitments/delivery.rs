@@ -1,7 +1,7 @@
 use super::{Commitment, changed, invalidate};
 use crate::error::{Fault, Result};
 use crate::store::{Store, emit, responsibilities::ResponsibilityFollowup};
-use crate::types::now;
+use crate::types::{Item, now};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sqlx::SqliteConnection;
@@ -62,6 +62,61 @@ async fn notify(db: &mut SqliteConnection, cid: &str, change_seq: i64, seq: i64)
         json!({"cid":cid,"change_seq":change_seq,"seq":seq}),
     )
     .await
+}
+
+// Use the same transaction as the card. The receipt deliberately outlives
+// deletion of the message, so deleting a chat range cannot replay a reminder.
+async fn post_to_coordinator(
+    db: &mut SqliteConnection,
+    seq: i64,
+    catch_up: bool,
+) -> Result<()> {
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT d.title, strftime('%Y-%m-%d %H:%M',d.due_at/1000,'unixepoch','localtime')
+         FROM commitment_deliveries d JOIN commitments c ON c.id=d.cid
+         WHERE d.seq=? AND d.kind='reminder' AND c.kind='reminder' AND c.owner_chat_id='top'
+           AND c.state='posted' AND c.rev=d.bound_rev AND c.source_removed=0
+           AND d.acked_at IS NULL AND d.superseded_at IS NULL AND d.muted=0 AND c.muted=0
+           AND json_extract(d.payload,'$.coordinator_message_seq') IS NULL",
+    )
+    .bind(seq)
+    .fetch_optional(&mut *db)
+    .await?;
+    let Some((title, due)) = row else {
+        return Ok(());
+    };
+    let label = if catch_up { "补发提醒" } else { "到点提醒" };
+    let message = Item::Assistant {
+        text: format!("**{label} · {due}**\n\n{title}"),
+        calls: Vec::new(),
+        provider_items: Vec::new(),
+    };
+    let message_seq = crate::store::events::append(db, "top", None, &message).await?;
+    sqlx::query(
+        "UPDATE commitment_deliveries
+         SET payload=json_set(payload,'$.coordinator_message_seq',?) WHERE seq=?",
+    )
+    .bind(message_seq)
+    .bind(seq)
+    .execute(&mut *db)
+    .await?;
+    Ok(())
+}
+
+// Older desktops could claim a system popup without ever writing to chat.
+// A popup claim is not an acknowledgement. Do not reset it on upgrade.
+pub(in crate::store) async fn recover_reminders(db: &mut SqliteConnection) -> Result<()> {
+    let missing: Vec<i64> = sqlx::query_scalar(
+        "SELECT seq FROM commitment_deliveries
+         WHERE kind='reminder' AND acked_at IS NULL AND superseded_at IS NULL AND muted=0
+           AND json_extract(payload,'$.coordinator_message_seq') IS NULL ORDER BY seq",
+    )
+    .fetch_all(&mut *db)
+    .await?;
+    for seq in missing {
+        post_to_coordinator(db, seq, true).await?;
+    }
+    Ok(())
 }
 
 /// Called only under the scheduler's writer lock after checking status and time.
@@ -152,6 +207,7 @@ pub(in crate::store) async fn post_due(
     .execute(&mut *db)
     .await?
     .last_insert_rowid();
+    post_to_coordinator(db, seq, false).await?;
     changed(db, &item).await?;
     notify(db, &cid, item.change_seq, seq).await?;
     Ok(true)

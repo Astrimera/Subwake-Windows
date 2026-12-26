@@ -3,6 +3,10 @@
 .cy-app-root:not([data-room-mode]) .cy-page-stage {
   --page-inset: clamp(16px, 2vw, 26px);
 }
+/* The dock already holds the caption buttons in split view. */
+.cy-app-root[data-browser-split="yes"]:not([data-room-mode]) .cy-page-stage {
+  --window-tools-w: var(--page-inset);
+}
 .cy-app-root:not([data-room-mode]) .cy-page-stage :is(.cy-page-header,.cy-eco-header,.cy-mp-header,.cy-work-panel.is-page > .cy-work-header) {
   border: none;
   background: transparent;
@@ -479,4 +483,149 @@
 .cy-app-root .cy-work-panel.is-page :is(.cy-followups,.cy-reminders,.cy-work-panel-actions) > :is(h2,header h2) { font-size: 16px; }
 @media (max-width: 930px) {
   .cy-app-root .cy-mp-kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+/* Size settings by the remaining pane, including a docked native browser. */
+.cy-settings-page .cy-settings-content {
+  container: settings-pane / inline-size;
+}
+.cy-settings-page :is(.cy-page-card, .cy-models-card, .cy-cgpt-head, .cy-page-card-head > *,
+  .cy-page-card-title-row, .cy-service-info, .cy-setting-control, .cy-cgpt-actions,
+  .cy-intensity-catalog-meta, .cy-cgpt-account-actions) {
+  min-width: 0;
+  max-width: 100%;
+}
+.cy-settings-page .cy-cgpt-actions {
+  flex: 1 1 auto;
+  gap: 7px;
+  justify-content: flex-start;
+}
+.cy-settings-page :is(.cy-cgpt-actions, .cy-page-card-actions, .cy-cgpt-account-actions, .cy-service-top,
+  .cy-cgpt-account-row, .cy-intensity-studio-tabs,
+  .cy-settings-section-head, .cy-intensity-catalog-row) { flex-wrap: wrap; }
+.cy-settings-page :is(.cy-cgpt-actions,.cy-page-card-actions,.cy-cgpt-account-actions) .cy-btn {
+  max-width: 100%;
+  min-height: 30px;
+  height: auto;
+  padding-block: 6px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.cy-settings-page .cy-cgpt-account-info { flex: 1 1 180px; }
+.cy-settings-page .cy-setting-control { width: min(100%, 244px); }
+.cy-settings-page :is(.cy-models-section-desc, .cy-service-info,.cy-intensity-catalog-row,.cy-intensity-preset-title) {
+  overflow-wrap: anywhere;
+}
+.cy-settings-page .cy-intensity-catalog-main { flex: 1 1 160px; }
+.cy-settings-page .cy-intensity-catalog-meta { flex: 1 1 210px; }
+.cy-settings-page .cy-intensity-catalog-meta .cy-pill { max-width: 100%; white-space: normal; }
+.cy-settings-page .cy-intensity-catalog-efforts { text-align: right; }
+.cy-settings-page .cy-intensity-preset-card { align-items: center; justify-content: center; text-align: center; }
+@container settings-pane (max-width: 650px) {
+  .cy-app-root .cy-settings-page .cy-settings-container { padding-inline: 14px; }
+  .cy-settings-page :is(.cy-page-card, .cy-cgpt-card) { padding: 15px; }
+  .cy-settings-page .cy-intensity-presets-row { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cy-settings-page .cy-setting-row { flex-wrap: wrap; }
+  .cy-settings-page .cy-setting-control { width: 100%; max-width: none; }
+  .cy-settings-page .cy-intensity-catalog-meta { justify-content: flex-start; }
+  .cy-settings-page .cy-intensity-catalog-efforts { text-align: left; }
+}
+
+/* New external conversations live on the same surface as the thread they create. */
+.cy-external-draft {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  flex: 1;
+  background: var(--bg-main);
+  container: external-draft / inline-size;
+}
+.cy-external-draft > header {
+  display: flex;
+  align-items: center;
+  height: var(--window-row, 56px);
+  flex: none;
+  gap: 8px;
+  padding: 0 var(--window-tools-w, 14px) 0 14px;
+  -webkit-app-region: drag;
+}
+.cy-app-root[data-browser-split="yes"] .cy-external-draft > header { padding-right: 14px; }
+.cy-app-root[data-sidebar-visible="no"] .cy-external-draft > header { padding-left: 52px; }
+.cy-external-draft > header > * { -webkit-app-region: no-drag; }
+.cy-external-draft > header input { width: min(380px, 70%); }
+.cy-draft-name {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--fg-primary);
+}
+.cy-draft-name > span { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.cy-draft-name svg { color: var(--fg-muted); flex: none; }
+.cy-external-draft > main {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  display: flex;
+  padding: 26px 24px clamp(22px, 9vh, 110px);
+}
+.cy-draft-core { width: min(100%, 680px); margin: auto; min-width: 0; text-align: center; }
+.cy-draft-symbol {
+  display: inline-grid;
+  place-items: center;
+  width: 50px;
+  height: 50px;
+  border-radius: 16px;
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
+.cy-draft-core > h1 { margin: 12px 0 24px; font-weight: 600; font-size: 23px; letter-spacing: -.03em; }
+.cy-draft-pickers {
+  display: grid;
+  align-items: center;
+  grid-template-columns: repeat(2, minmax(0, 242px));
+  gap: 8px;
+  justify-content: center;
+  margin-bottom: 15px;
+  text-align: left;
+}
+.cy-draft-pickers > :only-child { grid-column: span 2; width: min(100%, 280px); justify-self: center; }
+.cy-draft-core > form {
+  text-align: left;
+  background: var(--bg-surface);
+  border-radius: 22px;
+  border: 1px solid var(--border-subtle);
+  box-shadow: 0 4px 18px #0000000d;
+  padding: 15px 12px 11px;
+}
+.cy-draft-core > form:focus-within { border-color: color-mix(in srgb, var(--accent) 48%, var(--border-subtle)); }
+.cy-draft-core textarea {
+  display: block;
+  width: 100%;
+  resize: vertical;
+  min-height: 100px;
+  max-height: 38vh;
+  font-size: 15px;
+  line-height: 1.6;
+  font-family: inherit;
+  color: var(--fg-primary);
+  background: transparent;
+  border: 0;
+  box-shadow: none;
+  outline: none;
+  padding: 2px 6px 12px;
+}
+.cy-draft-core > form > footer { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
+.cy-draft-core .cy-draft-start { margin-left: auto; min-height: 34px; border-radius: 18px; font-size: 13px; }
+.cy-draft-core .cy-composer-trigger { max-width: min(190px, 66cqw); }
+.cy-draft-core .cy-popover-menu { max-width: calc(100cqw - 70px); }
+.cy-draft-note, .cy-draft-core .cy-work-error { margin-top: 15px; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere; }
+.cy-draft-note { color: var(--fg-muted); }
+@container external-draft (max-width: 490px) {
+  .cy-external-draft > main { padding-inline: 14px; }
+  .cy-draft-pickers { grid-template-columns: minmax(0, 1fr); }
+  .cy-draft-pickers > :only-child { grid-column: auto; }
 }

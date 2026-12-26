@@ -16,7 +16,7 @@ mod work;
 use super::{Store, emit, secret_history::scrub_inline_secrets};
 use crate::error::{Fault, Result};
 use crate::types::{Run, digest, id, nonempty, now};
-pub(super) use delivery::post_due;
+pub(super) use delivery::{post_due, recover_reminders};
 pub(crate) use delivery::publish;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -294,6 +294,17 @@ async fn invalidate(db: &mut SqliteConnection, cid: &str, ts: i64) -> Result<()>
     sqlx::query(
         "UPDATE commitment_links SET result='null',current=0,summary='',version=NULL,
                 dispatch_id=NULL,evidence_id=NULL WHERE cid=?",
+    )
+    .bind(cid)
+    .execute(&mut *db)
+    .await?;
+    // A range deletion may remove the original request but leave a later
+    // reminder outside the selected interval. Do not keep its derived text.
+    sqlx::query(
+        "UPDATE messages SET item=json_set(item,'$.text','提醒来源已删除')
+         WHERE chat_id='top' AND run_id IS NULL AND seq IN (
+           SELECT json_extract(payload,'$.coordinator_message_seq')
+           FROM commitment_deliveries WHERE cid=? AND kind='reminder')",
     )
     .bind(cid)
     .execute(&mut *db)

@@ -442,6 +442,9 @@ class AutomationsManager {
     /** @type {Promise<void> | null} */
     this._loadPromise = null;
     this._persistChain = Promise.resolve();
+    this._startRetries = new WeakMap();
+    this._progressRetry = null;
+    this._pendingNotices = [];
     /** @type {NodeJS.Timeout | null} */
     this._timer = null;
     /** @type {Map<string, () => void>} */
@@ -483,26 +486,74 @@ class AutomationsManager {
     this._loaded = true;
   }
 
-  _persist() {
-    const snapshot = JSON.stringify(this._items, null, 2);
-    const targetPath = this._storagePath;
-
-    const writeOp = async () => {
-      const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${Math.random()
-        .toString(36)
-        .slice(2, 8)}.tmp`;
-      await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
-      await fs.promises.writeFile(tmpPath, snapshot, "utf8");
-      try {
-        await fs.promises.rename(tmpPath, targetPath);
-      } catch {
-        await fs.promises.writeFile(targetPath, snapshot, "utf8");
-        await fs.promises.unlink(tmpPath).catch(() => {});
-      }
-    };
-
-    this._persistChain = this._persistChain.then(writeOp, writeOp);
+  // Serialize the decision and snapshot as well as the write. A second due
+  // item must never persist another item's uncommitted "running" state.
+  _queueWrite(operation) {
+    this._persistChain = this._persistChain.then(operation, operation);
     return this._persistChain;
+  }
+
+  async _persist(items = this._items) {
+    const snapshot = JSON.stringify(items, null, 2);
+    const targetPath = this._storagePath;
+    const tmpPath = `${targetPath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+    await fs.promises.mkdir(path.dirname(targetPath), { recursive: true });
+    try {
+      await fs.promises.writeFile(tmpPath, snapshot, "utf8");
+      // A concurrent reader or virus scanner can briefly hold the destination
+      // on Windows. Retry the atomic replacement, never the submitted operation.
+      for (let retry = 0; ; retry++) {
+        try {
+          await fs.promises.rename(tmpPath, targetPath);
+          break;
+        } catch (error) {
+          if (retry >= 4 || !["EPERM", "EACCES", "EBUSY"].includes(error?.code)) throw error;
+          await new Promise(resolve => setTimeout(resolve, 10 * 2 ** retry));
+        }
+      }
+    } catch (error) {
+      // Never truncate a previously valid file if replacing it fails.
+      await fs.promises.unlink(tmpPath).catch(() => {});
+      throw error;
+    }
+    this._progressRetry = null;
+    for (const notice of this._pendingNotices.splice(0)) this._emitNotify(notice);
+  }
+
+  async _commitItem(existing, next) {
+    const items = existing
+      ? this._items.map(item => item === existing ? next : item)
+      : [next, ...this._items];
+    await this._persist(items);
+    // Preserve references held by running watchers.
+    if (existing) Object.assign(existing, next);
+    else this._items.unshift(next);
+    this._emitUpdate();
+  }
+
+  _backoff(previous) {
+    const delay = previous ? Math.min(previous.delay * 2, 300_000) : DEFAULT_TICK_INTERVAL_MS;
+    return { delay, at: this._nowFn() + delay };
+  }
+
+  // A submitted run cannot safely be rolled back or launched again. Keep
+  // tracking it, retry the snapshot and send completion only once durable.
+  _saveProgress(update) {
+    return this._queueWrite(async () => {
+      if (!update && (!this._progressRetry || this._progressRetry.at > this._nowFn())) return;
+      const notice = update?.();
+      if (notice) this._pendingNotices.push(notice);
+      try {
+        await this._persist();
+      } catch {
+        if (!this._progressRetry) {
+          this._emitNotify({ title: "Subwake", body: "Could not save automation progress. Retrying automatically.",
+            page: "automations", urgent: true });
+        }
+        this._progressRetry = this._backoff(this._progressRetry);
+      }
+      this._emitUpdate();
+    });
   }
 
   _cloneAll() {
@@ -562,17 +613,17 @@ class AutomationsManager {
   async tick() {
     await this._ensureLoaded();
     const now = this._nowFn();
-    const dueItems = this._items.filter(
-      (item) =>
-        item.enabled &&
-        item.lastStatus !== "running" &&
-        typeof item.nextRunAt === "number" &&
-        item.nextRunAt <= now
-    );
-
-    for (const item of dueItems) {
+    if (this._progressRetry && this._progressRetry.at <= now) await this._saveProgress();
+    for (const item of this._items) {
+      if (!this._isDue(item, now)) continue;
       void this._executeItem(item, { scheduled: true }).catch(() => {});
     }
+  }
+
+  _isDue(item, now) {
+    return item.enabled && item.lastStatus !== "running" &&
+      typeof item.nextRunAt === "number" && item.nextRunAt <= now &&
+      (this._startRetries.get(item)?.at ?? 0) <= now;
   }
 
   async list() {
@@ -580,8 +631,24 @@ class AutomationsManager {
     return this._cloneAll();
   }
 
+  async ownsRunNotification(runId, chatId) {
+    if (typeof runId !== "string" || !runId || typeof chatId !== "string" || !chatId) return false;
+    await this._ensureLoaded();
+    // Each launch creates its own quick chat. An SSE completion can beat the
+    // POST response. Once acknowledged, only that run (including replay) is ours.
+    return this._items.some(item => item.runs.some(record =>
+      record.backend === "v1" && record.threadId === chatId &&
+      (record.turnId === runId ||
+        (!record.turnId && record.status === "running" && !!record.pendingInput))
+    ));
+  }
+
   async save(input) {
     await this._ensureLoaded();
+    return this._queueWrite(() => this._save(input));
+  }
+
+  async _save(input) {
     if (!input || typeof input !== "object") {
       throw new Error("Invalid automation payload");
     }
@@ -677,14 +744,8 @@ class AutomationsManager {
       runs: preservedRuns,
     };
 
-    if (existingIndex >= 0) {
-      Object.assign(existing, nextItem);
-    } else {
-      this._items.unshift(nextItem);
-    }
-
-    await this._persist();
-    this._emitUpdate();
+    await this._commitItem(existing, nextItem);
+    if (existing) this._startRetries.delete(existing);
     return cloneAutomation(nextItem);
   }
 
@@ -692,21 +753,28 @@ class AutomationsManager {
   // Never recreate an item from a stale renderer snapshot or replace an active run.
   async setEnabled(id, enabled) {
     await this._ensureLoaded();
+    return this._queueWrite(() => this._setEnabled(id, enabled));
+  }
+
+  async _setEnabled(id, enabled) {
     const item = this._items.find((it) => it.id === id);
     if (!item || typeof enabled !== "boolean") throw new Error("Invalid automation");
     if (item.enabled === enabled) return cloneAutomation(item);
     if (enabled && this._validateCwd) this._validateCwd(item.cwd);
     const now = this._nowFn();
-    item.enabled = enabled;
-    item.nextRunAt = enabled ? computeNextRunAt(item.schedule, now) : null;
-    item.updatedAt = now;
-    await this._persist();
-    this._emitUpdate();
+    await this._commitItem(item, {
+      ...item, enabled, nextRunAt: enabled ? computeNextRunAt(item.schedule, now) : null, updatedAt: now,
+    });
+    this._startRetries.delete(item);
     return cloneAutomation(item);
   }
 
   async remove(id) {
     await this._ensureLoaded();
+    return this._queueWrite(() => this._remove(id));
+  }
+
+  async _remove(id) {
     if (typeof id !== "string" || id.trim().length === 0) {
       return { ok: false };
     }
@@ -715,6 +783,7 @@ class AutomationsManager {
       return { ok: false };
     }
 
+    await this._persist(this._items.filter((_, index) => index !== idx));
     const activeCleanup = this._activeCleanups.get(id);
     if (activeCleanup) {
       this._activeCleanups.delete(id);
@@ -726,7 +795,6 @@ class AutomationsManager {
     }
 
     this._items.splice(idx, 1);
-    await this._persist();
     this._emitUpdate();
     return { ok: true };
   }
@@ -775,10 +843,18 @@ class AutomationsManager {
           ...(capabilities.features?.includes("global_permissions") ? { permission_ceiling: permissions } : {}),
         },
       });
-      record.threadId = chat.id;
       // Persist the exact request before submission so a lost reply or restart can be reconciled.
-      record.pendingInput = item.prompt;
-      await this._persist();
+      await this._queueWrite(async () => {
+        record.threadId = chat.id;
+        record.pendingInput = item.prompt;
+        try {
+          await this._persist();
+        } catch {
+          // This is a local checkpoint failure, not an ambiguous POST response.
+          delete record.pendingInput;
+          throw new Error("Could not save automation input. No run was submitted.");
+        }
+      });
       await this._submitV1(record);
       this._watchV1(item, record);
       return { ok: true, run: { ...record } };
@@ -802,10 +878,10 @@ class AutomationsManager {
     const run = await this._v1Request("POST", `/chats/${encodeURIComponent(record.threadId)}/runs`, {
       request_id: record.id, input: { text: record.pendingInput, files: [] },
     });
-    record.turnId = run.id;
-    delete record.pendingInput;
-    await this._persist();
-    this._emitUpdate();
+    await this._saveProgress(() => {
+      record.turnId = run.id;
+      delete record.pendingInput;
+    });
   }
 
   _watchV1(item, record) {
@@ -845,24 +921,29 @@ class AutomationsManager {
   async _finishV1(item, record, status, summary, error) {
     this._activeCleanups.get(item.id)?.();
     this._activeCleanups.delete(item.id);
-    delete record.pendingInput;
-    record.status = status;
-    record.summary = summary;
-    record.error = error;
-    record.finishedAt = this._nowFn();
-    item.lastStatus = status;
-    item.lastError = error;
-    item.updatedAt = record.finishedAt;
-    await this._persist();
-    this._emitUpdate();
-    this._emitNotify({ title: item.name, body: summary || error || status,
-      sessionId: record.threadId, page: "subwake", urgent: status === "failed" });
+    await this._saveProgress(() => {
+      if (record.status !== "running") return;
+      delete record.pendingInput;
+      record.status = status;
+      record.summary = summary;
+      record.error = error;
+      record.finishedAt = this._nowFn();
+      item.lastStatus = status;
+      item.lastError = error;
+      item.updatedAt = record.finishedAt;
+      return { title: item.name, body: summary || error || status,
+        sessionId: record.threadId, page: "subwake", urgent: status === "failed" };
+    });
   }
 
-  async _executeItem(item, { scheduled }) {
+  async _prepareRun(item, scheduled) {
     const startedAt = this._nowFn();
+    if (!this._items.includes(item)) return { ok: false, error: "Automation not found" };
+    if (item.lastStatus === "running") return { ok: false, error: "Automation is already running" };
+    if (scheduled && !this._isDue(item, startedAt)) return { ok: false, error: "Automation is no longer due" };
     const runRecord = {
       id: generateId("run"),
+      ...(this._v1Request ? { backend: "v1" } : {}),
       startedAt,
       finishedAt: null,
       status: "running",
@@ -872,18 +953,36 @@ class AutomationsManager {
       error: null,
     };
 
-    item.lastStatus = "running";
-    item.lastRunAt = startedAt;
-    item.lastError = null;
-    item.updatedAt = startedAt;
-    if (scheduled && item.enabled) {
-      item.nextRunAt = computeNextRunAt(item.schedule, startedAt);
+    try {
+      await this._commitItem(item, {
+        ...item,
+        lastStatus: "running",
+        lastRunAt: startedAt,
+        lastError: null,
+        updatedAt: startedAt,
+        nextRunAt: scheduled ? computeNextRunAt(item.schedule, startedAt) : item.nextRunAt,
+        runs: [runRecord, ...item.runs].slice(0, MAX_RUNS_HISTORY),
+      });
+    } catch (err) {
+      const error = err?.code === "ENOSPC"
+        ? "Not enough disk space to save the automation. It did not start."
+        : "Could not save the automation. It did not start.";
+      if (scheduled) {
+        const previous = this._startRetries.get(item);
+        this._startRetries.set(item, this._backoff(previous));
+        if (!previous) this._emitNotify({ title: item.name, body: error + " Retrying automatically.",
+          page: "automations", urgent: true });
+      }
+      return { ok: false, error };
     }
-    item.runs = [runRecord, ...item.runs].slice(0, MAX_RUNS_HISTORY);
+    this._startRetries.delete(item);
+    return { ok: true, run: runRecord };
+  }
 
-    if (this._v1Request) runRecord.backend = "v1";
-    await this._persist();
-    this._emitUpdate();
+  async _executeItem(item, { scheduled }) {
+    const prepared = await this._queueWrite(() => this._prepareRun(item, scheduled));
+    if (!prepared.ok) return prepared;
+    const runRecord = prepared.run;
     if (this._v1Request) return this._launchV1(item, runRecord);
 
     let settled = false;
@@ -918,34 +1017,26 @@ class AutomationsManager {
       cleanupTracking();
 
       const finishedAt = this._nowFn();
-      if (threadId && !runRecord.threadId) runRecord.threadId = threadId;
-      if (turnId && !runRecord.turnId) runRecord.turnId = turnId;
-      runRecord.status = status;
-      runRecord.finishedAt = finishedAt;
-      runRecord.summary = summary || null;
-      runRecord.error = error || null;
+      await this._saveProgress(() => {
+        if (threadId && !runRecord.threadId) runRecord.threadId = threadId;
+        if (turnId && !runRecord.turnId) runRecord.turnId = turnId;
+        runRecord.status = status;
+        runRecord.finishedAt = finishedAt;
+        runRecord.summary = summary || null;
+        runRecord.error = error || null;
 
-      item.lastStatus = status;
-      item.lastError = error || null;
-      item.updatedAt = finishedAt;
-
-      await this._persist().catch(() => {});
-      this._emitUpdate();
-
-      const notifyTitle =
-        status === "completed"
-          ? `Automation completed: ${item.name}`
-          : `Automation failed: ${item.name}`;
-      const notifyBody =
-        (status === "completed" ? summary : error) ||
-        item.prompt.slice(0, 140);
-
-      this._emitNotify({
-        title: notifyTitle,
-        body: notifyBody,
-        ...(runRecord.threadId ? { threadId: runRecord.threadId } : {}),
-        page: "codex",
-        urgent: status === "failed",
+        item.lastStatus = status;
+        item.lastError = error || null;
+        item.updatedAt = finishedAt;
+        return {
+          title: status === "completed"
+            ? `Automation completed: ${item.name}`
+            : `Automation failed: ${item.name}`,
+          body: (status === "completed" ? summary : error) || item.prompt.slice(0, 140),
+          ...(runRecord.threadId ? { threadId: runRecord.threadId } : {}),
+          page: "codex",
+          urgent: status === "failed",
+        };
       });
     };
 
@@ -1094,12 +1185,9 @@ class AutomationsManager {
         null;
 
       trackedTurnId = turnId;
-      if (turnId) {
-        runRecord.turnId = turnId;
-      }
-
-      await this._persist();
-      this._emitUpdate();
+      await this._saveProgress(() => {
+        if (turnId) runRecord.turnId = turnId;
+      });
       return { ok: true, run: { ...runRecord } };
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
