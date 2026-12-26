@@ -24,7 +24,8 @@ import { taskKindI18nKey } from "../../lib/orchestration";
 import { workApi } from "../../lib/responsibilities";
 import { v1Api } from "../../lib/v1Client";
 import { countModelProbes, filterModelEffortsByCapabilities, isV1RunActive as isActiveRunState } from "../../lib/v1Adapters";
-import { matchesMonitorScope, monitorScopes, type MonitorScope } from "../../lib/monitor";
+import { matchesMonitorScope, monitorScopes, wakeupRevision, type MonitorScope } from "../../lib/monitor";
+import { createChatRefreshQueue } from "../../lib/chatRefresh";
 import { cn, formatRunError } from "../../lib/format";
 import { CustomSelect } from "../CustomSelect";
 import { TaskReports } from "../TaskReports";
@@ -227,6 +228,7 @@ export function MonitorPage({
       if (request.signal.aborted) return;
       setWakeupAudit(audit);
       setWakeupFailed(false);
+      setLastUpdatedMs(Date.now());
     } catch {
       if (!request.signal.aborted) setWakeupFailed(true);
     } finally {
@@ -238,11 +240,28 @@ export function MonitorPage({
   }, []);
 
   const liveSnapshot = v1Runs !== undefined && v1Tasks !== undefined && v1Chats !== undefined && v1Models !== undefined;
+  const auditQueue = useMemo(() => createChatRefreshQueue(650), []);
+  const previousRevision = useRef<string | null>(null);
+  const revision = useMemo(() => wakeupRevision(v1Runs ?? []), [v1Runs]);
+
   useEffect(() => {
+    if (!visible) return;
     if (!liveSnapshot) void fetchSnapshot(false);
-    else setLastUpdatedMs(Date.now());
     void fetchWakeups();
-  }, [fetchSnapshot, fetchWakeups, liveSnapshot]);
+    return () => {
+      auditQueue.clear();
+      wakeupRequest.current?.abort();
+      previousRevision.current = null;
+    };
+  }, [auditQueue, fetchSnapshot, fetchWakeups, liveSnapshot, visible]);
+
+  useEffect(() => {
+    if (!visible || !liveSnapshot) return;
+    if (previousRevision.current !== null && previousRevision.current !== revision) {
+      auditQueue.add("wakeups", fetchWakeups);
+    }
+    previousRevision.current = revision;
+  }, [auditQueue, fetchWakeups, liveSnapshot, revision, visible]);
 
   // Prefer live App-provided v1 props when supplied, falling back to self-fetched snapshot
   const runs = useMemo<V1Run[]>(() => {

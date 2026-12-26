@@ -1,4 +1,10 @@
+import type { V1Run } from "../types/protocol";
 import { isV1RunActive } from "./v1Adapters";
+
+/** New snapshots may reuse the same run count or only change the previous run's state. */
+export function wakeupRevision(runs: readonly V1Run[]) {
+  return runs.map(run => [run.id, run.state, run.steps, run.updated_at].join(":")).join("|");
+}
 
 export const monitorScopes = ["all", "active", "attention", "failed", "done", "cancelled"] as const;
 export type MonitorScope = typeof monitorScopes[number];

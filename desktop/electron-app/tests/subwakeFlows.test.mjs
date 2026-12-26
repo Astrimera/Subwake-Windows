@@ -19,7 +19,7 @@ async function load(...paths) {
 const { createChatRefreshQueue, createReadReceiptQueue, createRefreshGuard, streamCursorAfterSnapshot } = await load("lib/chatRefresh");
 const { appendTaskHistory, refreshTaskHistory } = await load("lib/v1TaskPages");
 
-const { matchesMonitorScope } = await load("lib/monitor");
+const { matchesMonitorScope, wakeupRevision } = await load("lib/monitor");
 const { parseCliEnvironment } = await load("lib/cliEnvironment");
 const { parseMcpMapping } = await load("lib/mcpMapping");
 const { activityForChat, contextPercent, recordContextEvent, resetContextActivity } = await load("lib/contextActivity");
@@ -523,6 +523,16 @@ it("distinguishes conversational follow-ups from final acceptance and requires a
   assert.equal(taskActionOptions("open", null).followUp, false);
   assert.equal(taskInputLimit("备".repeat(11000), true), true);
   assert.equal(taskInputLimit("备".repeat(11000), false), false);
+});
+
+it("invalidates wakeup data on run changes, including a replacement at the history limit", () => {
+  const run = { id: "a", state: "running", steps: 1, updated_at: 17 };
+  const before = wakeupRevision([run]);
+  assert.equal(wakeupRevision([{ ...run }]), before);
+  for (const change of [{ id: "b" }, { state: "failed" }, { steps: 2 }, { updated_at: 18 }]) {
+    assert.notEqual(wakeupRevision([{ ...run, ...change }]), before);
+  }
+  assert.notEqual(wakeupRevision([]), before);
 });
 
 it("filters by actionable task status even after a child run has finished", () => {
