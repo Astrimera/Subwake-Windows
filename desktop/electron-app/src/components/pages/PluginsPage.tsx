@@ -7,6 +7,7 @@ import type {
   StatusTone,
   V1ExtensionsCatalog,
   V1McpEntry,
+  V1Model,
   V1Plugin,
   V1PluginPreviewResponse,
   V1PluginReportEntry,
@@ -16,6 +17,13 @@ import { useI18n } from "../../i18n";
 import type { ShowReferences } from "../ExtensionUsageDialog";
 import { ComputerUseSession } from "./ComputerUseSession";
 import { QqBridgePanel } from "./QqBridgePanel";
+import {
+  STEALTH_PLUGIN_ID,
+  StealthPluginPanel,
+  readStealthPluginConfig,
+  type DesktopPluginDescriptor,
+  type StealthPluginState,
+} from "../Stealth";
 import { desktopBridge, hasDesktopBridge } from "../../lib/ipc";
 import { v1Api } from "../../lib/v1Client";
 import { cn } from "../../lib/format";
@@ -23,6 +31,7 @@ import {
   IconAlert,
   IconBook,
   IconCheck,
+  IconEyeOff,
   IconFolderPlus,
   IconGlobe,
   IconPlug,
@@ -41,6 +50,7 @@ export interface PluginsPageProps {
   active?: boolean;
   projects: LocalProject[];
   activeWorkspace: string;
+  models?: V1Model[];
   onShowReferences?: ShowReferences;
   onNotify?: (msg: string, tone?: "info" | "success" | "error") => void;
   v1RefreshNonce?: number;
@@ -207,6 +217,7 @@ function renderMcpTransportDetails(
 export function PluginsPage({
   developerMode = false,
   active = true,
+  models = [],
   onShowReferences,
   onNotify,
   v1RefreshNonce,
@@ -219,6 +230,8 @@ export function PluginsPage({
     mcp_servers: [],
     plugins: [],
   });
+  const [desktopPlugins, setDesktopPlugins] = useState<DesktopPluginDescriptor[]>([]);
+  const [connectingPluginId, setConnectingPluginId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [fetchError, setFetchError] = useState("");
@@ -264,7 +277,10 @@ export function PluginsPage({
     setFetchError("");
 
     try {
-      const res = await v1Api.getExtensions();
+      const [res, desktopList] = await Promise.all([
+        v1Api.getExtensions(),
+        window.desktopPlugins?.list().catch(() => []) ?? Promise.resolve([]),
+      ]);
       if (seq !== reqIdRef.current) return;
       setCatalog({
         skills: Array.isArray(res?.skills) ? res.skills : [],
@@ -273,6 +289,7 @@ export function PluginsPage({
           ? [...res.plugins].sort((a, b) => a.name.localeCompare(b.name))
           : [],
       });
+      setDesktopPlugins(Array.isArray(desktopList) ? desktopList : []);
     } catch (err) {
       if (seq !== reqIdRef.current) return;
       setFetchError(errorMessage(err));
@@ -288,6 +305,54 @@ export function PluginsPage({
   useEffect(() => {
     void loadCatalog(false);
   }, [loadCatalog, v1RefreshNonce]);
+
+  useEffect(() => {
+    return window.desktopPlugins?.onEvent(STEALTH_PLUGIN_ID, (event, payload) => {
+      if (event !== "state" || !payload || typeof payload !== "object") return;
+      const nextState = payload as StealthPluginState;
+      setDesktopPlugins((prev) =>
+        prev.map((item) =>
+          item.id === STEALTH_PLUGIN_ID
+            ? { ...item, connected: Boolean(nextState.connected), state: nextState }
+            : item
+        )
+      );
+    });
+  }, []);
+
+  const syncDesktopPlugin = useCallback((updated: DesktopPluginDescriptor) => {
+    setDesktopPlugins((prev) =>
+      prev.map((item) => (item.id === updated.id ? updated : item))
+    );
+  }, []);
+
+  const handleToggleDesktopPlugin = useCallback(
+    async (plugin: DesktopPluginDescriptor, e?: React.MouseEvent) => {
+      e?.stopPropagation();
+      if (connectingPluginId || !window.desktopPlugins) return;
+      setConnectingPluginId(plugin.id);
+      try {
+        const updated = plugin.connected
+          ? await window.desktopPlugins.disconnect(plugin.id)
+          : await window.desktopPlugins.connect(
+              plugin.id,
+              plugin.id === STEALTH_PLUGIN_ID ? readStealthPluginConfig() : undefined
+            );
+        syncDesktopPlugin(updated);
+        onNotify?.(
+          updated.connected
+            ? `${plugin.name}已连接，现可直接使用`
+            : `${plugin.name}已断开连接`,
+          "success"
+        );
+      } catch (err) {
+        onNotify?.(errorMessage(err), "error");
+      } finally {
+        setConnectingPluginId(null);
+      }
+    },
+    [connectingPluginId, onNotify, syncDesktopPlugin]
+  );
 
   // Close drawer on Escape
   useEffect(() => {
@@ -345,10 +410,26 @@ export function PluginsPage({
     });
   }, [plugins, searchQuery, skillById, mcpById]);
 
+  const filteredDesktopPlugins = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return desktopPlugins;
+    return desktopPlugins.filter((p) =>
+      [p.id, p.name, p.description, p.category, ...(p.capabilities || [])]
+        .join(" ")
+        .toLowerCase()
+        .includes(q)
+    );
+  }, [desktopPlugins, searchQuery]);
+
   const selectedPlugin = useMemo(() => {
     if (!selectedPluginId) return null;
     return plugins.find((p) => p.id === selectedPluginId) ?? null;
   }, [plugins, selectedPluginId]);
+
+  const selectedDesktopPlugin = useMemo(() => {
+    if (!selectedPluginId) return null;
+    return desktopPlugins.find((p) => p.id === selectedPluginId) ?? null;
+  }, [desktopPlugins, selectedPluginId]);
 
   const reportStatusLabel = useCallback(
     (status: string): string => {
@@ -496,7 +577,7 @@ export function PluginsPage({
           <div className="cy-mcp-inspector-meta">
             <span className="cy-eco-chip cy-eco-chip-mint">
               <IconPuzzle size={11} />
-              {t("plugins.tabInstalled")} · {catalog.plugins.length}
+              {t("plugins.tabInstalled")} · {catalog.plugins.length + desktopPlugins.length}
             </span>
             <span className="cy-eco-chip">
               <IconBook size={11} />
@@ -687,7 +768,7 @@ export function PluginsPage({
           ) : null}
 
           {/* Installed Plugins Catalog Grid */}
-          {loading && catalog.plugins.length === 0 ? (
+          {loading && catalog.plugins.length === 0 && desktopPlugins.length === 0 ? (
             <div className="cy-eco-skeleton-grid">
               {Array.from({ length: 4 }).map((_, idx) => (
                 <div key={idx} className="cy-eco-skeleton-card">
@@ -697,7 +778,7 @@ export function PluginsPage({
                 </div>
               ))}
             </div>
-          ) : filteredPlugins.length === 0 ? (
+          ) : filteredPlugins.length === 0 && filteredDesktopPlugins.length === 0 ? (
             <div className="cy-eco-empty">
               <div className="cy-eco-empty-icon">
                 <IconPuzzle size={24} />
@@ -717,6 +798,92 @@ export function PluginsPage({
             </div>
           ) : (
             <div className="cy-plugin-grid">
+              {filteredDesktopPlugins.map((dp) => {
+                const isSelected = selectedDesktopPlugin?.id === dp.id;
+                const isConnecting = connectingPluginId === dp.id;
+                const isHidden = Boolean(dp.connected && dp.state?.hidden);
+                return (
+                  <div
+                    key={dp.id}
+                    role="button"
+                    tabIndex={0}
+                    className={cn(
+                      "cy-plugin-card",
+                      "is-builtin",
+                      isSelected && "is-selected"
+                    )}
+                    onClick={() => setSelectedPluginId(dp.id)}
+                    onKeyDown={(e) => {
+                      if (e.target !== e.currentTarget || e.nativeEvent.isComposing) return;
+                      if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        setSelectedPluginId(dp.id);
+                      }
+                    }}
+                  >
+                    <div className="cy-plugin-card-head">
+                      <span className="cy-plugin-avatar is-builtin" aria-hidden="true">
+                        {dp.id === STEALTH_PLUGIN_ID ? (
+                          <IconEyeOff size={18} />
+                        ) : (
+                          getMonogram(dp.name)
+                        )}
+                      </span>
+                      <div className="cy-plugin-card-identity">
+                        <div className="cy-plugin-card-name-row">
+                          <h3 className="cy-plugin-card-name" title={dp.name}>
+                            {dp.name}
+                          </h3>
+                        </div>
+                        <span className="cy-plugin-card-meta cy-mono">{dp.id}</span>
+                      </div>
+                    </div>
+
+                    <p className="cy-plugin-card-desc">{dp.description}</p>
+
+                    <div className="cy-plugin-card-badges">
+                      <span className="cy-tag" data-tone="accent">
+                        <IconSparkles size={10} />
+                        <span>桌面插件</span>
+                      </span>
+                      <span
+                        className="cy-tag"
+                        data-tone={dp.connected ? (isHidden ? "warn" : "mint") : "idle"}
+                      >
+                        <span>
+                          {dp.connected ? (isHidden ? "已连接 · 已隐藏" : "已连接 · 使用中") : "未连接"}
+                        </span>
+                      </span>
+                    </div>
+
+                    <div className="cy-plugin-card-footer">
+                      <span className="cy-plugin-card-source">
+                        {dp.shortcut ? `快捷键 ${dp.shortcut}` : "连接即用"}
+                      </span>
+                      <div className="cy-plugin-card-actions">
+                        <button
+                          type="button"
+                          className={cn(
+                            "cy-btn cy-btn-sm",
+                            dp.connected ? "" : "cy-btn-mint"
+                          )}
+                          disabled={isConnecting}
+                          onClick={(e) => void handleToggleDesktopPlugin(dp, e)}
+                        >
+                          <IconPlug size={12} />
+                          <span>
+                            {isConnecting
+                              ? "处理中…"
+                              : dp.connected
+                                ? "断开连接"
+                                : "一键连接"}
+                          </span>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
               {filteredPlugins.map((plugin) => {
                 const isSelected = selectedPlugin?.id === plugin.id;
                 const reportEntries = normalizePluginReport(plugin.report);
@@ -1031,6 +1198,65 @@ export function PluginsPage({
                 </div>
               ) : null}
               </>}
+            </div>
+          </aside>
+        ) : selectedDesktopPlugin ? (
+          <aside
+            className="cy-plugin-detail"
+            aria-label={t("plugins.detailsTitle")}
+          >
+            <div className="cy-plugin-detail-head">
+              <div className="cy-plugin-detail-top">
+                <div className="cy-plugin-detail-brand">
+                  <span
+                    className="cy-plugin-avatar cy-plugin-avatar-lg is-builtin"
+                    aria-hidden="true"
+                  >
+                    {selectedDesktopPlugin.id === STEALTH_PLUGIN_ID ? (
+                      <IconEyeOff size={20} />
+                    ) : (
+                      getMonogram(selectedDesktopPlugin.name)
+                    )}
+                  </span>
+                  <div style={{ minWidth: 0, flex: 1 }}>
+                    <h2 className="cy-plugin-detail-title">{selectedDesktopPlugin.name}</h2>
+                    <div className="cy-plugin-detail-sub">
+                      <span className="cy-mono">{selectedDesktopPlugin.id}</span>
+                      <span className="cy-tag" data-tone="accent">
+                        <IconSparkles size={10} />
+                        <span>桌面插件</span>
+                      </span>
+                      <span className="cy-tag cy-mono" data-tone="idle">
+                        v{selectedDesktopPlugin.version}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  className="cy-icon-btn"
+                  aria-label={t("app.close")}
+                  onClick={() => setSelectedPluginId(null)}
+                >
+                  <IconX size={15} />
+                </button>
+              </div>
+            </div>
+
+            <div className="cy-plugin-detail-body">
+              {selectedDesktopPlugin.id === STEALTH_PLUGIN_ID ? (
+                <StealthPluginPanel
+                  models={models}
+                  plugin={selectedDesktopPlugin}
+                  onSyncPlugin={syncDesktopPlugin}
+                  onNotify={onNotify}
+                />
+              ) : (
+                <p className="cy-plugin-detail-desc">
+                  {selectedDesktopPlugin.description}
+                </p>
+              )}
             </div>
           </aside>
         ) : null}

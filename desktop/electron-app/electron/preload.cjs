@@ -802,4 +802,18 @@ const subwakeBridge = Object.freeze({
   },
 });
 
+contextBridge.exposeInMainWorld("desktopPlugins", Object.freeze({
+  list: () => ipcRenderer.invoke("subwake:desktop-plugins-list"),
+  connect: (id, config) => ipcRenderer.invoke("subwake:desktop-plugin-connect", { id, config }),
+  disconnect: (id) => ipcRenderer.invoke("subwake:desktop-plugin-disconnect", { id }),
+  invoke: (id, action, args) => ipcRenderer.invoke("subwake:desktop-plugin-invoke", { id, action, args }),
+  onEvent: (id, listener) => {
+    const handler = (_event, data) => {
+      if (data && data.id === id) listener(data.event, data.payload);
+    };
+    ipcRenderer.on("subwake:desktop-plugin-event", handler);
+    return () => ipcRenderer.removeListener("subwake:desktop-plugin-event", handler);
+  },
+}));
+
 contextBridge.exposeInMainWorld("subwake", subwakeBridge);

@@ -170,6 +170,7 @@ import { ArtifactPreviewModal } from "./components/ArtifactPreviewModal";
 import { SvgEditorModal } from "./components/svg/SvgEditorModal";
 import { BrowserPanel } from "./components/BrowserPanel";
 import { ChristmasSnow } from "./components/ChristmasSnow";
+import { StealthRunner } from "./components/Stealth";
 import {
   DEFAULT_BROWSER_VIEWPORT,
   loadStoredBrowserViewport,
@@ -5013,6 +5014,7 @@ export function App() {
     <ConnectedChatsProvider workers={v1CliWorkers} links={cliLinks} visible={backendReady && (activePage === "subwake" || isQuickView)}>
     <div className="cy-app-root" data-workspace-page={activePage} data-room-mode={ui3dMode || undefined}
       data-sidebar-visible={visibleSidebar ? "yes" : "no"} data-browser-split={splitChat ? "yes" : "no"}>
+      <StealthRunner settings={quickDraftSettings} resolveModel={resolveSendModel} />
       {isPrismTheme && !ui3dMode ? (
         <PrismAtmosphere
           tone={prismSettings.tone}
@@ -5649,6 +5651,7 @@ export function App() {
                     developerMode={v1PromptInjectionSettings?.developer_mode === true}
                     projects={projects}
                     activeWorkspace={effectiveWorkspacePath}
+                    models={v1Models}
                     v1RefreshNonce={extensionsRefreshNonce}
                     focusPluginRequest={focusPluginRequest}
                     onNotify={handlePageNotify}

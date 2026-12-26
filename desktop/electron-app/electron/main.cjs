@@ -1880,6 +1880,14 @@ function installApplicationMenu(locale = desktopLocale(app.getLocale())) {
 function registerIpcHandlers() {
   if (ipcRegistered) return;
   ipcRegistered = true;
+  try {
+    const pluginHost = require("./pluginHost.cjs");
+    if (typeof pluginHost.registerDesktopPluginHost === "function") {
+      pluginHost.registerDesktopPluginHost({ getMainWindow: () => mainWindow, assertTrustedSender });
+    }
+  } catch (error) {
+    console.error("[subwake] desktop plugin host failed to start:", error);
+  }
 
   ipcMain.on("subwake:navigation-ready", (event, ready) => {
     try { assertTrustedSender(event); } catch { return; }

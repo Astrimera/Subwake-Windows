@@ -1,0 +1,14 @@
+{
+  "id": "stealth-overlay",
+  "name": "隐秘使用",
+  "version": "1.0.0",
+  "description": "在屏幕角落启用极简浮窗：右下角低干扰输入、左下角短暂浮现回复，支持底板变色龙拟态、防截屏保护、独立显隐快捷键与独立快速对话。",
+  "entry": "index.cjs",
+  "category": "desktop-plugin",
+  "shortcut": "Ctrl+Alt+H / S",
+  "capabilities": [
+    "overlay",
+    "global-shortcut",
+    "content-protection"
+  ]
+}
