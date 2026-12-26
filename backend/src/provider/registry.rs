@@ -38,15 +38,17 @@ pub async fn import_model(
 }
 
 fn model(
-    (id, spec, encrypted_key, key_epoch, service_id): (
+    (id, spec, encrypted_key, key_epoch, service_id, approved_http_url): (
         String,
         String,
         bool,
         String,
         Option<String>,
+        Option<String>,
     ),
 ) -> Result<Model> {
     let mut spec: ModelSpec = serde_json::from_str(&spec)?;
+    spec.approved_http_url = approved_http_url;
     spec.normalize_capabilities();
     Ok(Model {
         id,
@@ -66,8 +68,8 @@ const AVAILABLE_MODELS: &str = "
                row_number() OVER (ORDER BY m.created_at,m.id) - 1 AS position
         FROM chatgpt_plan_order o JOIN models m ON m.id=o.model_id
     )
-    SELECT r.id,r.spec,r.secret IS NOT NULL,r.key_epoch,r.service_id
-    FROM model_registry r
+    SELECT r.id,r.spec,r.secret IS NOT NULL,r.key_epoch,r.service_id,approved_url
+    FROM model_registry r LEFT JOIN model_service_http_consents USING(service_id)
     LEFT JOIN chatgpt_plan_order o ON o.model_id=r.id
     LEFT JOIN slots s ON s.position=o.position
     WHERE r.id NOT IN (SELECT model_id FROM unavailable_subscription_models)
@@ -88,8 +90,8 @@ pub async fn select_model(
     let row = match id {
         Some(id) => {
             sqlx::query_as(
-                "SELECT id,spec,secret IS NOT NULL,key_epoch,service_id FROM model_registry
-             WHERE id=? AND id NOT IN (SELECT model_id FROM unavailable_subscription_models)",
+                "SELECT id,spec,secret IS NOT NULL,key_epoch,service_id,approved_url FROM model_registry
+             LEFT JOIN model_service_http_consents USING(service_id) WHERE id=? AND id NOT IN (SELECT model_id FROM unavailable_subscription_models)",
             )
             .bind(id)
             .fetch_optional(&mut *db)
@@ -144,20 +146,23 @@ impl Store {
     }
 
     pub async fn model_credentials(&self, id: &str) -> Result<(Model, Option<String>)> {
-        let (spec, blob, key_epoch, env, service_id): (
+        let (spec, blob, key_epoch, env, service_id, approved_http_url): (
             String,
             Option<Vec<u8>>,
             String,
             Option<String>,
             Option<String>,
+            Option<String>,
         ) = sqlx::query_as(
-            "SELECT spec,secret,key_epoch,api_key_env,service_id FROM model_registry WHERE id=?",
+            "SELECT spec,secret,key_epoch,api_key_env,service_id,approved_url FROM model_registry
+             LEFT JOIN model_service_http_consents USING(service_id) WHERE id=?",
         )
         .bind(id)
         .fetch_optional(&self.pool)
         .await?
         .ok_or_else(|| Fault::missing("model"))?;
-        let model = model((id.to_owned(), spec, blob.is_some(), key_epoch, service_id))?;
+        let model = model((id.to_owned(), spec, blob.is_some(), key_epoch, service_id, approved_http_url))?;
+        model.spec.endpoint()?;
         let secret = services::environment_or_secret(env.as_deref(), blob)?;
         Ok((model, secret))
     }
@@ -186,7 +191,6 @@ impl Store {
     ) -> Result<super::RegistryReply> {
         let (model, secret) = self.model_credentials(id).await?;
         if model.spec.auth == ModelAuth::Chatgpt {
-            model.spec.endpoint()?;
             let chatgpt = self.plan_model_access(client, run_id).await?;
             self.check_plan_selection(&chatgpt, &model).await?;
             Ok(super::RegistryReply {
@@ -279,6 +283,7 @@ impl Store {
             .service_id
             .clone()
             .unwrap_or_else(|| previous.as_ref().and_then(|model| model.service_id.clone()));
+        input.spec.approved_http_url = None;
         if let Some(service_id) = &link {
             if input.api_key.is_some() || input.spec.api_key_env.is_some() || input.clear_secret {
                 return Err(Fault::invalid(
@@ -287,6 +292,12 @@ impl Store {
             }
             let service = services::service(&mut tx, service_id).await?;
             input.spec.url = service.url;
+            input.spec.approved_http_url = sqlx::query_scalar(
+                "SELECT approved_url FROM model_service_http_consents WHERE service_id=?",
+            )
+            .bind(service_id)
+            .fetch_optional(&mut *tx)
+            .await?;
         }
         input.spec.validate()?;
         let spec = serde_json::to_string(&input.spec)?;
@@ -354,7 +365,8 @@ impl Store {
             identifier
         };
         let row = sqlx::query_as(
-            "SELECT id,spec,secret IS NOT NULL,key_epoch,service_id FROM model_registry WHERE id=?",
+            "SELECT id,spec,secret IS NOT NULL,key_epoch,service_id,approved_url FROM model_registry
+             LEFT JOIN model_service_http_consents USING(service_id) WHERE id=?",
         )
         .bind(&chosen_id)
         .fetch_one(&mut *tx)

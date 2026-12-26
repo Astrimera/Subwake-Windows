@@ -2269,6 +2269,7 @@
   "v1.servicesShowAll": "顯示全部模型",
   "v1.servicesLinkedView": "查看關聯模型",
   "v1.servicesShowModel": "查看模型",
+  "v1.servicesHttpConsent": "允許此服務使用 HTTP。API 金鑰和對話內容會以明文傳輸，請僅在可信任的網路中使用。",
   "v1.servicesFixedUrl": "若要更換端點，請新增服務。",
   "v1.servicesNameSize": "服務名稱佔 {{n}} / 128 位元組，請縮短。",
   "v1.servicesDeleteBlocked": "請先移除關聯模型，再刪除服務。",

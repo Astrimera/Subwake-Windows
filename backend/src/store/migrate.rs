@@ -281,6 +281,14 @@ pub(super) async fn upgrade(db: &mut SqliteConnection, root: &std::path::Path) -
         ));
     }
     // Additive only. Earlier desktops can still open the database on rollback.
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS model_service_http_consents (
+             service_id TEXT PRIMARY KEY REFERENCES model_services(id) ON DELETE CASCADE,
+             approved_url TEXT NOT NULL
+         )",
+    )
+    .execute(&mut *db)
+    .await?;
     // Creation receipts hold hashes and IDs, never message or settings bodies.
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS chat_creation_receipts (

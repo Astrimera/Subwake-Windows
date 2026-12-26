@@ -154,6 +154,7 @@ async fn run_seed(seed: u64) -> anyhow::Result<()> {
                     name: "SimModel".into(),
                     model: "sim-1".into(),
                     url: "http://127.0.0.1:9/v1".into(),
+                    approved_http_url: None,
                     wire: crate::provider::registry::Wire::ChatCompletions,
                     auth: crate::provider::registry::ModelAuth::Api,
                     context_tokens: 128_000,

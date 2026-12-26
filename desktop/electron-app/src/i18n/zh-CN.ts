@@ -2333,6 +2333,7 @@ export const zhCN = {
     servicesShowAll: "显示全部模型",
     servicesLinkedView: "查看关联模型",
     servicesShowModel: "查看模型",
+    servicesHttpConsent: "允许此服务使用 HTTP。API 密钥和对话内容会以明文传输，请仅在可信网络中使用。",
     servicesFixedUrl: "服务地址固定。更换地址请添加新的服务。",
     servicesNameSize: "服务名 {{n}} / 128 字节，请缩短。",
     servicesDeleteBlocked: "该服务下仍有已登记模型，请先移除关联模型。",

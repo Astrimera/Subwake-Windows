@@ -44,8 +44,8 @@ import type {
   V1SummarySettings,
   V1Wire,
 } from "../../types/protocol";
-import { ModelCredentialFields } from "../ModelCredentialFields";
-import type { ModelCredentialDraft } from "../../lib/modelCredentialDraft";
+import { ModelCredentialFields, ServiceHttpConsent } from "../ModelCredentialFields";
+import { requiresHttpConsent, type ModelCredentialDraft } from "../../lib/modelCredentialDraft";
 import { useI18n } from "../../i18n";
 import { apiProviderName, modelLabel } from "../../lib/modelSelection";
 import { normalizeImportedReasoningEfforts } from "../../lib/reasoningEfforts";
@@ -209,6 +209,7 @@ export interface SettingsPageProps extends SnowControlProps {
 
 
 interface V1ServiceDraft extends ModelCredentialDraft {
+  allowHttp?: boolean;
   name: string;
   url: string;
 }
@@ -1673,6 +1674,7 @@ export function SettingsPage({
   );
 
   const modelFilter = useModelFilter(v1ModelsList, v1ServicesById);
+  const needsHttpConsent = requiresHttpConsent(svcDraft.url);
   const serviceNameSize = new TextEncoder().encode(svcDraft.name.trim()).byteLength;
 
   const v1LinkedCountByService = useMemo(() => {
@@ -1957,7 +1959,9 @@ export function SettingsPage({
       const name = svcDraft.name.trim();
       const url = svcDraft.url.trim();
       if (!name || !url || new TextEncoder().encode(name).byteLength > 128) return;
+      if (needsHttpConsent && !svcDraft.allowHttp) return;
       const payload: V1ServiceInput = {
+        ...(needsHttpConsent ? { allow_insecure_http: true } : {}),
         name,
         url,
         api_key_env: svcDraft.api_key_env.trim() || null,
@@ -1981,7 +1985,7 @@ export function SettingsPage({
         setModelsBusy(false);
       }
     },
-    [svcDraft, svcEditingId, loadV1ModelsSection, closeV1ServiceForm, t]
+    [needsHttpConsent, svcDraft, svcEditingId, loadV1ModelsSection, closeV1ServiceForm, t]
   );
 
   const handleDeleteV1Service = useCallback(
@@ -3454,13 +3458,20 @@ export function SettingsPage({
                     readOnly={Boolean(svcEditingId)}
                     disabled={modelsBusy}
                     onChange={(e) =>
-                      setSvcDraft((prev) => ({ ...prev, url: e.target.value }))
+                      setSvcDraft((prev) => ({ ...prev, url: e.target.value, allowHttp: false }))
                     }
                   />
                   {svcEditingId && <small className="cy-service-help">{t("v1.servicesFixedUrl")}</small>}
                 </label>
               </div>
 
+              {needsHttpConsent && (
+                <ServiceHttpConsent
+                  busy={modelsBusy}
+                  checked={Boolean(svcDraft.allowHttp)}
+                  onChange={(allowHttp) => setSvcDraft((prev) => ({ ...prev, allowHttp }))}
+                />
+              )}
               <ModelCredentialFields
                 value={svcDraft}
                 stored={Boolean(svcEditingId) && svcEditingHasKey}
@@ -3483,7 +3494,7 @@ export function SettingsPage({
                   <button
                     type="submit"
                     className="cy-btn cy-btn-primary cy-btn-sm"
-                    disabled={modelsBusy || serviceNameSize > 128}
+                    disabled={modelsBusy || serviceNameSize > 128 || (needsHttpConsent && !svcDraft.allowHttp)}
                   >
                     {modelsBusy && <IconRefresh size={12} className="cy-spin" />}
                     <span>{modelsBusy ? t("app.saving") : t("app.save")}</span>

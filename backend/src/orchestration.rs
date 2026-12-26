@@ -859,6 +859,7 @@ mod tests {
                 name: name.into(),
                 model: slug.into(),
                 url: "http://127.0.0.1:8000/v1".into(),
+                approved_http_url: None,
                 wire: Wire::ChatCompletions,
                 auth: ModelAuth::Api,
                 context_tokens: 128_000,

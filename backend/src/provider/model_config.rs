@@ -112,6 +112,9 @@ pub struct ModelSpec {
     pub model: String,
     #[serde(default)]
     pub url: String,
+    // Derived exclusively from the linked service. Never trust a submitted model spec.
+    #[serde(skip)]
+    pub(crate) approved_http_url: Option<String>,
     pub wire: Wire,
     #[serde(default, skip_serializing_if = "ModelAuth::is_api")]
     pub auth: ModelAuth,
@@ -331,7 +334,9 @@ impl ModelSpec {
                 "model URL must be HTTP(S) without credentials, query or fragment",
             ));
         }
-        if !crate::extensions::http_endpoint::permits_credentials(&url) {
+        if !crate::extensions::http_endpoint::permits_credentials(&url)
+            && !(self.auth == ModelAuth::Api && self.approved_http_url.as_ref() == Some(&self.url))
+        {
             return Err(Fault::invalid("remote model endpoints require HTTPS; HTTP is supported on loopback"));
         }
         let required = self.wire.path();

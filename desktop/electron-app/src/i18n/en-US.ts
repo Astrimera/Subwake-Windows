@@ -2339,6 +2339,7 @@ export const enUS: DeepString<I18nSchema> = {
     servicesShowAll: "Show all models",
     servicesLinkedView: "View linked models",
     servicesShowModel: "View model",
+    servicesHttpConsent: "Allow HTTP for this service. Your API key and messages will travel unencrypted. Use only on a trusted network.",
     servicesFixedUrl: "Add a new service to use a different endpoint.",
     servicesNameSize: "Service name uses {{n}} / 128 bytes. Shorten it to continue.",
     servicesDeleteBlocked: "Remove models linked to this service before deleting it.",

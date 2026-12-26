@@ -655,6 +655,7 @@ fn parse_chatgpt_models_catalog(body: &Value, base_url: &str) -> Vec<ModelSpec> 
             name,
             model: slug,
             url: base_url.to_owned(),
+            approved_http_url: None,
             wire: Wire::Responses,
             auth: ModelAuth::Chatgpt,
             context_tokens,

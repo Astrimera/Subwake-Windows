@@ -29,7 +29,16 @@ const enMod = await loadTsModule("src/i18n/en-US.ts");
 const v1Adapters = await loadTsModule("src/lib/v1Adapters.ts");
 const v1Delegation = await loadTsModule("src/lib/v1Delegation.ts");
 const prismSettingsMod = await loadTsModule("src/lib/prismSettings.ts");
-const { editModelCredential, modelOriginChanged } = await loadTsModule("src/lib/modelCredentialDraft.ts");
+const { editModelCredential, modelOriginChanged, requiresHttpConsent } = await loadTsModule("src/lib/modelCredentialDraft.ts");
+
+it("only remote HTTP model services need explicit consent", () => {
+  for (const url of ["https://model.invalid", "http://localhost:8080", "http://127.1", "http://127.23.4.5", "http://[::1]", "http://"]) {
+    assert.equal(requiresHttpConsent(url), false, url);
+  }
+  for (const url of ["http://model.invalid/v1", "HTTP://192.168.0.1", "http://localhost.example", "http://127.0.0.1.example", "http://[2001:db8::1]"]) {
+    assert.equal(requiresHttpConsent(url), true, url);
+  }
+});
 
 it("asks about credential reuse only when the model endpoint changes origin", () => {
   const url = "https://provider.example/v1";

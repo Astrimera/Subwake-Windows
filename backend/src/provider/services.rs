@@ -30,9 +30,11 @@ pub struct ServiceInput {
     pub api_key: Option<String>,
     #[serde(default)]
     pub clear_secret: bool,
+    #[serde(default)]
+    pub allow_insecure_http: bool,
 }
 
-pub fn base_url(value: &str) -> Result<Url> {
+fn base_url(value: &str, allow_insecure_http: bool) -> Result<Url> {
     let mut url = Url::parse(value).map_err(|_| Fault::invalid("invalid model service URL"))?;
     if !matches!(url.scheme(), "http" | "https")
         || url.host().is_none()
@@ -45,8 +47,8 @@ pub fn base_url(value: &str) -> Result<Url> {
             "model service URL requires an HTTP(S) base without credentials, query or fragment",
         ));
     }
-    if !crate::extensions::http_endpoint::permits_credentials(&url) {
-        return Err(Fault::invalid("remote model services require HTTPS; HTTP is supported on loopback"));
+    if !allow_insecure_http && !crate::extensions::http_endpoint::permits_credentials(&url) {
+        return Err(Fault::invalid("confirm unencrypted HTTP for this model service or use HTTPS"));
     }
     let raw = url.path().trim_end_matches('/');
     let base = ["/responses", "/chat/completions", "/models"]
@@ -77,10 +79,12 @@ impl Store {
         &self,
         identifier: Option<&str>,
         mut input: ServiceInput,
-        preserve_credential: bool,
+        agent_request: bool,
     ) -> Result<ModelService> {
         nonempty(&input.name, 128, "model service name")?;
-        let url = base_url(&input.url)?.to_string();
+        let base = base_url(&input.url, input.allow_insecure_http && !agent_request)?;
+        let needs_consent = !crate::extensions::http_endpoint::permits_credentials(&base);
+        let url = base.to_string();
         if let Some(env) = &input.api_key_env {
             secret::validate_env(env)?
         }
@@ -99,7 +103,7 @@ impl Store {
                     "register a new service to change its endpoint",
                 ));
             }
-            if preserve_credential {
+            if agent_request {
                 input.api_key_env.clone_from(&before.api_key_env);
             }
             let clear = input.clear_secret || input.api_key_env.is_some();
@@ -128,6 +132,13 @@ impl Store {
                 .bind(credentials).bind(id()).bind(now()).execute(&mut *tx).await?;
             identifier
         };
+        if needs_consent {
+            sqlx::query("INSERT OR REPLACE INTO model_service_http_consents(service_id,approved_url) VALUES(?,?)")
+                .bind(&id)
+                .bind(&url)
+                .execute(&mut *tx)
+                .await?;
+        }
         let saved = service(&mut tx, &id).await?;
         emit(&mut tx, "model.service_changed", json!({"id":id})).await?;
         self.commit(tx).await?;
@@ -171,13 +182,14 @@ impl Store {
     }
 
     pub async fn discover_models(&self, client: &Client, service_id: &str) -> Result<Value> {
-        let (base, env, stored): (String, Option<String>, Option<Vec<u8>>) =
-            sqlx::query_as("SELECT url,api_key_env,secret FROM model_services WHERE id=?")
+        let (base, env, stored, approved): (String, Option<String>, Option<Vec<u8>>, bool) =
+            sqlx::query_as("SELECT url,api_key_env,secret,approved_url IS url
+                FROM model_services LEFT JOIN model_service_http_consents ON service_id=id WHERE id=?")
                 .bind(service_id)
                 .fetch_optional(&self.pool)
                 .await?
                 .ok_or_else(|| Fault::missing("model service"))?;
-        let mut url = base_url(&base)?;
+        let mut url = base_url(&base, approved)?;
         let path = format!("{}/models", url.path().trim_end_matches('/'));
         url.set_path(&path);
         let mut call = crate::extensions::http_endpoint::client(client, &url)?.get(url).timeout(Duration::from_secs(20));
@@ -279,11 +291,63 @@ mod discovery_tests {
     use super::*;
 
     #[test]
-    fn only_local_models_can_use_plain_http() {
+    fn remote_model_services_require_explicit_http_consent() {
         for url in ["http://localhost:8800/v1", "http://127.0.0.1:8800/v1", "http://[::1]:8800/v1", "https://example.org/v1"] {
-            assert!(base_url(url).is_ok());
+            assert!(base_url(url, false).is_ok());
         }
-        assert!(base_url("http://example.org/v1").is_err());
+        assert!(base_url("http://example.org/v1", false).is_err());
+        assert!(base_url("http://example.org/v1", true).is_ok());
+        for url in ["http://user@example.org", "ftp://example.org", "http://example.org/?key=x", "http://example.org/#x"] {
+            assert!(base_url(url, true).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn remote_model_service_consent_is_scoped_and_survives_reopen() -> anyhow::Result<()> {
+        use crate::provider::capabilities::probe::ProbeInput;
+        use axum::{Json, Router, routing::{get, post}};
+
+        // Exercise the remote-host path without using DNS or sending data off-device.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let client = Client::builder().no_proxy().resolve("model.invalid", addr).build()?;
+        let app = Router::new()
+            .route("/v1/models", get(|| async { Json(json!({"data":[{"id":"sample"}]})) }))
+            .route("/v1/chat/completions", post(|Json(body): Json<Value>| async move {
+                let text = body.to_string();
+                let start = text.find("SUBWAKE-").unwrap();
+                let marker = &text[start..start + 18];
+                Json(json!({"choices":[{"message":{"role":"assistant","content":marker},"finish_reason":"stop"}]}))
+            }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::tempdir()?;
+        let path = dunce::canonicalize(dir.path())?;
+        let store = Store::open(path.clone()).await?;
+        let url = format!("http://model.invalid:{}/v1", addr.port());
+        let service_input = |allowed: bool| serde_json::from_value::<ServiceInput>(json!({
+            "name":"Fixture", "url":format!("{url}/models"), "allow_insecure_http":allowed
+        }));
+        assert!(store.save_model_service(None, service_input(false)?, false).await.is_err());
+        assert!(store.save_model_service(None, service_input(true)?, true).await.is_err());
+        let service = store.save_model_service(None, service_input(true)?, false).await?;
+        assert_eq!(service.url, url);
+        let input = json!({"spec":{"name":"Fixture","model":"sample","wire":"chat_completions","stream":false,"url":url}});
+        assert!(store.save_model(None, serde_json::from_value(input.clone())?).await.is_err());
+        let model = store.link_model(&service.id, serde_json::from_value(input)?).await?;
+        drop(store);
+        let store = Store::open(path).await?;
+        let found = store.discover_models(&client, &service.id).await?;
+        assert_eq!(found["models"][0]["registered_model_ids"], json!([model.id]));
+        let result = store.probe_model_capabilities(&client, &model.id, ProbeInput {
+            checks: vec!["text".to_string()],
+        }).await?;
+        let result = serde_json::to_value(result)?;
+        assert_eq!(result["checks"]["text"]["status"], "verified", "{result}");
+        let mut changed = model.spec;
+        changed.url.push_str("/elsewhere");
+        assert!(changed.endpoint().is_err());
+        server.abort();
+        Ok(())
     }
 
     #[test]

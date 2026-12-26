@@ -2283,6 +2283,7 @@ export interface V1ModelService {
 }
 
 export interface V1ServiceInput {
+  allow_insecure_http?: boolean;
   name: string;
   url: string;
   api_key_env?: string | null;

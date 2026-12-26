@@ -2269,6 +2269,7 @@
   "v1.servicesShowAll": "Voir tous les modèles",
   "v1.servicesLinkedView": "Voir les modèles liés",
   "v1.servicesShowModel": "Voir le modèle",
+  "v1.servicesHttpConsent": "Autoriser HTTP pour ce service. La clé API et les messages seront transmis en clair. Utilisez cette option uniquement sur un réseau de confiance.",
   "v1.servicesFixedUrl": "Ajoutez un service pour changer de point de terminaison.",
   "v1.servicesNameSize": "Nom du service : {{n}} / 128 octets. Raccourcissez-le.",
   "v1.servicesDeleteBlocked": "Retirez les modèles liés avant de supprimer le service.",

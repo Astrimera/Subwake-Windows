@@ -2269,6 +2269,7 @@
   "v1.servicesShowAll": "Alle Modelle anzeigen",
   "v1.servicesLinkedView": "Verknüpfte Modelle anzeigen",
   "v1.servicesShowModel": "Modell anzeigen",
+  "v1.servicesHttpConsent": "HTTP für diesen Dienst erlauben. API-Schlüssel und Nachrichten werden unverschlüsselt übertragen. Nur in vertrauenswürdigen Netzwerken verwenden.",
   "v1.servicesFixedUrl": "Füge für einen anderen Endpunkt einen neuen Dienst hinzu.",
   "v1.servicesNameSize": "Dienstname: {{n}} / 128 Byte. Bitte kürzen.",
   "v1.servicesDeleteBlocked": "Entferne vor dem Löschen des Dienstes die verknüpften Modelle.",

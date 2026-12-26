@@ -4,6 +4,16 @@ export interface ModelCredentialDraft {
   clear_secret: boolean;
 }
 
+// Mirror http_endpoint::loopback_http after WHATWG URL normalization.
+export function requiresHttpConsent(value: string): boolean {
+  try {
+    const { protocol, hostname } = new URL(value);
+    return protocol === "http:" && !/^(localhost|127\.\d+\.\d+\.\d+|\[::1\])$/.test(hostname);
+  } catch {
+    return false;
+  }
+}
+
 // Match the origin check in provider/registry.rs. Editing a route on the
 // same service does not rebind the stored key to a different provider.
 export function modelOriginChanged(original: string, draft: string): boolean {

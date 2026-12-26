@@ -2,6 +2,21 @@ import { useI18n } from "../i18n";
 import { editModelCredential, type ModelCredentialDraft } from "../lib/modelCredentialDraft";
 import { IconEye, IconEyeOff } from "./Icons";
 
+export function ServiceHttpConsent({ busy, checked, onChange }: {
+  busy: boolean;
+  checked: boolean;
+  onChange: (checked: boolean) => void;
+}) {
+  const { t } = useI18n();
+  return (
+    <label className="cy-checkbox-row cy-service-http-consent">
+      <input type="checkbox" required disabled={busy} checked={checked}
+        onChange={(event) => onChange(event.target.checked)} />
+      <span>{t("v1.servicesHttpConsent")}</span>
+    </label>
+  );
+}
+
 interface Props {
   value: ModelCredentialDraft;
   stored: boolean;

@@ -16,8 +16,8 @@ import type {
   V1SummarySettings,
   V1Wire,
 } from "../types/protocol";
-import { ModelCredentialFields } from "./ModelCredentialFields";
-import { modelOriginChanged, type ModelCredentialDraft } from "../lib/modelCredentialDraft";
+import { ModelCredentialFields, ServiceHttpConsent } from "./ModelCredentialFields";
+import { requiresHttpConsent, modelOriginChanged, type ModelCredentialDraft } from "../lib/modelCredentialDraft";
 import { useI18n } from "../i18n";
 import { apiProviderName, modelLabel } from "../lib/modelSelection";
 import { DEFAULT_REASONING_EFFORTS, normalizeImportedReasoningEfforts } from "../lib/reasoningEfforts";
@@ -89,6 +89,7 @@ interface ModelDraft extends ModelCredentialDraft {
 }
 
 interface ServiceDraft extends ModelCredentialDraft {
+  allowHttp?: boolean;
   name: string;
   url: string;
 }
@@ -353,6 +354,7 @@ export function ModelsModal({
   );
 
   const modelFilter = useModelFilter(models, servicesById);
+  const needsHttpConsent = requiresHttpConsent(serviceDraft.url);
   const serviceNameSize = new TextEncoder().encode(serviceDraft.name.trim()).byteLength;
 
   const linkedCountByService = useMemo(() => {
@@ -909,7 +911,9 @@ export function ModelsModal({
       const url = serviceDraft.url.trim();
       if (!name || !url || new TextEncoder().encode(name).byteLength > 128) return;
 
+      if (needsHttpConsent && !serviceDraft.allowHttp) return;
       const payload: V1ServiceInput = {
+        ...(needsHttpConsent ? { allow_insecure_http: true } : {}),
         name,
         url,
         api_key_env: serviceDraft.api_key_env.trim() || null,
@@ -937,7 +941,7 @@ export function ModelsModal({
         setBusy(false);
       }
     },
-    [serviceDraft, editingServiceId, fetchCatalog, notifyParentRefresh, onToast, closeServiceForm, t]
+    [needsHttpConsent, serviceDraft, editingServiceId, fetchCatalog, notifyParentRefresh, onToast, closeServiceForm, t]
   );
 
   const handleDeleteService = useCallback(
@@ -1722,13 +1726,20 @@ export function ModelsModal({
             readOnly={Boolean(editingServiceId)}
             disabled={busy}
             onChange={(event) =>
-              setServiceDraft((prev) => ({ ...prev, url: event.target.value }))
+              setServiceDraft((prev) => ({ ...prev, url: event.target.value, allowHttp: false }))
             }
           />
           {editingServiceId && <small className="cy-service-help">{t("v1.servicesFixedUrl")}</small>}
         </label>
       </div>
 
+      {needsHttpConsent && (
+        <ServiceHttpConsent
+          busy={busy}
+          checked={Boolean(serviceDraft.allowHttp)}
+          onChange={(allowHttp) => setServiceDraft((prev) => ({ ...prev, allowHttp }))}
+        />
+      )}
       <ModelCredentialFields
         value={serviceDraft}
         stored={Boolean(editingServiceId) && editingServiceHasKey}
@@ -1751,7 +1762,7 @@ export function ModelsModal({
           <button
             type="submit"
             className="cy-btn cy-btn-primary cy-btn-sm"
-            disabled={busy || serviceNameSize > 128}
+            disabled={busy || serviceNameSize > 128 || (needsHttpConsent && !serviceDraft.allowHttp)}
           >
             {busy && <IconRefresh size={12} className="cy-spin" />}
             <span>{busy ? t("app.saving") : t("app.save")}</span>

@@ -2269,6 +2269,7 @@
   "v1.servicesShowAll": "すべてのモデルを表示",
   "v1.servicesLinkedView": "関連モデルを表示",
   "v1.servicesShowModel": "モデルを表示",
+  "v1.servicesHttpConsent": "このサービスで HTTP を許可します。API キーと会話の内容は暗号化されずに送信されます。信頼できるネットワークでのみ使用してください。",
   "v1.servicesFixedUrl": "接続先の変更にはサービスを追加してください。",
   "v1.servicesNameSize": "サービス名は {{n}} / 128 バイトです。短くしてください。",
   "v1.servicesDeleteBlocked": "先に関連モデルを削除してください。",

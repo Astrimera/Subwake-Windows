@@ -1291,6 +1291,15 @@
   gap: 10px;
 }
 
+.cy-service-http-consent {
+  background: color-mix(in srgb, #e89214 10%, transparent);
+  border: 1px solid color-mix(in srgb, #e89214 35%, transparent);
+  border-radius: 10px;
+  padding: 10px 12px;
+  color: var(--fg-primary);
+  line-height: 1.5;
+}
+
 .cy-service-help {
   color: var(--fg-secondary);
   font-size: 12px;

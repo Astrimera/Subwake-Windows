@@ -31,9 +31,10 @@ async fn list(State(s): State<Arc<Service>>) -> Result<Json<Value>> {
 }
 async fn save(
     State(s): State<Arc<Service>>,
+    agent: Option<axum::Extension<super::agent_app::AgentRequest>>,
     Body(input): Body<ServiceInput>,
 ) -> Result<Json<Value>> {
-    Ok(Json(json!(s.store.save_model_service(None, input, false).await?)))
+    Ok(Json(json!(s.store.save_model_service(None, input, agent.is_some()).await?)))
 }
 async fn update(
     State(s): State<Arc<Service>>,

@@ -2269,6 +2269,7 @@
   "v1.servicesShowAll": "Ver todos los modelos",
   "v1.servicesLinkedView": "Ver modelos vinculados",
   "v1.servicesShowModel": "Ver modelo",
+  "v1.servicesHttpConsent": "Permitir HTTP para este servicio. La clave de API y los mensajes se enviarán sin cifrar. Úsalo solo en redes de confianza.",
   "v1.servicesFixedUrl": "Añade un servicio para usar otro endpoint.",
   "v1.servicesNameSize": "El nombre ocupa {{n}} / 128 bytes. Acórtalo.",
   "v1.servicesDeleteBlocked": "Quita los modelos vinculados antes de borrar el servicio.",
