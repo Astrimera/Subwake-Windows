@@ -3,9 +3,17 @@ import { useI18n } from "../../i18n";
 import { findSettings, settingsShortcuts, type SettingsSectionId, type SettingsTarget } from "../../lib/settingsSearch";
 import { PageSearch } from "./PageSearch";
 
-type Item = { id: SettingsSectionId; label: string; accent: string; icon: React.ReactNode };
+const categories = ["connectionGroup", "agentGroup", "appGroup", "dataGroup"] as const;
+export type SettingsNavItem = {
+  group: typeof categories[number];
+  id: SettingsSectionId;
+  label: string;
+  accent: "blue" | "indigo" | "emerald" | "amber" | "cyan" | "violet" | "coral" | "purple" | "gold";
+  icon: React.ReactNode;
+  available?: boolean;
+};
 type Props = {
-  items: Item[];
+  items: SettingsNavItem[];
   section: SettingsSectionId;
   edited: Partial<Record<SettingsSectionId, boolean>>;
   smooth: boolean;
@@ -22,13 +30,10 @@ export function SettingsNavigation({ items, section, edited, smooth, developerMo
   const [cursor, setCursor] = useState(0);
   const filtering = Boolean(query.trim());
   const shortcuts = useMemo(() => settingsShortcuts(t, developerMode), [t, developerMode]);
-  const hits = useMemo(() => findSettings(shortcuts, query), [shortcuts, query]);
+  const hits = useMemo(() => findSettings(shortcuts, query).filter(
+    hit => items.some(item => item.id === hit.target.section)
+  ), [shortcuts, query, items]);
   const index = Math.min(cursor, hits.length - 1);
-  const groups: { name: string; ids: SettingsSectionId[] }[] = [
-    { name: t("settings.connectionGroup"), ids: ["models", "cli"] },
-    { name: t("settings.agentGroup"), ids: ["intensity", "orchestration", "architecture", "prompts"] },
-    { name: t("settings.appGroup"), ids: ["general", "permissions", "projects", "memory"] },
-  ];
   function search(text: string) {
     setQuery(text);
     setCursor(0);
@@ -37,13 +42,22 @@ export function SettingsNavigation({ items, section, edited, smooth, developerMo
   // Avoid scrollIntoView: only the rail scrolls, never the room or pane behind it.
   React.useLayoutEffect(() => {
     const rail = nav.current;
-    const selected = rail?.querySelector<HTMLElement>('[aria-selected="true"]');
-    if (!rail || !selected) return;
-    const item = selected.getBoundingClientRect();
-    const viewport = rail.getBoundingClientRect();
-    if (item.top < viewport.top) rail.scrollTop -= viewport.top - item.top;
-    else if (item.bottom > viewport.bottom) rail.scrollTop += item.bottom - viewport.bottom;
-  }, [index, section, query]);
+    if (!rail) return;
+    const revealSelection = () => {
+      const selected = rail.querySelector<HTMLElement>('[aria-selected="true"]');
+      if (!selected) return;
+      const item = selected.getBoundingClientRect();
+      const viewport = rail.getBoundingClientRect();
+      if (item.top < viewport.top) rail.scrollTop -= viewport.top - item.top + 4;
+      else if (item.bottom > viewport.bottom) rail.scrollTop += item.bottom - viewport.bottom + 4;
+    };
+    revealSelection();
+    const observer = new ResizeObserver(revealSelection);
+    observer.observe(rail);
+    const list = rail.querySelector(filtering ? '[role="listbox"]' : '[role="tablist"]');
+    if (list) observer.observe(list);
+    return () => observer.disconnect();
+  }, [index, section, query, filtering]);
   const go = (target: SettingsTarget) => {
     search("");
     onNavigate(target);
@@ -90,19 +104,20 @@ export function SettingsNavigation({ items, section, edited, smooth, developerMo
         {filtering && !hits.length && <p className="cy-settings-no-hits" role="status">{t("settings.noMatchingSettings")}</p>}
         {!filtering && (
           <div role="tablist" aria-label={t("settings.title")} aria-orientation="vertical" onKeyDown={stepTabs}>
-            {groups.map(group => {
-              const entries = items.filter(item => group.ids.includes(item.id));
+            {categories.map(group => {
+              const entries = items.filter(item => item.group === group);
+              if (!entries.length) return null;
               const current = entries.findIndex(item => item.id === section);
               return (
-                <React.Fragment key={group.name}>
-                  <div className="cy-settings-category" aria-hidden="true">{group.name}</div>
+                <React.Fragment key={group}>
+                  <div className="cy-settings-category" aria-hidden="true">{t(`settings.${group}`)}</div>
                   <div className="cy-settings-nav-group" role="presentation">
                     {smooth && current >= 0 && (
                       <span className="cy-settings-selection" aria-hidden="true"
                         style={{ transform: "translateY(" + current * 100 + "%)" }} />
                     )}
                     {entries.map(item => (
-                      <button key={item.id} type="button" role="tab" data-section={item.id}
+                      <button key={item.id} type="button" role="tab" data-section={item.id} title={item.label}
                         aria-selected={item.id === section} tabIndex={item.id === section ? 0 : -1}
                         className={"cy-settings-nav-item" + (item.id === section ? " is-active" : "")}
                         onClick={() => onNavigate({ section: item.id })}>

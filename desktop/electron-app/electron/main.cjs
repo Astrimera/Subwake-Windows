@@ -46,7 +46,7 @@ const {
 } = require("./coordinatorClient.cjs");
 const { desktopLocale, desktopStrings, trayCount, formatTrayTooltip, localizeMenuRoles } = require("./desktopLocale.cjs");
 const { DesktopUpdater } = require("./desktopUpdater.cjs");
-const { installationInfo } = require("./updateReleases.cjs");
+const { installationInfo, fetchUpdate } = require("./updateReleases.cjs");
 const { prepareUpdateInstaller } = require("./updateInstall.cjs");
 const { listenForAgentRestart } = require("./agentRestart.cjs");
 const { parseAgentRoleToml } = require("./nativeAppServerClient.cjs");
@@ -3299,7 +3299,7 @@ if (!gotSingleInstanceLock) {
     desktopUpdater = new DesktopUpdater({
       userData: app.getPath("userData"),
       ...installationInfo(process.execPath, app.getAppPath()),
-      fetch: (url, options) => net.fetch(url, options),
+      fetch: (url, options, hosts) => fetchUpdate(net, url, options, hosts),
       onChange: (state) => {
         if (process.platform === "win32") updateTaskbarProgress(mainWindow, state);
         const contents = mainWindow?.webContents;

@@ -324,9 +324,11 @@
   min-height: 0;
   flex: 1;
   overflow: auto;
-  scrollbar-width: thin;
   overscroll-behavior: contain;
 }
+.cy-settings-nav::-webkit-scrollbar { width: 5px; }
+.cy-settings-nav::-webkit-scrollbar-thumb { background: color-mix(in srgb, var(--nav-muted) 32%, transparent); }
+.cy-settings-nav::-webkit-scrollbar-thumb:hover { background: var(--nav-muted); }
 .cy-settings-category {
   color: var(--nav-muted);
   font-weight: 540;
@@ -341,7 +343,7 @@
   background: none;
 }
 .cy-app-root .cy-settings-nav-item {
-  height: 38px;
+  height: var(--row-height, 38px);
   font-size: 13.5px;
   color: var(--fg-primary);
 }
@@ -430,11 +432,16 @@
   .cy-app-root .cy-settings-rail { width: 212px; }
   .cy-app-root .cy-settings-section-title { font-size: 20px; }
 }
-@media (max-height: 700px) {
-  .cy-app-root .cy-settings-category { margin: 8px 9px 2px; }
+@media (max-height: 1040px) {
+  .cy-app-root .cy-settings-category { margin: 9px 9px 3px; }
+  .cy-app-root .cy-settings-category:first-child { margin-top: 3px; }
+  .cy-app-root .cy-settings-rail .cy-settings-nav-group { --row-height: 34px; }
   .cy-app-root .cy-settings-rail-footer { padding: 4px 0 0; }
 }
-.cy-app-root .cy-settings-page .cy-christmas-card { margin: 0; border-top: 1px solid var(--nav-line); }
+.cy-settings-page .cy-page-card-title-row > .cy-page-card-icon + div {
+  min-width: 0;
+  flex: 1 1 0;
+}
 /* Allow enough vertical room for wrapped English titles in the schedules tab. */
 .cy-app-root:not([data-room-mode]) .cy-page-stage .cy-work-panel.is-page > .cy-work-header {
   padding-block: 10px;

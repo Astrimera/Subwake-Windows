@@ -108,14 +108,71 @@ function selectUpdate(releases, { currentVersion, repository }, channel) {
   return newest;
 }
 
-async function openResponse(fetch, url, hosts, headers, signal) {
-  const response = await fetch(url, { headers, signal, credentials: "omit", cache: "no-store" });
-  const finalUrl = new URL(response.url);
-  if (finalUrl.protocol !== "https:" || !hosts.has(finalUrl.hostname) || !response.ok || !response.body) {
-    await response.body?.cancel().catch(() => {});
-    throw new Error(`Unexpected update response (${response.status})`);
+function assertUpdateUrl(raw, hosts) {
+  if (!URL.canParse(raw)) throw new Error("Invalid update URL");
+  const target = new URL(raw);
+  if (target.protocol !== "https:" || target.username || target.password ||
+      target.port || !hosts.has(target.hostname)) {
+    throw new Error("Unexpected update source");
   }
-  return response;
+}
+
+// Electron net.fetch can return an empty Response.url even after a redirect.
+// Track the actual hops with ClientRequest and authorize each before following it.
+function fetchUpdate(net, url, { headers, signal, credentials, cache }, hosts) {
+  return new Promise((resolve, reject) => {
+    signal.throwIfAborted();
+    assertUpdateUrl(url, hosts);
+    const request = net.request({ url, headers, credentials, cache, redirect: "manual" });
+    let current = url;
+    let redirects = 0;
+    let stream;
+    const fail = (error) => {
+      if (stream) stream.destroy(error);
+      else reject(error);
+    };
+    const cancel = () => {
+      fail(signal.reason);
+      request.abort();
+    };
+    signal.addEventListener("abort", cancel, { once: true });
+    request.once("close", () => signal.removeEventListener("abort", cancel));
+    request.on("error", fail);
+    request.on("redirect", (_status, _method, next) => {
+      try {
+        if (++redirects > 5) throw new Error("Too many update redirects");
+        assertUpdateUrl(next, hosts);
+        current = next;
+        request.followRedirect();
+      } catch (error) {
+        reject(error);
+        request.abort();
+      }
+    });
+    request.once("response", (response) => {
+      stream = response;
+      const status = response.statusCode;
+      const body = Readable.toWeb(response, {
+        strategy: { highWaterMark: 256 * 1024, size: chunk => chunk.byteLength },
+      });
+      response.once("aborted", () => fail(new Error("Update response interrupted")));
+      response.once("close", () => { if (!response.readableEnded) request.abort(); });
+      resolve({ status, ok: status >= 200 && status < 300, url: current, body });
+    });
+    request.end();
+  });
+}
+
+async function openResponse(fetch, url, hosts, headers, signal) {
+  const response = await fetch(url, { headers, signal, credentials: "omit", cache: "no-store" }, hosts);
+  try {
+    assertUpdateUrl(response.url, hosts);
+    if (!response.ok || !response.body) throw new Error(`Unexpected update response (${response.status})`);
+    return response;
+  } catch (error) {
+    await response.body?.cancel().catch(() => {});
+    throw error;
+  }
 }
 
 async function findUpdate(fetch, installation, channel, signal) {
@@ -192,4 +249,4 @@ async function downloadInstaller(fetch, update, destination, report, signal) {
   }
 }
 
-module.exports = { readInstallation, installationInfo, isRepository, parseVersion, compareVersions, selectUpdate, findUpdate, verifyInstaller, downloadInstaller, SETUP_NAME, MAX_INSTALLER_BYTES };
+module.exports = { fetchUpdate, readInstallation, installationInfo, isRepository, parseVersion, compareVersions, selectUpdate, findUpdate, verifyInstaller, downloadInstaller, SETUP_NAME, MAX_INSTALLER_BYTES };

@@ -13,10 +13,14 @@ const model = id => ({ id, spec: {
 } });
 const initial = [model("A"), model("B")];
 let prompts = { developer_mode: true, revision: 1, enabled: true, layer: "developer", content: "saved", presets: [] };
-let emit, releaseSave, savedPrompt, promptReads = 0;
+let emit, releaseSave, savedPrompt, promptReads = 0, configReads = 0;
 window.subwake = {
   onV1Event(handler) { emit = handler; return () => { emit = null; }; },
   getDesktopPreferences: async () => ({}),
+  readCodexConfig: async () => {
+    configReads++;
+    return { path: "", exists: true, content: "# original", revision: "fixture" };
+  },
   async v1Request(method, path, body) {
     if (method === "PUT") {
       writes.push(path);
@@ -68,11 +72,65 @@ const showModal = id => render(<ModelsModal open={!!id} initialEditModelId={id}
   onToast={() => {}} onClose={() => errors.push("Old save closed new editor")} />);
 const modalModel = () => find('.is-focused-form input[type="text"]')?.value;
 const settings = props => render(<SettingsPage v1Capabilities={capabilities} projects={[]} themePref="light"
+  desktopUpdate={{ phase: "idle", enabled: true, channel: "stable", currentVersion: "0.4.1" }}
+  onOpenHarnessImport={() => {}} onToggleUi3dMode={() => {}}
+  globalPermissions={{ permissions: { write: "ask", shell: "ask", mcp: "ask" }, full_access: false }}
+  onChangeGlobalPermissions={() => {}}
   chatAppearance={{ chatStyle: "minimal", accentColor: null }} v1PromptInjectionSettings={prompts}
   onPromptInjectionSettingsSaved={updated => { prompts = updated; settings(props); }} {...props} />);
 const modelName = () => find(".cy-custom-model-list .cy-custom-model-name")?.textContent;
 const serviceName = () => find(".cy-service-list .cy-custom-model-name")?.textContent;
 const automatic = () => find(".cy-summary-auto-row button")?.getAttribute("aria-checked");
+
+const tab = section => find('button[role="tab"][data-section="' + section + '"]');
+const selected = section => tab(section)?.getAttribute("aria-selected") === "true";
+async function openSection(section) {
+  if (!tab(section)) throw Error("Missing section " + section);
+  tab(section).click();
+  await wait(() => selected(section), "Open " + section);
+}
+async function checkCatalog(expectedModel, expectedService, expectedAutomatic) {
+  await openSection("models");
+  await wait(() => modelName() === expectedModel, "Model " + expectedModel);
+  if (serviceName() || automatic()) throw Error("Mixed model sections");
+  await openSection("services");
+  await wait(() => serviceName() === expectedService, "Service " + expectedService);
+  await openSection("modelDefaults");
+  if (automatic() !== expectedAutomatic) throw Error("Unexpected summary setting");
+}
+async function checkSections() {
+  for (const [section, anchors] of Object.entries({
+    subscription: ["subscription"], general: ["language", "notification", "tray"],
+    appearance: ["theme", "accent", "scale"], chat: ["chat-style", "density", "coordinator"],
+    motion: ["room", "smooth", "snow"], shortcuts: ["shortcuts"], imports: ["imports"],
+    developer: ["developer"], updates: ["updates"], permissions: ["supervision"],
+  })) {
+    await openSection(section);
+    const actual = Array.from(document.querySelectorAll("main [data-setting]"), node => node.dataset.setting);
+    if (actual.sort().join() !== anchors.sort().join()) throw Error(section + " includes " + actual);
+  }
+  await openSection("general");
+  if (configReads) throw Error("Opened Codex configuration outside its page");
+  await openSection("config");
+  if (find('[data-setting="supervision"]')) throw Error("Mixed global and Codex permissions");
+  find(".cy-card-collapse-trigger").click();
+  const config = () => find(".cy-raw-config-textarea");
+  await wait(() => config()?.value === "# original" && !config().disabled, "Read fixture config");
+  Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(config(), "# draft");
+  config().dispatchEvent(new Event("input", { bubbles: true }));
+  await wait(() => tab("config").querySelector(".cy-settings-draft-dot"), "Mark Codex draft");
+  await openSection("general");
+  await openSection("config");
+  if (configReads !== 1 || config()?.value !== "# draft") throw Error("Lost unsaved config");
+  const box = find(".cy-settings-rail input[data-page-search]");
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(box, "自动更新");
+  box.dispatchEvent(new Event("input", { bubbles: true }));
+  await wait(() => find('[role="option"][aria-selected="true"]'), "Find updates");
+  box.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+  await wait(() => selected("updates") && document.activeElement?.dataset.setting === "updates", "Focus update controls");
+  tab("updates").dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
+  await wait(() => selected("projects"), "Navigate to next group");
+}
 
 window.result = (async () => {
   showModal("A");
@@ -99,17 +157,16 @@ window.result = (async () => {
   await wait(() => pending.length === 1 && emit, "Initial catalog");
   emit({ kind: "model.saved" });
   pending[1].resolve({ models: [model("new")], service: "new service", automatic: false });
-  await wait(() => modelName() === "new" && serviceName() === "new service" && automatic() === "false", "Event");
+  await checkCatalog("new", "new service", "false");
   pending[0].resolve({ models: [model("old")], service: "old service", automatic: true });
   await tick();
-  if (modelName() !== "new" || serviceName() !== "new service" || automatic() !== "false") {
-    throw Error("Initial snapshot overwrote event");
-  }
+  await checkCatalog("new", "new service", "false");
+  if (pending.length !== 2) throw Error("Navigating model sections restarted the refresh");
   emit({ kind: "summary.settings" });
   settings({ v1Models: [model("external")], summarySettings: { automatic: true, model_id: null } });
   pending[2].resolve({ models: [model("old")], service: "next service", automatic: false });
-  await wait(() => serviceName() === "next service", "Service refresh");
-  if (modelName() !== "external" || automatic() !== "true") throw Error("External data overwritten");
+  await checkCatalog("external", "next service", "true");
+  await checkSections();
 
   settings({ requestedSection: { section: "prompts", nonce: 1 } });
   const editor = () => find("#cy-pi-global-textarea");
@@ -117,14 +174,23 @@ window.result = (async () => {
   Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set.call(editor(), "unsaved edit");
   editor().dispatchEvent(new Event("input", { bubbles: true }));
   await wait(() => find(".cy-pi-dirty-dot"), "Edited draft");
-  settings({ requestedSection: { section: "general", nonce: 2 } });
-  const toggle = () => find('[aria-labelledby="cy-dev-mode-label"]');
+  settings({ requestedSection: { section: "developer", nonce: 2 } });
+  const toggle = () => find('button[role="switch"][aria-labelledby="cy-dev-mode-label"]');
   await wait(toggle, "Developer toggle");
+  const devCard = toggle().closest(".cy-page-card");
+  if (devCard.querySelector(".cy-page-card-desc, .cy-setting-desc") ||
+      !devCard.querySelector("#cy-dev-mode-label")?.textContent.trim()) {
+    throw Error("Keep developer mode labelled without explanatory text");
+  }
   for (const enabled of ["false", "true"]) {
     toggle().click();
     await wait(() => toggle()?.getAttribute("aria-checked") === enabled && !toggle().disabled, "Toggle " + enabled);
+    if (devCard.querySelectorAll("button").length !== 1 || devCard.querySelector("button") !== toggle()) {
+      throw Error("Developer mode should only have a switch");
+    }
+    if (Boolean(tab("prompts")) !== (enabled === "true")) throw Error("Prompt navigation visibility");
   }
-  find(".cy-pi-dev-controls .cy-btn").click();
+  await openSection("prompts");
   const save = () => find(".cy-pi-footer .cy-btn-primary");
   await wait(() => editor()?.offsetWidth && editor().value === "unsaved edit" && !save().disabled, "Restore draft");
   save().click();

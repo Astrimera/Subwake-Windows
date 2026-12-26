@@ -1,6 +1,6 @@
 import { DEFAULT_CONTEXT_TOKENS, isAstra63 } from "../../lib/modelDefaults";
 import { languageOptions } from "../../i18n";
-import { SettingsNavigation } from "./SettingsNavigation";
+import { SettingsNavigation, type SettingsNavItem } from "./SettingsNavigation";
 import type { SettingsSectionId, SettingsTarget } from "../../lib/settingsSearch";
 import { measureChatTitle } from "../../lib/composerDraft";
 import { createRefreshGuard } from "../../lib/chatRefresh";
@@ -89,6 +89,9 @@ import {
   IconBell,
   IconBook,
   IconBox3d,
+  IconChat,
+  IconCode,
+  IconSettings,
   IconCheck,
   IconChevronDown,
   IconChevronRight,
@@ -973,7 +976,7 @@ export function SettingsPage({
     rawConfigLoaded && rawConfigContent !== rawConfigSavedContent;
   const rawConfigDirtyRef = useRef(rawConfigDirty);
   rawConfigDirtyRef.current = rawConfigDirty;
-  useEffect(() => trackDraft("permissions", rawConfigDirty), [rawConfigDirty, trackDraft]);
+  useEffect(() => trackDraft("config", rawConfigDirty), [rawConfigDirty, trackDraft]);
   const rawConfigLoadedRef = useRef(rawConfigLoaded);
   rawConfigLoadedRef.current = rawConfigLoaded;
 
@@ -1076,7 +1079,7 @@ export function SettingsPage({
     }
   }, []);
 
-  const loadPermissionsSection = useCallback(async () => {
+  const loadCodexConfigSection = useCallback(async () => {
     if (!hasDesktopBridge()) {
       setPermissionsLoading(false);
       return;
@@ -1195,9 +1198,12 @@ export function SettingsPage({
     if (hasV1Bridge && (section === "memory" || !haveCapabilities)) void loadV1Diagnostics();
   }, [section, hasV1Bridge, haveCapabilities, loadV1Diagnostics]);
 
+  // These pages share one catalog. Switching between them must not restart an in-flight refresh.
+  const inModelSettings = section === "models" || section === "subscription" ||
+    section === "services" || section === "modelDefaults";
   useEffect(() => {
-    if (hasV1Bridge && section === "models") void loadV1ModelsSection();
-  }, [section, hasV1Bridge, loadV1ModelsSection]);
+    if (hasV1Bridge && inModelSettings) void loadV1ModelsSection();
+  }, [inModelSettings, hasV1Bridge, loadV1ModelsSection]);
 
   // Subscribe to Rust v1 SSE events for live settings sync
   useEffect(() => {
@@ -1242,10 +1248,10 @@ export function SettingsPage({
   ]);
 
   useEffect(() => {
-    if (section === "permissions" && hasDesktopBridge()) {
-      void loadPermissionsSection();
+    if (section === "config" && hasDesktopBridge()) {
+      void loadCodexConfigSection();
     }
-  }, [section, loadPermissionsSection]);
+  }, [section, loadCodexConfigSection]);
 
   // Trigger legacy section fetches on navigation or native readiness change
   useEffect(() => {
@@ -2533,92 +2539,49 @@ export function SettingsPage({
     }
   }, [devModeBusy, developerModeEnabled, onNotify, onPromptInjectionSettingsSaved, t]);
 
-  useEffect(() => {
-    if (!developerModeEnabled && section === "prompts") {
-      setSection("general");
-    }
-  }, [developerModeEnabled, section]);
+  const canImportLegacy = hasV1Bridge && (hasV1Feature(effectiveV1Caps, "legacy_import") || v1BackendAvailable);
+  const allItems: SettingsNavItem[] = [
+    { group: "connectionGroup", id: "models", label: t("settings.navModels"), accent: "emerald", icon: <IconCpu size={14} /> },
+    { group: "connectionGroup", id: "subscription", label: t("settings.navSubscription"), accent: "violet", icon: <IconSparkles size={14} />, available: hasV1Bridge },
+    { group: "connectionGroup", id: "services", label: t("settings.navServices"), accent: "blue", icon: <IconPlug size={14} />, available: hasV1Bridge && v1ServicesSupported },
+    { group: "connectionGroup", id: "cli", label: t("settings.navCli"), accent: "cyan", icon: <IconTerminal size={14} /> },
 
-  const navItems: Array<{
-    id: SettingsSectionId;
-    label: string;
-    accent:
-      | "blue"
-      | "indigo"
-      | "emerald"
-      | "amber"
-      | "cyan"
-      | "violet"
-      | "coral"
-      | "purple"
-      | "gold";
-    icon: React.ReactNode;
-  }> = [
-    {
-      id: "models",
-      label: t("settings.navModels"),
-      accent: "emerald",
-      icon: <IconCpu size={14} />,
-    },
-    {
-      id: "cli",
-      label: t("settings.navCli"),
-      accent: "cyan",
-      icon: <IconTerminal size={14} />,
-    },
-    {
-      id: "intensity",
-      label: t("settings.navIntensity"),
-      accent: "coral",
-      icon: <IconGauge size={14} />,
-    },
-    {
-      id: "orchestration",
-      label: t("settings.navOrchestration"),
-      accent: "indigo",
-      icon: <IconUsers size={14} />,
-    },
-    {
-      id: "architecture",
-      label: t("settings.architecture.title"),
-      accent: "purple",
-      icon: <IconLayers size={14} />,
-    },
-    ...(developerModeEnabled
-      ? [
-          {
-            id: "prompts" as const,
-            label: t("settings.navPrompts"),
-            accent: "violet" as const,
-            icon: <IconSparkles size={14} />,
-          },
-        ]
-      : []),
-    {
-      id: "general",
-      label: t("settings.navGeneral"),
-      accent: "blue",
-      icon: <IconSliders size={14} />,
-    },
-    {
-      id: "permissions",
-      label: t("settings.navPermissions"),
-      accent: "amber",
-      icon: <IconShield size={14} />,
-    },
-    {
-      id: "projects",
-      label: t("settings.navProjects"),
-      accent: "gold",
-      icon: <IconFolder size={14} />,
-    },
-    {
-      id: "memory",
-      label: t("settings.navMemory"),
-      accent: "violet",
-      icon: <IconDatabase size={14} />,
-    },
+    { group: "agentGroup", id: "modelDefaults", label: t("settings.navModelDefaults"), accent: "blue", icon: <IconSliders size={14} /> },
+    { group: "agentGroup", id: "intensity", label: t("settings.navIntensity"), accent: "coral", icon: <IconGauge size={14} /> },
+    { group: "agentGroup", id: "orchestration", label: t("settings.navOrchestration"), accent: "indigo", icon: <IconUsers size={14} /> },
+    { group: "agentGroup", id: "architecture", label: t("settings.architecture.title"), accent: "purple", icon: <IconLayers size={14} /> },
+    { group: "agentGroup", id: "permissions", label: t("settings.navPermissions"), accent: "amber", icon: <IconShield size={14} /> },
+    { group: "agentGroup", id: "prompts", label: t("settings.navPrompts"), accent: "violet", icon: <IconFileCode size={14} />, available: developerModeEnabled },
+
+    { group: "appGroup", id: "general", label: t("settings.navGeneral"), accent: "blue", icon: <IconSettings size={14} /> },
+    { group: "appGroup", id: "appearance", label: t("settings.navAppearance"), accent: "amber", icon: <IconSun size={14} /> },
+    { group: "appGroup", id: "chat", label: t("settings.navChat"), accent: "emerald", icon: <IconChat size={14} /> },
+    { group: "appGroup", id: "motion", label: t("settings.navMotion"), accent: "purple", icon: <IconBox3d size={14} /> },
+    { group: "appGroup", id: "shortcuts", label: t("settings.navShortcuts"), accent: "indigo", icon: <IconCommand size={14} /> },
+    { group: "appGroup", id: "updates", label: t("settings.navUpdates"), accent: "blue", icon: <IconRefresh size={14} />, available: Boolean(desktopUpdate) },
+
+    { group: "dataGroup", id: "projects", label: t("settings.navProjects"), accent: "gold", icon: <IconFolder size={14} /> },
+    { group: "dataGroup", id: "imports", label: t("settings.navImports"), accent: "cyan", icon: <IconDownload size={14} />, available: canImportLegacy || (hasV1Bridge && !!onOpenHarnessImport) },
+    { group: "dataGroup", id: "memory", label: t("settings.navMemory"), accent: "violet", icon: <IconDatabase size={14} /> },
+    { group: "dataGroup", id: "config", label: t("settings.navCodexConfig"), accent: "blue", icon: <IconFileCode size={14} />, available: hasDesktopBridge() },
+    { group: "dataGroup", id: "developer", label: t("settings.navDeveloper"), accent: "coral", icon: <IconCode size={14} /> },
   ];
+  const navItems = allItems.filter(item => item.available !== false);
+  const activeItem = allItems.find(item => item.id === section);
+  useEffect(() => {
+    if (activeItem?.available !== false) return;
+    // Commands can arrive before optional desktop features are available.
+    const fallback: Partial<Record<SettingsSectionId, SettingsSectionId>> = {
+      prompts: "developer", imports: "projects", updates: "general", config: "permissions",
+    };
+    setSection(fallback[section] ?? "models");
+  }, [activeItem?.available, section]);
+
+  const sectionHeading = (
+    <header className="cy-settings-section-header">
+      <h1 className="cy-settings-section-title">{activeItem?.label}</h1>
+    </header>
+  );
 
   /* ------------------------------------------------------------------------ */
   /* Render Helpers                                                           */
@@ -3404,53 +3367,8 @@ export function SettingsPage({
   /* Section 2: Models & API                                                  */
   /* ------------------------------------------------------------------------ */
 
-  const renderModelsSection = () => (
+  const renderSubscriptionSection = () => (
     <>
-      <header className="cy-settings-section-header">
-        <div>
-          <h1 className="cy-settings-section-title">{t("models.title")}</h1>
-          <p className="cy-settings-section-subtitle">{t("models.subtitle")}</p>
-        </div>
-        <button
-          type="button"
-          className="cy-btn cy-btn-sm"
-          onClick={() => onOpenModelsModal(false)}
-        >
-          <IconExternalLink size={13} />
-          <span>{bi("打开完整模型编辑器", "Open Full Models Editor")}</span>
-        </button>
-      </header>
-
-      {hasV1Bridge && hasV1Feature(effectiveV1Caps, "default_chat_model") && (
-        <section className="cy-page-card cy-chat-default-card">
-          <div className="cy-page-card-head">
-            <div>
-              <h2 className="cy-page-card-title" data-setting="chat-default">{t("models.chatDefaultTitle")}</h2>
-              <p className="cy-page-card-desc">{t("models.chatDefaultHint")}</p>
-            </div>
-          </div>
-          <CustomSelect
-            value={defaultModelId || ""}
-            ariaLabel={t("models.chatDefaultTitle")}
-            disabled={modelsBusy || (!v1ModelsList.length && !defaultModelId)}
-            options={[
-              { value: "", label: [t("models.chatDefaultAuto"), v1ModelsList[0] && modelLabel(
-                v1ModelsList[0], false, v1ServicesById.get(v1ModelsList[0].service_id || "")?.name
-              )].filter(Boolean).join(" · ") },
-              ...(defaultModelId && !v1ModelsList.some((m) => m.id === defaultModelId)
-                ? [{ value: defaultModelId, label: t("models.unavailableModel", { id: defaultModelId }), disabled: true }]
-                : []),
-              ...v1ModelsList.map((m) => ({
-                value: m.id,
-                label: modelLabel(m, true, v1ServicesById.get(m.service_id || "")?.name),
-                description: m.spec.auth === "chatgpt" ? t("models.sourceChatgpt") : "API",
-              })),
-            ]}
-            onChange={(value) => void saveChatDefault(value)}
-          />
-        </section>
-      )}
-
       {/* Sign in with ChatGPT and plan usage */}
       {hasV1Bridge && (
         <ChatgptSubscriptionCard
@@ -3463,7 +3381,11 @@ export function SettingsPage({
           onNotify={(msg, tone) => notifyRef.current?.(msg, tone)}
         />
       )}
+    </>
+  );
 
+  const renderServicesSection = () => (
+    <>
       {/* Rust v1 Shared Model Services Card */}
       {hasV1Bridge && v1ServicesSupported && (
         <section className="cy-page-card" aria-label={t("v1.servicesTitle")}>
@@ -3796,6 +3718,130 @@ export function SettingsPage({
           )}
         </section>
       )}
+    </>
+  );
+
+  const renderModelDefaultsSection = () => (
+    <>
+      {sectionHeading}
+      {hasV1Bridge && hasV1Feature(effectiveV1Caps, "default_chat_model") && (
+        <section className="cy-page-card cy-chat-default-card">
+          <div className="cy-page-card-head">
+            <div>
+              <h2 className="cy-page-card-title" data-setting="chat-default">{t("models.chatDefaultTitle")}</h2>
+              <p className="cy-page-card-desc">{t("models.chatDefaultHint")}</p>
+            </div>
+          </div>
+          <CustomSelect
+            value={defaultModelId || ""}
+            ariaLabel={t("models.chatDefaultTitle")}
+            disabled={modelsBusy || (!v1ModelsList.length && !defaultModelId)}
+            options={[
+              { value: "", label: [t("models.chatDefaultAuto"), v1ModelsList[0] && modelLabel(
+                v1ModelsList[0], false, v1ServicesById.get(v1ModelsList[0].service_id || "")?.name
+              )].filter(Boolean).join(" · ") },
+              ...(defaultModelId && !v1ModelsList.some((m) => m.id === defaultModelId)
+                ? [{ value: defaultModelId, label: t("models.unavailableModel", { id: defaultModelId }), disabled: true }]
+                : []),
+              ...v1ModelsList.map((m) => ({
+                value: m.id,
+                label: modelLabel(m, true, v1ServicesById.get(m.service_id || "")?.name),
+                description: m.spec.auth === "chatgpt" ? t("models.sourceChatgpt") : "API",
+              })),
+            ]}
+            onChange={(value) => void saveChatDefault(value)}
+          />
+        </section>
+      )}
+
+      {/* Model preference ranking */}
+      {(preferenceModels.length > 0 || preferenceSlots.some(Boolean)) && (
+        <section className="cy-page-card">
+          <div className="cy-page-card-head">
+            <div>
+              <h2 data-setting="preference" className="cy-page-card-title">
+                {t("models.preferencesTitle")}
+              </h2>
+              <p className="cy-page-card-desc">
+                {!supportsModelPreferences
+                  ? t("models.preferencesUpgrade")
+                  : unavailablePreference
+                    ? t("models.preferencesUnavailable")
+                    : t("models.preferencesDesc")}
+              </p>
+            </div>
+          </div>
+
+          <div className="cy-pref-slots">
+            {preferenceSlots.map((id, index) => (
+              <label key={index} className="cy-pref-row">
+                <span
+                  className={cn(
+                    "cy-pref-rank",
+                    index === 0 && "is-primary",
+                    "cy-tabular"
+                  )}
+                >
+                  {t("models.prioritySlot", { index: index + 1 })}
+                </span>
+                <CustomSelect
+                  value={id ?? ""}
+                  disabled={
+                    modelsBusy || !connections || !supportsModelPreferences || (!preferenceModels.length && !id)
+                  }
+                  ariaLabel={t("models.prioritySlot", { index: index + 1 })}
+                  options={[
+                    { value: "", label: t("models.unset") },
+                    ...(id && !preferenceModels.some((entry) => entry.id === id)
+                      ? [
+                          {
+                            value: id,
+                            label: t("models.unavailableModel", { id }),
+                          },
+                        ]
+                      : []),
+                    ...preferenceModels.map((entry) => {
+                      const sourceLabel =
+                        entry.source === "openai"
+                          ? connections?.chatgpt
+                            ? t("models.sourceChatgpt")
+                            : t("models.sourceOpenai")
+                          : [t("models.sourceApi"), entry.providerName].filter(Boolean).join(" · ");
+                      return {
+                        value: entry.id,
+                        label: `${entry.name} · ${sourceLabel}`,
+                        disabled:
+                          entry.id !== id && preferenceSlots.includes(entry.id),
+                      };
+                    }),
+                  ]}
+                  onChange={(val) => updatePreferenceSlot(index, val || null)}
+                />
+              </label>
+            ))}
+          </div>
+
+          <div className="cy-models-card-footer">
+            {preferenceSaved && (
+              <span className="cy-pill" data-tone="done" role="status">
+                <IconCheck size={11} />
+                {t("models.savedBadge")}
+              </span>
+            )}
+            <button
+              type="button"
+              className="cy-btn cy-btn-primary cy-btn-sm"
+              disabled={
+                modelsBusy || !connections || !supportsModelPreferences ||
+                !preferencesChanged || unavailablePreference
+              }
+              onClick={() => void handleSavePreferences()}
+            >
+              {t("models.savePreferences")}
+            </button>
+          </div>
+        </section>
+      )}
 
       {/* Summary Model & Auto Toggle Card */}
       <section className="cy-page-card">
@@ -3894,95 +3940,22 @@ export function SettingsPage({
           />
         )}
       </section>
+    </>
+  );
 
-      {/* Model preference ranking */}
-      {(preferenceModels.length > 0 || preferenceSlots.some(Boolean)) && (
-        <section className="cy-page-card">
-          <div className="cy-page-card-head">
-            <div>
-              <h2 data-setting="preference" className="cy-page-card-title">
-                {t("models.preferencesTitle")}
-              </h2>
-              <p className="cy-page-card-desc">
-                {!supportsModelPreferences
-                  ? t("models.preferencesUpgrade")
-                  : unavailablePreference
-                    ? t("models.preferencesUnavailable")
-                    : t("models.preferencesDesc")}
-              </p>
-            </div>
-          </div>
-
-          <div className="cy-pref-slots">
-            {preferenceSlots.map((id, index) => (
-              <label key={index} className="cy-pref-row">
-                <span
-                  className={cn(
-                    "cy-pref-rank",
-                    index === 0 && "is-primary",
-                    "cy-tabular"
-                  )}
-                >
-                  {t("models.prioritySlot", { index: index + 1 })}
-                </span>
-                <CustomSelect
-                  value={id ?? ""}
-                  disabled={
-                    modelsBusy || !connections || !supportsModelPreferences || (!preferenceModels.length && !id)
-                  }
-                  ariaLabel={t("models.prioritySlot", { index: index + 1 })}
-                  options={[
-                    { value: "", label: t("models.unset") },
-                    ...(id && !preferenceModels.some((entry) => entry.id === id)
-                      ? [
-                          {
-                            value: id,
-                            label: t("models.unavailableModel", { id }),
-                          },
-                        ]
-                      : []),
-                    ...preferenceModels.map((entry) => {
-                      const sourceLabel =
-                        entry.source === "openai"
-                          ? connections?.chatgpt
-                            ? t("models.sourceChatgpt")
-                            : t("models.sourceOpenai")
-                          : [t("models.sourceApi"), entry.providerName].filter(Boolean).join(" · ");
-                      return {
-                        value: entry.id,
-                        label: `${entry.name} · ${sourceLabel}`,
-                        disabled:
-                          entry.id !== id && preferenceSlots.includes(entry.id),
-                      };
-                    }),
-                  ]}
-                  onChange={(val) => updatePreferenceSlot(index, val || null)}
-                />
-              </label>
-            ))}
-          </div>
-
-          <div className="cy-models-card-footer">
-            {preferenceSaved && (
-              <span className="cy-pill" data-tone="done" role="status">
-                <IconCheck size={11} />
-                {t("models.savedBadge")}
-              </span>
-            )}
-            <button
-              type="button"
-              className="cy-btn cy-btn-primary cy-btn-sm"
-              disabled={
-                modelsBusy || !connections || !supportsModelPreferences ||
-                !preferencesChanged || unavailablePreference
-              }
-              onClick={() => void handleSavePreferences()}
-            >
-              {t("models.savePreferences")}
-            </button>
-          </div>
-        </section>
-      )}
+  const renderModelsSection = () => (
+    <>
+      <header className="cy-settings-section-header">
+        <h1 className="cy-settings-section-title">{t("settings.navModels")}</h1>
+        <button
+          type="button"
+          className="cy-btn cy-btn-sm"
+          onClick={() => onOpenModelsModal(false)}
+        >
+          <IconExternalLink size={13} />
+          <span>{bi("打开完整模型编辑器", "Open Full Models Editor")}</span>
+        </button>
+      </header>
 
       {/* Registered Models List (Rust v1 Catalog with Test Probe, Capabilities & Overrides) */}
       <section className="cy-page-card">
@@ -4594,10 +4567,125 @@ export function SettingsPage({
   );
 
   /* ------------------------------------------------------------------------ */
-  /* Section 3: General & Appearance                                          */
+  /* Section 3: Application preferences                                      */
   /* ------------------------------------------------------------------------ */
 
   const renderGeneralSection = () => {
+    const langOptions = languageOptions(t("app.langSystem"));
+
+    return (
+      <>
+        {sectionHeading}
+        <section className="cy-page-card">
+          <div className="cy-setting-list">
+            <div className="cy-setting-row">
+              <div className="cy-setting-info">
+                <span data-setting="language" className="cy-setting-label">
+                  {t("settings.languageLabel")}
+                </span>
+              </div>
+              <div
+                className="cy-lang-pills"
+                role="radiogroup"
+                aria-label={t("settings.languageLabel")}
+              >
+                {langOptions.map((opt) => {
+                  const active = preference === opt.value;
+                  return (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      role="radio"
+                      aria-checked={active}
+                      className={cn("cy-lang-pill", active && "is-active")}
+                      onClick={() => setPreference(opt.value)}
+                    >
+                      <span lang={opt.value === "system" ? undefined : opt.value}>{opt.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* Desktop Behavior Card */}
+        <section className="cy-page-card">
+          <div className="cy-page-card-head">
+            <div className="cy-page-card-title-row">
+              <span className="cy-page-card-icon">
+                <IconSliders size={15} />
+              </span>
+              <h2 data-setting="tray" className="cy-page-card-title">{t("settings.trayTitle")}</h2>
+            </div>
+          </div>
+
+          <div className="cy-settings-toggle-stack">
+            <div className="cy-setting-row">
+              <div className="cy-setting-info">
+                <span id="cy-tray-label" className="cy-setting-label">
+                  {t("settings.trayCloseToTray")}
+                </span>
+                <span className="cy-setting-desc">
+                  {t("settings.trayCloseToTrayDesc")}
+                </span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={closeToTray}
+                aria-labelledby="cy-tray-label"
+                className="cy-switch"
+                disabled={prefsBusy}
+                onClick={() => void handleToggleCloseToTray()}
+              >
+                <span className="cy-switch-thumb" />
+              </button>
+            </div>
+
+            <div className="cy-setting-row">
+              <div className="cy-setting-info">
+                <span
+                  id="cy-notif-label" data-setting="notification"
+                  className="cy-setting-label cy-setting-label-with-icon"
+                >
+                  <IconBell size={14} className="cy-setting-label-icon" />
+                  <span>{t("settings.notificationsEnabled")}</span>
+                </span>
+                <span className="cy-setting-desc">
+                  {t("settings.notificationsEnabledDesc")}
+                </span>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={notificationsEnabled}
+                aria-labelledby="cy-notif-label"
+                className="cy-switch"
+                disabled={prefsBusy}
+                onClick={() => void handleToggleNotifications()}
+              >
+                <span className="cy-switch-thumb" />
+              </button>
+            </div>
+            <div className="cy-setting-row">
+              <div className="cy-setting-info">
+                <span id="cy-notif-preview" className="cy-setting-label">{t("settings.notificationPreviews")}</span>
+                <span id="cy-notif-preview-hint" className="cy-setting-desc">{t("settings.notificationPreviewsHint")}</span>
+              </div>
+              <button type="button" className="cy-switch" role="switch" aria-checked={notificationPreviews}
+                aria-labelledby="cy-notif-preview" aria-describedby="cy-notif-preview-hint"
+                disabled={prefsBusy || !notificationsEnabled} onClick={() => void handleToggleNotifications(true)}>
+                <span className="cy-switch-thumb" />
+              </button>
+            </div>
+          </div>
+        </section>
+      </>
+    );
+  };
+
+  const renderAppearanceSection = () => {
     const themeOptions: Array<{
       value: ThemePreference;
       label: string;
@@ -4626,49 +4714,15 @@ export function SettingsPage({
       },
     ];
 
-    const langOptions = languageOptions(t("app.langSystem"));
-
     const scaleOptions: Array<{ value: UiScale; label: string }> = [
       { value: "compact", label: t("settings.scaleCompact") },
       { value: "default", label: t("settings.scaleDefault") },
       { value: "comfortable", label: t("settings.scaleComfortable") },
     ];
 
-    const densityOptions: Array<{ value: ChatDensity; label: string }> = [
-      { value: "compact", label: t("settings.densityCompact") },
-      { value: "default", label: t("settings.densityDefault") },
-      { value: "relaxed", label: t("settings.densityRelaxed") },
-    ];
-
-    const shortcuts: Array<{ label: string; keys: string[] }> = [
-      { label: t("settings.shortcutCommandPalette"), keys: ["Ctrl", "K"] },
-      { label: t("command.openDrafts"), keys: ["Ctrl", "Shift", "K"] },
-      { label: t("settings.shortcutSearchChat"), keys: ["Ctrl", "F"] },
-      { label: t("settings.shortcutSearchSidebar"), keys: ["Ctrl", "Shift", "F"] },
-      { label: t("settings.shortcutBrowserAddress"), keys: ["Ctrl", "L"] },
-      { label: t("settings.shortcutNewChat"), keys: ["Ctrl", "N"] },
-      { label: t("settings.shortcutToggleSidebar"), keys: ["Ctrl", "B"] },
-      { label: t("settings.shortcutToggleWorkspace"), keys: ["Ctrl", "J"] },
-      { label: t("settings.shortcutSwitchPages"), keys: ["Ctrl", "1–9"] },
-      { label: t("settings.shortcutSettings"), keys: ["Ctrl", ","] },
-      { label: t("settings.shortcutSend"), keys: ["Enter"] },
-      { label: t("settings.shortcutNewline"), keys: ["Shift", "Enter"] },
-    ];
-
     return (
       <>
-        <header className="cy-settings-section-header">
-          <div>
-            <h1 className="cy-settings-section-title">
-              {t("settings.navGeneral")}
-            </h1>
-            <p className="cy-settings-section-subtitle">
-              {t("settings.generalAppearanceTitle")}
-            </p>
-          </div>
-        </header>
-
-        {/* Visual Theme & Language Card */}
+        {sectionHeading}
         <section className="cy-page-card">
           <div className="cy-page-card-head">
             <div className="cy-page-card-title-row">
@@ -5141,69 +5195,11 @@ export function SettingsPage({
               </div>
             );
           })()}
+        </section>
 
-          <div className="cy-setting-list cy-settings-appearance-rows">
-            <ChatAppearanceControls {...chatAppearance} />
-
-            {onToggleUi3dMode && (
-              <div className="cy-setting-row">
-                <div className="cy-setting-info">
-                  <span data-setting="room" className="cy-setting-label">
-                    {t("settings.ui3dModeLabel")}
-                  </span>
-                  <span className="cy-setting-desc">
-                    {t("settings.ui3dModeDesc")}
-                  </span>
-                </div>
-                <div className="cy-settings-3d-controls">
-                  <span className={cn("cy-settings-3d-badge", ui3dMode && "is-on")}>
-                    <IconBox3d size={12} />
-                    <span>
-                      {ui3dMode ? t("settings.ui3dModeOn") : t("settings.ui3dModeOff")}
-                    </span>
-                  </span>
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={ui3dMode}
-                    aria-label={t("settings.ui3dModeLabel")}
-                    className="cy-switch"
-                    onClick={() => onToggleUi3dMode(!ui3dMode)}
-                  >
-                    <span className="cy-switch-thumb" />
-                  </button>
-                </div>
-              </div>
-            )}
-
-            <div className="cy-setting-row">
-              <div className="cy-setting-info">
-                <span data-setting="language" className="cy-setting-label">
-                  {t("settings.languageLabel")}
-                </span>
-              </div>
-              <div
-                className="cy-lang-pills"
-                role="radiogroup"
-                aria-label={t("settings.languageLabel")}
-              >
-                {langOptions.map((opt) => {
-                  const active = preference === opt.value;
-                  return (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      role="radio"
-                      aria-checked={active}
-                      className={cn("cy-lang-pill", active && "is-active")}
-                      onClick={() => setPreference(opt.value)}
-                    >
-                      <span lang={opt.value === "system" ? undefined : opt.value}>{opt.label}</span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
+        <section className="cy-page-card">
+          <div className="cy-setting-list">
+            <ChatAppearanceControls {...chatAppearance} part="accent" />
 
             <div className="cy-setting-row">
               <div className="cy-setting-info">
@@ -5244,6 +5240,25 @@ export function SettingsPage({
                 })}
               </div>
             </div>
+          </div>
+        </section>
+      </>
+    );
+  };
+
+  const renderChatSection = () => {
+    const densityOptions: Array<{ value: ChatDensity; label: string }> = [
+      { value: "compact", label: t("settings.densityCompact") },
+      { value: "default", label: t("settings.densityDefault") },
+      { value: "relaxed", label: t("settings.densityRelaxed") },
+    ];
+
+    return (
+      <>
+        {sectionHeading}
+        <section className="cy-page-card">
+          <div className="cy-setting-list">
+            <ChatAppearanceControls {...chatAppearance} part="style" />
 
             <div className="cy-setting-row">
               <div className="cy-setting-info">
@@ -5285,56 +5300,6 @@ export function SettingsPage({
               </div>
             </div>
           </div>
-          <div className="cy-setting-list cy-christmas-card">
-            <div className="cy-setting-row">
-              <div className="cy-setting-info">
-                <span data-setting="smooth" className="cy-setting-label">{t("settings.superSmoothLabel")}</span>
-                <span className="cy-setting-desc" id="cy-smooth-desc">
-                  {t("settings.superSmoothDesc")}
-                  {superSmooth && <span className="cy-smooth-reduced"> {t("settings.superSmoothReduced")}</span>}
-                </span>
-              </div>
-              <button
-                type="button"
-                className="cy-switch"
-                role="switch"
-                aria-label={t("settings.superSmoothLabel")}
-                aria-describedby="cy-smooth-desc"
-                aria-checked={superSmooth}
-                onClick={() => onToggleSuperSmooth(!superSmooth)}
-              >
-                <span className="cy-switch-thumb" />
-              </button>
-            </div>
-            <div className="cy-setting-row">
-              <div className="cy-setting-info">
-                <span data-setting="snow" className="cy-setting-label">{t("settings.christmasModeLabel")}</span>
-                <span className="cy-setting-desc" id="cy-christmas-desc">
-                  {t("settings.christmasModeDesc")}
-                  {christmasMode && " " + t("snowPlay.hint")}
-                </span>
-              </div>
-              <button
-                type="button"
-                className="cy-switch"
-                role="switch"
-                aria-label={t("settings.christmasModeLabel")}
-                aria-describedby="cy-christmas-desc"
-                aria-checked={christmasMode}
-                onClick={() => onToggleChristmasMode(!christmasMode)}
-              >
-                <span className="cy-switch-thumb" />
-              </button>
-            </div>
-            {christmasMode && (
-              <SnowControls
-                snowDensity={snowDensity} onChangeSnowDensity={onChangeSnowDensity}
-                snowPlayEnabled={snowPlayEnabled} onToggleSnowPlay={onToggleSnowPlay}
-                onClearSnow={onClearSnow}
-              />
-            )}
-          </div>
-
         </section>
 
         {/* Global Coordinator Name Card */}
@@ -5399,141 +5364,118 @@ export function SettingsPage({
             </div>
           ) : null}
         </section>
+      </>
+    );
+  };
 
-        {/* Desktop Behavior Card */}
+  const renderMotionSection = () => {
+    return (
+      <>
+        {sectionHeading}
         <section className="cy-page-card">
-          <div className="cy-page-card-head">
-            <div className="cy-page-card-title-row">
-              <span className="cy-page-card-icon">
-                <IconSliders size={15} />
-              </span>
-              <h2 data-setting="tray" className="cy-page-card-title">{t("settings.trayTitle")}</h2>
-            </div>
-          </div>
-
-          <div className="cy-settings-toggle-stack">
-            <div className="cy-setting-row">
-              <div className="cy-setting-info">
-                <span id="cy-tray-label" className="cy-setting-label">
-                  {t("settings.trayCloseToTray")}
-                </span>
-                <span className="cy-setting-desc">
-                  {t("settings.trayCloseToTrayDesc")}
-                </span>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={closeToTray}
-                aria-labelledby="cy-tray-label"
-                className="cy-switch"
-                disabled={prefsBusy}
-                onClick={() => void handleToggleCloseToTray()}
-              >
-                <span className="cy-switch-thumb" />
-              </button>
-            </div>
-
-            <div className="cy-setting-row">
-              <div className="cy-setting-info">
-                <span
-                  id="cy-notif-label" data-setting="notification"
-                  className="cy-setting-label cy-setting-label-with-icon"
-                >
-                  <IconBell size={14} className="cy-setting-label-icon" />
-                  <span>{t("settings.notificationsEnabled")}</span>
-                </span>
-                <span className="cy-setting-desc">
-                  {t("settings.notificationsEnabledDesc")}
-                </span>
-              </div>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={notificationsEnabled}
-                aria-labelledby="cy-notif-label"
-                className="cy-switch"
-                disabled={prefsBusy}
-                onClick={() => void handleToggleNotifications()}
-              >
-                <span className="cy-switch-thumb" />
-              </button>
-            </div>
-            <div className="cy-setting-row">
-              <div className="cy-setting-info">
-                <span id="cy-notif-preview" className="cy-setting-label">{t("settings.notificationPreviews")}</span>
-                <span id="cy-notif-preview-hint" className="cy-setting-desc">{t("settings.notificationPreviewsHint")}</span>
-              </div>
-              <button type="button" className="cy-switch" role="switch" aria-checked={notificationPreviews}
-                aria-labelledby="cy-notif-preview" aria-describedby="cy-notif-preview-hint"
-                disabled={prefsBusy || !notificationsEnabled} onClick={() => void handleToggleNotifications(true)}>
-                <span className="cy-switch-thumb" />
-              </button>
-            </div>
-          </div>
-        </section>
-
-        {/* Developer Mode Card */}
-        <section className="cy-page-card">
-          <div className="cy-page-card-head">
-            <div className="cy-page-card-title-row">
-              <span className="cy-page-card-icon is-violet">
-                <IconFileCode size={15} />
-              </span>
-              <div>
-                <h2 data-setting="developer" className="cy-page-card-title">
-                  {t("settings.developerModeTitle")}
-                </h2>
-                <p className="cy-page-card-desc">
-                  {t("settings.developerModeSubtitle")}
-                </p>
-              </div>
-            </div>
-          </div>
-
-          <div className="cy-setting-list">
-            <div className="cy-setting-row">
-              <div className="cy-setting-meta">
-                <span
-                  id="cy-dev-mode-label"
-                  className="cy-setting-label cy-setting-label-with-icon"
-                >
-                  <IconSparkles size={14} className="cy-setting-label-icon" />
-                  <span>{t("settings.developerModeToggle")}</span>
-                </span>
-                <span className="cy-setting-desc">
-                  {t("settings.developerModeDesc")}
-                </span>
-              </div>
-              <div className="cy-pi-dev-controls">
-                {developerModeEnabled ? (
+          <div className="cy-setting-list cy-christmas-card">
+            {onToggleUi3dMode && (
+              <div className="cy-setting-row">
+                <div className="cy-setting-info">
+                  <span data-setting="room" className="cy-setting-label">
+                    {t("settings.ui3dModeLabel")}
+                  </span>
+                  <span className="cy-setting-desc">
+                    {t("settings.ui3dModeDesc")}
+                  </span>
+                </div>
+                <div className="cy-settings-3d-controls">
+                  <span className={cn("cy-settings-3d-badge", ui3dMode && "is-on")}>
+                    <IconBox3d size={12} />
+                    <span>
+                      {ui3dMode ? t("settings.ui3dModeOn") : t("settings.ui3dModeOff")}
+                    </span>
+                  </span>
                   <button
                     type="button"
-                    className="cy-btn cy-btn-ghost cy-btn-sm"
-                    onClick={() => setSection("prompts")}
+                    role="switch"
+                    aria-checked={ui3dMode}
+                    aria-label={t("settings.ui3dModeLabel")}
+                    className="cy-switch"
+                    onClick={() => onToggleUi3dMode(!ui3dMode)}
                   >
-                    <span>{t("settings.developerModeOpenPrompts")}</span>
-                    <IconChevronRight size={12} />
+                    <span className="cy-switch-thumb" />
                   </button>
-                ) : null}
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={developerModeEnabled}
-                  aria-labelledby="cy-dev-mode-label"
-                  className="cy-switch"
-                  disabled={devModeBusy || !backendReady}
-                  onClick={() => void handleToggleDeveloperMode()}
-                >
-                  <span className="cy-switch-thumb" />
-                </button>
+                </div>
               </div>
+            )}
+
+            <div className="cy-setting-row">
+              <div className="cy-setting-info">
+                <span data-setting="smooth" className="cy-setting-label">{t("settings.superSmoothLabel")}</span>
+                <span className="cy-setting-desc" id="cy-smooth-desc">
+                  {t("settings.superSmoothDesc")}
+                  {superSmooth && <span className="cy-smooth-reduced"> {t("settings.superSmoothReduced")}</span>}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="cy-switch"
+                role="switch"
+                aria-label={t("settings.superSmoothLabel")}
+                aria-describedby="cy-smooth-desc"
+                aria-checked={superSmooth}
+                onClick={() => onToggleSuperSmooth(!superSmooth)}
+              >
+                <span className="cy-switch-thumb" />
+              </button>
             </div>
+            <div className="cy-setting-row">
+              <div className="cy-setting-info">
+                <span data-setting="snow" className="cy-setting-label">{t("settings.christmasModeLabel")}</span>
+                <span className="cy-setting-desc" id="cy-christmas-desc">
+                  {t("settings.christmasModeDesc")}
+                  {christmasMode && " " + t("snowPlay.hint")}
+                </span>
+              </div>
+              <button
+                type="button"
+                className="cy-switch"
+                role="switch"
+                aria-label={t("settings.christmasModeLabel")}
+                aria-describedby="cy-christmas-desc"
+                aria-checked={christmasMode}
+                onClick={() => onToggleChristmasMode(!christmasMode)}
+              >
+                <span className="cy-switch-thumb" />
+              </button>
+            </div>
+            {christmasMode && (
+              <SnowControls
+                snowDensity={snowDensity} onChangeSnowDensity={onChangeSnowDensity}
+                snowPlayEnabled={snowPlayEnabled} onToggleSnowPlay={onToggleSnowPlay}
+                onClearSnow={onClearSnow}
+              />
+            )}
           </div>
         </section>
+      </>
+    );
+  };
 
-        {desktopUpdate && <UpdateSettings status={desktopUpdate} />}
+  const renderShortcutsSection = () => {
+    const shortcuts: Array<{ label: string; keys: string[] }> = [
+      { label: t("settings.shortcutCommandPalette"), keys: ["Ctrl", "K"] },
+      { label: t("command.openDrafts"), keys: ["Ctrl", "Shift", "K"] },
+      { label: t("settings.shortcutSearchChat"), keys: ["Ctrl", "F"] },
+      { label: t("settings.shortcutSearchSidebar"), keys: ["Ctrl", "Shift", "F"] },
+      { label: t("settings.shortcutBrowserAddress"), keys: ["Ctrl", "L"] },
+      { label: t("settings.shortcutNewChat"), keys: ["Ctrl", "N"] },
+      { label: t("settings.shortcutToggleSidebar"), keys: ["Ctrl", "B"] },
+      { label: t("settings.shortcutToggleWorkspace"), keys: ["Ctrl", "J"] },
+      { label: t("settings.shortcutSwitchPages"), keys: ["Ctrl", "1–9"] },
+      { label: t("settings.shortcutSettings"), keys: ["Ctrl", ","] },
+      { label: t("settings.shortcutSend"), keys: ["Enter"] },
+      { label: t("settings.shortcutNewline"), keys: ["Shift", "Enter"] },
+    ];
 
+    return (
+      <>
         {/* Keyboard Shortcuts Card */}
         <section className="cy-page-card">
           <div className="cy-page-card-head">
@@ -5567,11 +5509,84 @@ export function SettingsPage({
     );
   };
 
+  const renderDeveloperSection = () => (
+    <section className="cy-page-card" aria-labelledby="cy-dev-mode-label">
+      <div className="cy-page-card-head">
+        <div className="cy-page-card-title-row">
+          <span className="cy-page-card-icon is-violet">
+            <IconFileCode size={15} />
+          </span>
+          <h2 id="cy-dev-mode-label" data-setting="developer" className="cy-page-card-title">
+            {t("settings.developerModeTitle")}
+          </h2>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={developerModeEnabled}
+          aria-labelledby="cy-dev-mode-label"
+          className="cy-switch"
+          disabled={devModeBusy || !backendReady}
+          onClick={() => void handleToggleDeveloperMode()}
+        >
+          <span className="cy-switch-thumb" />
+        </button>
+      </div>
+    </section>
+  );
+
   /* ------------------------------------------------------------------------ */
-  /* Section 4: Sandbox & Permissions                                         */
+  /* Section 4: Global permissions and Codex configuration                    */
   /* ------------------------------------------------------------------------ */
 
   const renderPermissionsSection = () => {
+    return (
+      <>
+        <header className="cy-settings-section-header">
+          <div>
+            <h1 className="cy-settings-section-title">{t("settings.navPermissions")}</h1>
+            <p className="cy-settings-section-subtitle">{t("v1.permGlobalDescription")}</p>
+          </div>
+          {onV1Refresh && (
+            <button type="button" className="cy-btn cy-btn-sm" onClick={() => void onV1Refresh()}>
+              <IconRefresh size={13} />
+              <span>{t("agentsPage.refresh")}</span>
+            </button>
+          )}
+        </header>
+        {renderOfflineBanner()}
+        {backendReady && !globalPermissions && <p role="status">{t("settings.permissionsUnavailable")}</p>}
+        {globalPermissions && onChangeGlobalPermissions && (
+          <section className="cy-page-card">
+            <div className="cy-page-card-head">
+              <div className="cy-page-card-title-row">
+                <span className="cy-page-card-icon"><IconShield size={15} /></span>
+                <h2 data-setting="supervision" className="cy-page-card-title">{t("v1.permGlobal")}</h2>
+              </div>
+            </div>
+            <div className="cy-v1-perm-matrix">
+              <PermissionMatrix
+                permissions={globalPermissions.permissions}
+                supervisorModelId={globalPermissions.supervisor_model_id}
+                onSupervisorChange={(supervisor_model_id) => onChangeGlobalPermissions({ supervisor_model_id })}
+                supervisorOptions={v1ModelsList.map((model) => ({
+                  value: model.id,
+                  label: modelLabel(model, true, v1ServicesById.get(model.service_id || "")?.name),
+                  description: model.spec.auth === "chatgpt" ? t("models.sourceChatgpt") : t("models.sourceApi"),
+                }))}
+                fullAccess={globalPermissions.full_access}
+                onFullAccessChange={(full_access) => onChangeGlobalPermissions({ full_access })}
+                onChange={onChangeGlobalPermissions}
+                disabled={!backendReady}
+              />
+            </div>
+          </section>
+        )}
+      </>
+    );
+  };
+
+  const renderCodexConfigSection = () => {
     const approvalPolicy = readStringConfig(
       nativeConfig,
       "approval_policy",
@@ -5655,22 +5670,14 @@ export function SettingsPage({
       <>
         <header className="cy-settings-section-header">
           <div>
-            <h1 className="cy-settings-section-title">
-              {t("settings.navPermissions")}
-            </h1>
-            <p className="cy-settings-section-subtitle">
-              {t(globalPermissions ? "v1.permGlobalDescription" : "settings.permissionsTitle")}
-            </p>
+            <h1 className="cy-settings-section-title">{t("settings.navCodexConfig")}</h1>
           </div>
           {hasDesktopBridge() && (
             <button
               type="button"
               className="cy-btn cy-btn-sm"
               disabled={permissionsLoading}
-              onClick={() => {
-                void loadPermissionsSection();
-                if (globalPermissions) void onV1Refresh?.();
-              }}
+              onClick={() => void loadCodexConfigSection()}
             >
               <IconRefresh
                 size={13}
@@ -5681,35 +5688,6 @@ export function SettingsPage({
           )}
         </header>
 
-        {renderOfflineBanner()}
-
-        {globalPermissions && onChangeGlobalPermissions && (
-          <section className="cy-page-card">
-            <div className="cy-page-card-head">
-              <div className="cy-page-card-title-row">
-                <span className="cy-page-card-icon"><IconShield size={15} /></span>
-                <h2 data-setting="supervision" className="cy-page-card-title">{t("v1.permGlobal")}</h2>
-              </div>
-            </div>
-            <div className="cy-v1-perm-matrix">
-              <PermissionMatrix
-                permissions={globalPermissions.permissions}
-                supervisorModelId={globalPermissions.supervisor_model_id}
-                onSupervisorChange={(supervisor_model_id) => onChangeGlobalPermissions({ supervisor_model_id })}
-                supervisorOptions={v1ModelsList.map((model) => ({
-                  value: model.id,
-                  label: modelLabel(model, true, v1ServicesById.get(model.service_id || "")?.name),
-                  description: model.spec.auth === "chatgpt" ? t("models.sourceChatgpt") : t("models.sourceApi"),
-                }))}
-                fullAccess={globalPermissions.full_access}
-                onFullAccessChange={(full_access) => onChangeGlobalPermissions({ full_access })}
-                onChange={onChangeGlobalPermissions}
-                disabled={!backendReady}
-              />
-            </div>
-          </section>
-        )}
-
         {/* config.toml Execution Policy Card */}
         <section className="cy-page-card">
           <div className="cy-page-card-head">
@@ -5717,7 +5695,7 @@ export function SettingsPage({
               <span className="cy-page-card-icon">
                 <IconShield size={15} />
               </span>
-              <h2 className="cy-page-card-title">
+              <h2 data-setting="config" className="cy-page-card-title">
                 {t(globalPermissions ? "v1.permLegacyTitle" : "settings.permissionsTitle")}
               </h2>
             </div>
@@ -6084,7 +6062,7 @@ export function SettingsPage({
   };
 
   /* ------------------------------------------------------------------------ */
-  /* Section 5: Projects                                                      */
+  /* Section 5: Projects and imports                                          */
   /* ------------------------------------------------------------------------ */
 
   const renderProjectsSection = () => (
@@ -6173,7 +6151,12 @@ export function SettingsPage({
           </div>
         )}
       </section>
+    </>
+  );
 
+  const renderImportsSection = () => (
+    <>
+      {sectionHeading}
       {/* Unified Cross-Harness Import Card (Conversations, Skills, MCP) */}
       {hasV1Bridge && onOpenHarnessImport ? (
         <section className="cy-page-card cy-legacy-import-card">
@@ -6219,8 +6202,7 @@ export function SettingsPage({
       ) : null}
 
       {/* Rust v1 Legacy Subwake Config Import Card */}
-      {hasV1Bridge &&
-        (hasV1Feature(effectiveV1Caps, "legacy_import") || v1BackendAvailable) && (
+      {canImportLegacy && (
           <section className="cy-page-card cy-legacy-import-card">
             <div className="cy-page-card-head">
               <div className="cy-page-card-title-row">
@@ -6745,6 +6727,9 @@ export function SettingsPage({
           >
             {section === "account" && renderAccountSection()}
             {section === "models" && renderModelsSection()}
+            {section === "subscription" && renderSubscriptionSection()}
+            {section === "services" && renderServicesSection()}
+            {section === "modelDefaults" && renderModelDefaultsSection()}
             {section === "cli" && (
               <>
                 <div className="cy-settings-section-header">
@@ -6812,7 +6797,15 @@ export function SettingsPage({
               </div>
             )}
             {section === "general" && renderGeneralSection()}
+            {section === "appearance" && renderAppearanceSection()}
+            {section === "chat" && renderChatSection()}
+            {section === "motion" && renderMotionSection()}
+            {section === "shortcuts" && renderShortcutsSection()}
+            {section === "updates" && desktopUpdate && <UpdateSettings status={desktopUpdate} />}
+            {section === "developer" && renderDeveloperSection()}
+            {section === "imports" && renderImportsSection()}
             {section === "permissions" && renderPermissionsSection()}
+            {section === "config" && renderCodexConfigSection()}
             {section === "projects" && renderProjectsSection()}
             {section === "memory" && renderMemorySection()}
           </div>

@@ -23,6 +23,17 @@ it("settings search resolves bilingual shortcuts and respects hidden developer o
     ["默认模型", "chat-default"], ["default chat model", "chat-default"], ["smooth", "smooth"],
     ["自动监督", "supervision"], ["托盘", "tray"],
   ]) assert.equal(findSettings(items, term)[0]?.target.anchor, anchor, term);
+  for (const [section, anchors] of Object.entries({
+    subscription: ["subscription"], services: ["providers"], models: ["api"],
+    modelDefaults: ["preference", "chat-default", "summary"],
+    general: ["language", "tray", "notification"], appearance: ["theme", "accent", "scale"],
+    chat: ["chat-style", "density", "coordinator"], motion: ["smooth", "snow", "room"],
+    shortcuts: ["shortcuts"], updates: ["updates"], imports: ["imports"], developer: ["developer"], config: ["config"],
+  })) {
+    for (const anchor of anchors) {
+      assert.equal(items.find(item => item.target.anchor === anchor)?.target.section, section, anchor);
+    }
+  }
   assert.equal(findSettings(items, "   ").length, 0);
   assert.equal(findSettings(items, "no-such-setting").length, 0);
   assert.equal(findSettings(items, "prompt injection")[0].target.anchor, "developer");

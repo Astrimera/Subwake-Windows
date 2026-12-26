@@ -6,7 +6,7 @@
 
 .cy-inspector {
   position: absolute;
-  top: 52px;
+  top: var(--window-row, 56px);
   right: 16px;
   z-index: 24;
   display: flex;
@@ -117,13 +117,14 @@
    with the chat when there is room, even with a separate browser dock. */
 @container thread-stage (min-width: 800px) {
   .cy-chat-workspace:has(~ .cy-inspector[data-mode="normal"]:not([data-view="menu"])) {
-    margin-inline-end: calc(clamp(320px, 100cqw - 492px, 388px) + 16px);
+    /* Keep the absolute title bar anchored to the full stage. Only the
+       messages and composer need to make room for the inspector. */
+    padding-inline-end: calc(clamp(320px, 100cqw - 492px, 388px) + 16px);
   }
 
   .cy-inspector[data-mode="normal"]:not([data-view="menu"]) {
-    top: 12px;
     width: clamp(320px, 100cqw - 492px, 388px);
-    height: calc(100% - 26px);
+    height: calc(100% - var(--window-row, 56px) - 12px);
     max-height: none;
   }
 }
@@ -145,25 +146,16 @@
   min-height: 0;
 }
 
-/* One utility shelf in the inspector. Submenus use the panel's own
-   scrollable area instead of opening a second floating surface. */
 .cy-inspector[data-view="menu"][data-mode="normal"] {
   width: min(336px, calc(100% - 24px));
 }
 .cy-inspector-tools:empty { display: none; }
 .cy-inspector-tools {
   display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 4px;
   padding: 10px;
-  min-height: 0;
   flex: none;
   border-bottom: 1px solid var(--nav-line);
   -webkit-app-region: no-drag;
-}
-.cy-inspector-tools :is(.cy-tb-actions,.cy-tb-popover-host,.cy-tb-popover-wrap) {
-  display: contents;
 }
 .cy-inspector-tools .cy-tb-cmd-pill {
   flex: 1 1 0;
@@ -177,58 +169,9 @@
   border-radius: 10px;
 }
 .cy-inspector-tools .cy-tb-cmd-kbd { background: transparent; box-shadow: none; padding: 0; }
-.cy-inspector-tools .cy-tb-icon-btn {
-  width: 34px;
-  height: 34px;
-  border-radius: 10px;
-  color: var(--fg-secondary);
-}
-.cy-inspector-tools :is(.cy-tb-cmd-pill,.cy-tb-icon-btn):hover {
+.cy-inspector-tools .cy-tb-cmd-pill:hover {
   color: var(--fg-primary);
   background: var(--nav-hover);
-}
-.cy-inspector-tools :is(.cy-tb-icon-btn.is-active,.cy-discovery[open] summary) {
-  color: var(--nav-ink);
-  background: var(--nav-current);
-}
-.cy-inspector-tools:has(.cy-tb-popover,.cy-discovery[open]) ~ * { display: none; }
-.cy-inspector-tools:has(.cy-tb-popover,.cy-discovery[open]) {
-  flex-shrink: 1;
-  overflow: auto;
-  border: 0;
-}
-.cy-inspector-tools .cy-tb-popover {
-  position: static;
-  flex: 1 0 100%;
-  width: 100%;
-  min-width: 0;
-  max-width: 100%;
-  margin-top: 5px;
-  background: var(--bg-surface);
-  border-radius: 13px;
-  box-shadow: none;
-  max-height: none;
-  padding: 5px;
-}
-.cy-inspector-tools .cy-tb-tools-menu small {
-  max-width: 42%;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-.cy-inspector-tools .cy-discovery { display: contents; }
-.cy-inspector-tools .cy-discovery::details-content {
-  order: 1;
-  flex: 1 0 100%;
-  min-width: 0;
-}
-.cy-inspector-tools .cy-discovery:not([open])::details-content { display: none; }
-.cy-inspector-tools .cy-discovery .cy-desktop-prompt {
-  position: static;
-  width: 100%;
-  margin-top: 5px;
-  overflow: auto;
-  box-shadow: none;
 }
 
 .cy-inspector-header {
@@ -1168,6 +1111,8 @@ button.cy-git-branch-chip:active {
   box-shadow: 0 0 0 2px rgba(255, 59, 48, 0.14);
   animation: cy-badge-pop 240ms var(--ease-spring);
 }
+
+.cy-inspector-browser-check { color: var(--nav-ink); }
 
 .cy-inspector-option-chevron {
   color: var(--fg-muted);

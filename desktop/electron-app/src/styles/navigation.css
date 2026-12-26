@@ -144,7 +144,7 @@
   --chat-menu-blur: blur(26px);
 }
 [data-theme] :is(
-  .cy-titlebar .cy-tb-popover,
+  .cy-titlebar .cy-tb-popover, .cy-chat-options-slot .cy-tb-popover,
   .cy-context-menu.cy-chat-actions,
   .cy-composer-shell .cy-popover-menu,
   .cy-composer-shell .cy-target-popover
@@ -161,8 +161,11 @@
   backdrop-filter: var(--chat-menu-blur, none);
 }
 .cy-chat-actions .cy-ctx-item { height: 33px; font-size: 13px; }
-.cy-tb-right .cy-tb-popover { top: calc(100% + 6px); border-radius: 14px; }
-.cy-tb-right .cy-tb-tools-menu { min-width: 260px; width: max-content; }
+/* In split view, let the chat header own the button and its menu. */
+.cy-chat-options-slot, .cy-chat-options-slot .cy-tb-actions { display: contents; }
+.cy-chat-options-slot .cy-tb-popover { max-width: calc(100cqw - 24px); }
+:is(.cy-tb-right, .cy-chat-options-slot) .cy-tb-popover { top: calc(100% + 6px); border-radius: 14px; }
+:is(.cy-tb-right, .cy-chat-options-slot) .cy-tb-tools-menu { min-width: 260px; width: max-content; }
 .cy-tb-tools-menu .cy-tb-popover-item { gap: 10px; height: 34px; font-size: 13px; }
 .cy-tb-tools-menu small { color: var(--nav-muted); font-weight: 400; font-size: 12px; }
 .cy-tb-tools-menu .cy-tb-popover-label { flex: 1; text-align: left; }
@@ -170,6 +173,8 @@
 .cy-app-root .cy-chat-workspace.has-codex-header > .cy-chat-header.cy-chat-header-codex {
   height: var(--window-row);
   min-height: var(--window-row);
+  /* Header menus can open over a pinned inspector detail. */
+  z-index: 25;
   padding: 0 14px 0 20px;
   background: transparent;
   gap: 6px;
@@ -264,15 +269,6 @@
 @container browser-dock (max-width: 710px) {
   .cy-app-root[data-browser-split="yes"] .cy-browser-ai-pill { border: 0; padding: 0 3px; }
   .cy-app-root[data-browser-split="yes"] .cy-browser-ai-pill span:last-child { display: none; }
-}
-@container thread-stage (min-width: 800px) {
-  .cy-app-root[data-browser-split="no"] .cy-inspector[data-mode="normal"]:not([data-view="menu"]) {
-    top: var(--window-row);
-    height: calc(100% - var(--window-row) - 12px);
-  }
-  .cy-app-root[data-browser-split="no"] .cy-chat-workspace.has-codex-header:has(~ .cy-inspector[data-mode="normal"]:not([data-view="menu"])) > .cy-chat-header.cy-chat-header-codex {
-    padding-right: 14px;
-  }
 }
 .cy-app-root::before {
   content: "";

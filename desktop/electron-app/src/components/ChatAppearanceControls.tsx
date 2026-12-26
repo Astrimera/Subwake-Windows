@@ -23,8 +23,8 @@ const styles = [
 const presets = ACCENT_COLOR_PRESETS.map((preset) => ({ ...preset, value: preset.hex }));
 
 export function ChatAppearanceControls({
-  chatStyle, onChangeChatStyle, accentColor, onChangeAccentColor, compact = false,
-}: ChatAppearance & { compact?: boolean }) {
+  chatStyle, onChangeChatStyle, accentColor, onChangeAccentColor, compact = false, part,
+}: ChatAppearance & { compact?: boolean; part?: "style" | "accent" }) {
   const { t } = useI18n();
   const selectedPreset = presets.findIndex((preset) => preset.hex === accentColor);
   const automatic = accentColor === null;
@@ -47,7 +47,7 @@ export function ChatAppearanceControls({
 
   return (
     <>
-      <div className={compact ? "cy-tb-appearance-sec" : "cy-setting-row cy-settings-chat-style"}>
+      {part !== "accent" && <div className={compact ? "cy-tb-appearance-sec" : "cy-setting-row cy-settings-chat-style"}>
         {compact ? (
           <div className="cy-tb-appearance-head">{styleLabel}</div>
         ) : (
@@ -73,8 +73,8 @@ export function ChatAppearanceControls({
             </button>
           ))}
         </div>
-      </div>
-      <div className={compact ? "cy-tb-appearance-sec" : "cy-setting-row cy-settings-accent-row"}>
+      </div>}
+      {part !== "style" && <div className={compact ? "cy-tb-appearance-sec" : "cy-setting-row cy-settings-accent-row"}>
         {compact ? (
           <div className="cy-tb-appearance-head">
             <span>{colorLabel}</span>
@@ -127,7 +127,7 @@ export function ChatAppearanceControls({
             />
           </label>
         </div>
-      </div>
+      </div>}
     </>
   );
 }

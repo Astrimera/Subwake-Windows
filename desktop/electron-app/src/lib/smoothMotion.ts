@@ -119,7 +119,7 @@ export function revealSection(pane: HTMLElement | null) {
 // Size the workspace once at its final width, then ease the centered content
 // to the new midpoint. The observer never writes layout properties.
 export function followChatCenter(chat: HTMLElement) {
-  let previous: DOMRect | undefined;
+  let previous: { left: number; right: number; center: number } | undefined;
   let windowWidth = window.innerWidth;
   let width = 0;
   let active: Animation[] = [];
@@ -131,8 +131,10 @@ export function followChatCenter(chat: HTMLElement) {
     if (width === entry.contentRect.width) return;
     width = entry.contentRect.width;
     const rect = chat.getBoundingClientRect();
+    // Inspector padding narrows the reading column but leaves the header full width.
+    const center = rect.left + entry.contentRect.x + width / 2;
     const before = previous;
-    previous = width ? rect : undefined;
+    previous = width ? { left: rect.left, right: rect.right, center } : undefined;
     const resizing = windowWidth !== window.innerWidth || document.body.classList.contains("cy-is-resizing")
       || document.querySelector(".cy-browser-dock-resizer.is-dragging, .cy-resize-handle.is-dragging");
     windowWidth = window.innerWidth;
@@ -147,7 +149,7 @@ export function followChatCenter(chat: HTMLElement) {
     );
     const shifts = Array.from(parts, part => {
       const shift = part.classList.contains("cy-chat-header-left") ? left
-        : part.classList.contains("cy-chat-header-actions") ? right : (left + right) / 2;
+        : part.classList.contains("cy-chat-header-actions") ? right : before.center - center;
       const carry = active.length ? parseFloat(getComputedStyle(part).translate) || 0 : 0;
       return { part, offset: shift + carry };
     });

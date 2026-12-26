@@ -1,7 +1,10 @@
 import type { useI18n } from "../i18n";
 
-export type SettingsSectionId = "account" | "models" | "cli" | "intensity" | "orchestration" |
-  "architecture" | "prompts" | "general" | "permissions" | "projects" | "memory";
+export type SettingsSectionId =
+  | "account" | "models" | "subscription" | "services" | "cli"
+  | "modelDefaults" | "intensity" | "orchestration" | "architecture" | "permissions" | "prompts"
+  | "general" | "appearance" | "chat" | "motion" | "shortcuts" | "updates"
+  | "projects" | "imports" | "memory" | "config" | "developer";
 
 export interface SettingsTarget {
   section: SettingsSectionId;
@@ -20,31 +23,37 @@ export function settingsShortcuts(t: ReturnType<typeof useI18n>["t"], developerM
     item("architecture", t("settings.architecture.title"), "架构 上下文 压缩 账本 阈值 原生 模式 codex subwake beta v0.1 mode architecture context compaction threshold"),
     item("orchestration", t("settings.navOrchestration"), "多模型协同 任务分配 子代理 编排 分工 路由 orchestration multi model routing subagent"),
     item("intensity", t("settings.navIntensity"), "任务强度 精度 智能选择 推理 effort intensity precision reasoning"),
-    item("models", t("v1.servicesTitle"), "供应商 服务商 发现模型 注册模型 接口 endpoint provider services base url discover", "providers"),
-    item("models", t("models.customModelsTitle"), "api key apikey 密钥 自定义模型 接入 测试 连接 能力 探测 custom models connection probe capabilities", "api"),
-    item("general", t("updates.title"), "应用更新 自动更新 版本 升级 更新策略 检查 下载 update version release download", "updates"),
-    item("models", t("models.summarySectionTitle"), "摘要 总结 费用 自动更新 summary refresh pricing", "summary"),
-    item("models", t("models.preferencesTitle"), "模型偏好 优先级 排序 preferred model ranking priority", "preference"),
-    item("models", t("models.sourceChatgpt"), "chatgpt 订阅 登录 账号 账户 授权 配额 用量 额度 限额 套餐 sign in account quota usage limits", "subscription"),
-    item("models", t("models.chatDefaultTitle"), "默认模型 对话默认 首选模型 default chat model", "chat-default"),
+    item("general", t("settings.navGeneral"), "general"),
+    item("appearance", t("settings.navAppearance"), "appearance"),
+    item("chat", t("settings.navChat"), "chat"),
+    item("motion", t("settings.navMotion"), "motion scenes"),
+    item("modelDefaults", t("settings.navModelDefaults"), "model preferences"),
+    item("services", t("v1.servicesTitle"), t("settings.navServices") + " 模型服务 供应商 服务商 发现模型 注册模型 接口 endpoint provider services base url discover", "providers"),
+    item("models", t("models.customModelsTitle"), t("settings.navModels") + " 模型与 API key apikey 密钥 自定义模型 接入 测试 连接 能力 探测 custom models connection probe capabilities", "api"),
+    item("updates", t("updates.title"), t("settings.navUpdates") + " 应用更新 自动更新 版本 升级 更新策略 检查 下载 update version release download", "updates"),
+    item("modelDefaults", t("models.summarySectionTitle"), "摘要 总结 费用 自动更新 summary refresh pricing", "summary"),
+    item("modelDefaults", t("models.preferencesTitle"), "模型偏好 优先级 排序 preferred model ranking priority", "preference"),
+    item("subscription", t("models.sourceChatgpt"), t("settings.navSubscription") + " chatgpt 订阅 登录 账号 账户 授权 配额 用量 额度 限额 套餐 sign in account quota usage limits", "subscription"),
+    item("modelDefaults", t("models.chatDefaultTitle"), "默认模型 对话默认 首选模型 default chat model", "chat-default"),
     item("cli", t("settings.navCli"), "cli desktop 桌面 应用 外部 连接 chatgpt claude antigravity acp codex"),
-    item("general", t("settings.superSmoothLabel"), "超级丝滑 动效 动画 过渡 流畅 super smooth motion animations transitions", "smooth"),
-    item("general", t("settings.christmasModeLabel"), "圣诞 下雪 雪花 积雪 christmas snow", "snow"),
-    item("general", t("settings.shortcutsTitle"), "键盘 快捷键 快捷方式 keyboard hotkeys shortcuts", "shortcuts"),
-    item("general", t("settings.coordinatorNameTitle"), "总控名称 改名 重命名 coordinator name rename", "coordinator"),
-    item("general", t("settings.themeLabel"), "常规 外观 主题 配色 颜色 深色 浅色 亮色 暗色 棱镜 theme appearance prism color dark light", "theme"),
-    item("general", t("settings.ui3dModeLabel"), "3D 2D 三维 空间 房间 spatial room", "room"),
-    item("general", t("settings.languageLabel"), "语言 中文 英文 locale language chinese english", "language"),
-    item("general", t("settings.uiScaleLabel"), "字体 字号 大小 界面缩放 font size zoom scale", "scale"),
-    item("general", t("settings.chatStyleLabel"), "聊天气泡 对话样式 经典 原版 简洁 chat style bubbles classic minimal", "chat-style"),
-    item("general", t("settings.accentColorLabel"), "主题颜色 强调色 自定义 主题色 颜色 配色 accent color colour tint", "accent"),
-    item("general", t("settings.chatDensityLabel"), "消息密度 紧凑 聊天 间距 density spacing compact", "density"),
+    item("motion", t("settings.superSmoothLabel"), "超级丝滑 动效 动画 场景 过渡 流畅 scenes super smooth motion animations transitions", "smooth"),
+    item("motion", t("settings.christmasModeLabel"), "圣诞 下雪 雪花 积雪 christmas snow", "snow"),
+    item("shortcuts", t("settings.shortcutsTitle"), t("settings.navShortcuts") + " 键盘 快捷键 快捷方式 keyboard hotkeys shortcuts", "shortcuts"),
+    item("chat", t("settings.coordinatorNameTitle"), "总控名称 改名 重命名 coordinator name rename", "coordinator"),
+    item("appearance", t("settings.themeLabel"), "外观 主题 配色 颜色 深色 浅色 亮色 暗色 棱镜 theme appearance prism color dark light", "theme"),
+    item("motion", t("settings.ui3dModeLabel"), "3D 2D 三维 空间 房间 spatial room", "room"),
+    item("general", t("settings.languageLabel"), "常规 语言 中文 英文 general locale language chinese english", "language"),
+    item("appearance", t("settings.uiScaleLabel"), "字体 字号 大小 界面缩放 font size zoom scale", "scale"),
+    item("chat", t("settings.chatStyleLabel"), "聊天气泡 对话样式 经典 原版 简洁 chat style bubbles classic minimal", "chat-style"),
+    item("appearance", t("settings.accentColorLabel"), "主题颜色 强调色 自定义 主题色 颜色 配色 accent color colour tint", "accent"),
+    item("chat", t("settings.chatDensityLabel"), "消息密度 紧凑 聊天 间距 density spacing compact", "density"),
     item("general", t("settings.trayTitle"), "托盘 最小化 窗口 关闭 后台 tray minimize window", "tray"),
     item("general", t("settings.notificationPreviews"), "系统通知 桌面提示 隐私 预览 通知内容 notifications privacy preview", "notification"),
-    item("general", t("settings.developerModeTitle"), "开发者模式 developer " + (developerMode ? "" : "提示词注入 prompt injection"), "developer"),
+    item("developer", t("settings.developerModeTitle"), t("settings.navDeveloper") + " 开发者模式 developer " + (developerMode ? "" : "提示词注入 prompt injection"), "developer"),
     ...(developerMode ? [item("prompts", t("settings.navPrompts"), "提示词注入 系统指令 prompt injection instructions")] : []),
     item("projects", t("settings.navProjects"), "项目管理 文件夹 删除 移除 工作区 钩子 projects workspace folders hooks"),
-    item("projects", t("v1.harnessImportCardTitle"), "迁移 导入 对话 技能 MCP import migration harness", "imports"),
+    item("imports", t("v1.harnessImportCardTitle"), t("settings.navImports") + " 迁移 导入 对话 技能 MCP import migration harness", "imports"),
+    item("config", t("settings.navCodexConfig"), "config.toml 运行策略 旧版 Codex 配置 policy raw config editor", "config"),
     item("memory", t("settings.navMemory"), "记忆 诊断 后端 状态 版本 实验室 memory labs backend diagnostics version"),
   ];
 }

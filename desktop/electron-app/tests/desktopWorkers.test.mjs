@@ -210,7 +210,7 @@ function renderPanel(t, name) {
   return result;
 }
 
-it("keeps workspace tools in the inspector and browser tabs below window controls", { timeout: 35000 }, (t) => {
+it("keeps chat actions fixed, search in the inspector and browser tabs below window controls", { timeout: 35000 }, (t) => {
   assert.equal(renderPanel(t, "inspectorTools").passed, true);
 });
 

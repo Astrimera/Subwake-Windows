@@ -25,12 +25,14 @@ import {
   IconArrowLeft,
   IconBot,
   IconCalendar,
+  IconCheck,
   IconChevronRight,
   IconCode,
   IconDatabase,
   IconFolder,
   IconFolderOpen,
   IconGitBranch,
+  IconGlobe,
   IconKey,
   IconLayers,
   IconMaximize,
@@ -72,6 +74,8 @@ export interface InspectorWorkDrawer {
 
 export interface RightInspectorProps {
   toolsRef?: React.Ref<HTMLDivElement>;
+  onToggleBrowserDock?: () => void;
+  browserDockActive?: boolean;
   workerWorkspace?: ReturnType<typeof import("./useAgentWorkspace").useAgentWorkspace>;
   mode: InspectorMode;
   onChangeMode: (mode: InspectorMode) => void;
@@ -127,6 +131,8 @@ function isEditableElement(target: EventTarget | null): boolean {
 
 export function RightInspector({
   toolsRef,
+  onToggleBrowserDock,
+  browserDockActive = false,
   workerWorkspace,
   mode,
   onChangeMode,
@@ -808,9 +814,12 @@ export function RightInspector({
     [workspaceItems, longTermItems]
   );
 
+  // The browser is a toggle in the first group, without a drill-in view.
+  const workspaceOptionCount = workspaceItems.length + (onToggleBrowserDock ? 1 : 0);
+  const optionCount = workspaceOptionCount + longTermItems.length;
   const handleMenuKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLButtonElement>, index: number) => {
-      const total = allSectionItems.length;
+      const total = optionCount;
       if (total <= 0) return;
       let nextIndex: number | null = null;
       if (event.key === "ArrowDown") {
@@ -827,7 +836,7 @@ export function RightInspector({
         optionRefs.current[nextIndex]?.focus();
       }
     },
-    [allSectionItems.length]
+    [optionCount]
   );
 
   const activeSectionMeta = useMemo(
@@ -880,7 +889,7 @@ export function RightInspector({
       onKeyDown={handleAsideKeyDown}
     >
       <div className="cy-inspector-inner">
-        <div className="cy-inspector-tools" ref={toolsRef} role="group" aria-label={t("v1.quickOptions")} />
+        <div className="cy-inspector-tools" ref={toolsRef} role="search" aria-label={t("titlebar.commandPalette")} />
         {unavailable && !isCollapsed && (
           <div className="cy-inspector-checkout" role="status">
             <span title={workerWorkspace.error}>
@@ -1111,6 +1120,35 @@ export function RightInspector({
                     </span>
                   </button>
                 ))}
+                {onToggleBrowserDock && (
+                  <button
+                    ref={(el) => { optionRefs.current[workspaceItems.length] = el; }}
+                    type="button"
+                    className="cy-inspector-option"
+                    data-section="browser"
+                    style={{ "--item-idx": workspaceItems.length } as React.CSSProperties}
+                    tabIndex={isCollapsed ? -1 : 0}
+                    title={t("titlebar.toggleBrowserDock")}
+                    aria-pressed={browserDockActive}
+                    onClick={() => {
+                      onChangeMode("collapsed");
+                      onToggleBrowserDock();
+                      asideRef.current?.parentElement
+                        ?.querySelector<HTMLButtonElement>("[data-inspector-toggle]")?.focus({ preventScroll: true });
+                    }}
+                    onKeyDown={(e) => handleMenuKeyDown(e, workspaceItems.length)}
+                  >
+                    <span className="cy-inspector-option-icon" data-accent="blue" aria-hidden="true">
+                      <IconGlobe size={13.5} />
+                    </span>
+                    <span className="cy-inspector-option-title">{t("nav.browser")}</span>
+                    <span className="cy-inspector-option-tail" aria-hidden="true">
+                      {browserDockActive
+                        ? <IconCheck size={14} className="cy-inspector-browser-check" />
+                        : <IconChevronRight size={13} className="cy-inspector-option-chevron" />}
+                    </span>
+                  </button>
+                )}
               </nav>
 
               {longTermItems.length > 0 && (
@@ -1119,7 +1157,7 @@ export function RightInspector({
                   aria-label={t("inspector.menuGroupLongTerm")}
                 >
                   {longTermItems.map((item, offset) => {
-                    const idx = workspaceItems.length + offset;
+                    const idx = workspaceOptionCount + offset;
                     return (
                       <button
                         key={item.id}

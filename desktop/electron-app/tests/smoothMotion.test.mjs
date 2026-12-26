@@ -29,7 +29,7 @@ function motionDriver() {
   };
   let resize;
   class ResizeObserver {
-    constructor(fn) { resize = width => fn([{ contentRect: { width } }]); }
+    constructor(fn) { resize = width => fn([{ contentRect: { x: 0, width } }]); }
     observe() {}
     disconnect() { resize = undefined; }
   }
@@ -52,11 +52,11 @@ function motionDriver() {
   return { api, root, document, window, preference, part, CSSTransition, resize: width => resize?.(width) };
 }
 
-it("makes the option discoverable in General in both languages", () => {
+it("makes the option discoverable in Motion in both languages", () => {
   const { settingsShortcuts } = load("settingsSearch");
   for (const dev of [true, false]) {
     const row = settingsShortcuts(key => key, dev).find(item => item.label === "settings.superSmoothLabel");
-    assert.equal(row.target.section, "general");
+    assert.equal(row.target.section, "motion");
     assert.equal(row.target.anchor, "smooth");
     assert.match(row.keywords, /丝滑.*smooth/);
   }
@@ -125,6 +125,28 @@ it("keeps the chat and title aligned on reversal without tweening a drag or wind
   left = 310;
   resize(790);
   assert.equal(stream.last, reversed);
+  disconnect();
+  dispose();
+});
+
+it("moves only the reading column when the inspector reserves space inside the chat", () => {
+  const { api, part, resize } = motionDriver();
+  const dispose = api.enableSmoothMotion();
+  const actions = part("cy-chat-header-actions");
+  const stream = part("cy-chat-scroll-wrap");
+  const composer = part("cy-composer-dock-inner");
+  const disconnect = api.followChatCenter({
+    getBoundingClientRect: () => ({ left: 100, right: 1100 }),
+    querySelectorAll: () => [actions, stream, composer],
+  });
+  resize(1000);
+  resize(596);
+  assert.equal(actions.last, undefined);
+  assert.equal(stream.last.frames[0].translate, "202px");
+  assert.equal(composer.last.frames[0].translate, "202px");
+  resize(1000);
+  assert.equal(actions.last, undefined);
+  assert.equal(stream.last.frames[0].translate, "-202px");
   disconnect();
   dispose();
 });

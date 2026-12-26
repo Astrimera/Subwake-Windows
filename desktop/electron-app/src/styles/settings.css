@@ -1924,14 +1924,6 @@
 }
 
 /* Appearance Rows & Segmented Controls */
-.cy-settings-appearance-rows {
-  border-top: 1px solid var(--border-hairline);
-}
-
-.cy-settings-appearance-rows > .cy-setting-row:first-child {
-  padding-top: 13px;
-}
-
 .cy-settings-segmented {
   display: inline-flex;
   align-items: center;
@@ -3464,41 +3456,6 @@
 }
 
 @media (max-width: 780px) {
-  .cy-settings-page {
-    flex-direction: column;
-  }
-
-  .cy-settings-rail {
-    width: 100%;
-    height: auto;
-    flex-direction: row;
-    align-items: center;
-    border-right: 0;
-    border-bottom: 1px solid var(--border-hairline);
-    padding: 10px 14px;
-    gap: 8px;
-    overflow-x: auto;
-  }
-
-  .cy-settings-rail-head,
-  .cy-settings-rail-footer {
-    display: none;
-  }
-
-  .cy-settings-nav {
-    flex-direction: row;
-    gap: 4px;
-  }
-
-  .cy-settings-nav-item {
-    width: auto;
-    flex-shrink: 0;
-  }
-
-  .cy-settings-nav-item::before {
-    display: none;
-  }
-
   .cy-settings-container {
     padding: 18px 18px 40px;
   }
@@ -5458,13 +5415,6 @@
 /* ========================================================================== */
 /* Manual Prompt Injection & Developer Mode (Settings)                        */
 /* ========================================================================== */
-
-.cy-pi-dev-controls {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  flex-shrink: 0;
-}
 
 .cy-pi-card .cy-pi-body {
   display: flex;

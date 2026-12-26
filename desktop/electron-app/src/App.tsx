@@ -360,6 +360,7 @@ export function App() {
     return Number.isFinite(n) && n >= 360 && n <= 1200 ? n : DEFAULT_BROWSER_DOCK_W;
   });
   const [titlebarPopoverOpen, setTitlebarPopoverOpen] = useState(false);
+  const [splitOptionsHost, setSplitOptionsHost] = useState<HTMLDivElement | null>(null);
   const [chatToolsHost, setChatToolsHost] = useState<HTMLDivElement | null>(null);
   const [quickToolsHost, setQuickToolsHost] = useState<HTMLDivElement | null>(null);
   const handleChangeBrowserDockWidth = useCallback((nextWidth: number) => {
@@ -588,7 +589,7 @@ export function App() {
   }, []);
 
   const handleOpenAppearanceSettings = useCallback(() => {
-    setSettingsSectionRequest({ section: "general", nonce: Date.now() });
+    setSettingsSectionRequest({ section: "appearance", nonce: Date.now() });
     setActivePage("settings");
   }, []);
 
@@ -3009,6 +3010,7 @@ export function App() {
   const activeAsideMode = coordinatorSelected ? coordinatorAsideMode : asideMode;
   const workspaceHost = ui3dMode && !roomFocus ? null
     : isQuickView ? quickToolsHost : activePage === "subwake" ? chatToolsHost : null;
+  const chatOptionsHost = splitChat && workspaceHost ? splitOptionsHost : null;
   const workspaceOpen = Boolean(workspaceHost) && (isQuickView ? quickAsideMode : activeAsideMode) !== "collapsed";
   const reminderOverview = useReminders(
     backendReady && remindersSupported,
@@ -3311,10 +3313,12 @@ export function App() {
     setActivePage(page);
   }, [quickSupported, setActivePage]);
 
-  const appOverlayOpen =
-    planWelcomeOpen || harnessImportOpen || titlebarPopoverOpen || historyOpen || modelsOpen ||
+  const modalOpen =
+    planWelcomeOpen || harnessImportOpen || historyOpen || modelsOpen ||
     Boolean(summarySessionId || renameSession || branchSource || removingProject ||
       artifactPreview || svgDocument || goalPanel || usage);
+
+  const appOverlayOpen = modalOpen || titlebarPopoverOpen;
 
   // Global keyboard shortcuts
   useEffect(() => {
@@ -4967,12 +4971,14 @@ export function App() {
 
   const isPrismTheme = resolvedTheme === "prism" || resolvedTheme === "prism-light";
 
+  // A menu anchored inside the chat cannot cover the native browser pane.
   const browserOccluded =
-    appOverlayOpen ||
+    modalOpen || (titlebarPopoverOpen && !chatOptionsHost) ||
     !backendReady ||
     commandOpen ||
     (ui3dMode && (!roomFocus || settledStation !== roomFocus || roomNavOpen));
 
+  const chatShortcutsEnabled = !browserOccluded && !titlebarPopoverOpen;
   const browserPaneMounted = backendReady && (activePage === "browser" || browserDockOpen);
   React.useLayoutEffect(() => {
     if (!superSmooth || ui3dMode || !backendReady || (activePage !== "quick" && activePage !== "subwake")) return;
@@ -5016,11 +5022,10 @@ export function App() {
       ) : null}
       <TitleBar
         workspaceHost={workspaceHost}
-        workspaceOpen={workspaceOpen}
+        chatOptionsHost={chatOptionsHost}
         onDismissWorkspace={workspaceOpen && !detailOpen ? toggleInspector : undefined}
         desktopPrompt={
           <DesktopConnectionPrompt
-            onManage={workspaceHost ? handleOpenCliSettings : undefined}
             active={backendReady && (activePage === "subwake" || activePage === "quick" || (ui3dMode && !roomFocus))}
             revision={desktopRevision}
             onChoose={(desktop) => {
@@ -5231,7 +5236,7 @@ export function App() {
                   onBranch={canBranch && !isQuickView ? openBranch : undefined}
                   onHistoryChange={canEditHistory ? handleHistoryChange : undefined}
                   onRetryModel={retryModel}
-                  shortcutsEnabled={activePage === "subwake" && !browserOccluded}
+                  shortcutsEnabled={activePage === "subwake" && chatShortcutsEnabled}
                   pendingRead={pendingRead}
                   state={isQuickView ? null : coordState}
                   coordinatorName={coordinatorName}
@@ -5251,6 +5256,7 @@ export function App() {
                   prefill={subwakePrefill}
                   renderGoalReceipt={!isQuickView ? renderGoalReceipt : undefined}
                   headerActions={!isQuickView ? goalChatAction : null}
+                  splitOptionsRef={splitChat && !isQuickView ? setSplitOptionsHost : undefined}
                   activeRun={activeChatRun}
                   messageJump={messageJump}
                   settledStreamKeys={!isQuickView && activeChat ? settledStreamKeysByChatRef.current.get(activeChat.id) : undefined}
@@ -5333,6 +5339,8 @@ export function App() {
               <ErrorBoundary label="RightInspector">
                 <RightInspector
                   toolsRef={setChatToolsHost}
+                  browserDockActive={browserDockOpen}
+                  onToggleBrowserDock={browserDockOpen ? closeBrowserDock : openBrowserDock}
                   mode={activeAsideMode}
                   onDetailVisible={setDetailVisible}
                   workerWorkspace={workerWorkspace}
@@ -5487,7 +5495,7 @@ export function App() {
                     showTaskIntensity={true}
                     hierarchyNav={isQuickView ? activeHierarchyNav : null}
                     onOpenChat={handleOpenChatMessage}
-                    shortcutsEnabled={isQuickView && !browserOccluded}
+                    shortcutsEnabled={isQuickView && chatShortcutsEnabled}
                     pendingRead={pendingRead}
                     state={isQuickView ? coordState : null}
                     onUnarchive={id => handleQuickArchive(id, false)}
@@ -5506,6 +5514,7 @@ export function App() {
                     prefill={quickPrefill}
                     renderGoalReceipt={isQuickView ? renderGoalReceipt : undefined}
                     headerActions={isQuickView ? goalChatAction : null}
+                    splitOptionsRef={splitChat && isQuickView ? setSplitOptionsHost : undefined}
                     activeRun={isQuickView ? activeChatRun : null}
                     messageJump={isQuickView ? messageJump : null}
                     settledStreamKeys={isQuickView && activeChat ? settledStreamKeysByChatRef.current.get(activeChat.id) : undefined}
@@ -5567,6 +5576,8 @@ export function App() {
                 <ErrorBoundary label="QuickRightInspector">
                   <RightInspector
                     toolsRef={setQuickToolsHost}
+                    browserDockActive={browserDockOpen}
+                    onToggleBrowserDock={browserDockOpen ? closeBrowserDock : openBrowserDock}
                     mode={quickAsideMode}
                     onDetailVisible={setQuickDetailVisible}
                     workerWorkspace={isQuickView ? workerWorkspace : null}

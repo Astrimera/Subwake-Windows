@@ -161,6 +161,7 @@ export interface ChatWorkspaceProps {
   onClearError: () => void;
   onShowAside: () => void;
   onToggleAside?: () => void;
+  splitOptionsRef?: React.Ref<HTMLDivElement>;
   onOpenSummary: (session: SessionSummary) => void;
   onOpenModels: () => void;
   onOpenCliWorkers?: () => void;
@@ -448,6 +449,7 @@ export function ChatWorkspace({
   onClearError,
   onShowAside,
   onToggleAside,
+  splitOptionsRef,
   onOpenSummary,
   onOpenModels,
   onOpenCliWorkers,
@@ -2140,6 +2142,7 @@ export function ChatWorkspace({
               />
             )}
           </button>
+          {splitOptionsRef && <div className="cy-chat-options-slot" ref={splitOptionsRef} />}
         </div>
       </header>
 

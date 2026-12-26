@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { execFile } from "node:child_process";
+import { EventEmitter } from "node:events";
 import fs from "node:fs/promises";
+import { PassThrough } from "node:stream";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -68,6 +70,84 @@ async function isolated(t) {
   t.after(() => fs.rm(userData, { recursive: true, force: true }));
   return userData;
 }
+
+function electronRequest() {
+  const req = new EventEmitter();
+  req.end = () => {};
+  req.abort = () => { req.aborted = true; req.emit("close"); };
+  req.followRedirect = () => { req.followed = true; };
+  const net = { request(options) { req.options = options; return req; } };
+  return { net, req };
+}
+
+test("Electron checks a current release even when the response has no URL", async (t) => {
+  const { net, req } = electronRequest();
+  const updater = new DesktopUpdater({
+    installation, userData: await isolated(t), onChange() {},
+    fetch(...args) {
+      const pending = releasesModule.fetchUpdate(net, ...args);
+      const res = Object.assign(new PassThrough(), { statusCode: 200, url: "" });
+      req.emit("response", res);
+      res.end(JSON.stringify([release("v0.4.0")]));
+      return pending;
+    },
+  });
+  t.after(() => updater.stop());
+  const result = await updater.checkNow();
+  assert.equal(result.phase, "idle");
+  assert.equal(result.problem, null);
+  assert.ok(result.checkedAt > 0);
+  assert.equal(req.options.credentials, "omit");
+  assert.equal(req.options.cache, "no-store");
+  assert.equal(req.options.redirect, "manual");
+});
+
+test("Electron follows approved installer redirects and streams the body", async (t) => {
+  const { net, req } = electronRequest();
+  const target = path.join(await isolated(t), SETUP_NAME);
+  const asset = { url: "https://github.com/example/setup.exe", bytes: payload.length, digest };
+  const pending = releasesModule.downloadInstaller(
+    (...args) => releasesModule.fetchUpdate(net, ...args), asset, target, () => {}, new AbortController().signal
+  );
+  req.emit("redirect", 302, "GET", "https://release-assets.githubusercontent.com/installer");
+  assert.equal(req.followed, true);
+  const res = Object.assign(new PassThrough(), { statusCode: 200 });
+  req.emit("response", res);
+  res.end(payload);
+  await pending;
+  assert.deepEqual(await fs.readFile(target), payload);
+});
+
+test("Electron refuses unapproved update hops before following them", async () => {
+  for (const next of ["http://api.github.com/list", "https://api.github.com.invalid/list",
+    "https://api.github.com:8443/list", "https://user@api.github.com/list", "https://github.com/list", ""]) {
+    const { net, req } = electronRequest();
+    const pending = releasesModule.findUpdate(
+      (...args) => releasesModule.fetchUpdate(net, ...args), installation, "stable", new AbortController().signal
+    );
+    req.emit("redirect", 302, "GET", next);
+    await assert.rejects(pending, /Unexpected update source|Invalid update URL/);
+    assert.ok(!req.followed && req.aborted);
+  }
+});
+
+test("cancelling an Electron check stops both pending requests and open bodies", async () => {
+  for (const hasHeaders of [false, true]) {
+    const { net, req } = electronRequest();
+    const controller = new AbortController();
+    const pending = releasesModule.findUpdate(
+      (...args) => releasesModule.fetchUpdate(net, ...args), installation, "stable", controller.signal
+    );
+    if (hasHeaders) {
+      const res = Object.assign(new PassThrough(), { statusCode: 200 });
+      req.emit("response", res);
+      res.write("[");
+    }
+    controller.abort();
+    await assert.rejects(pending, { name: "AbortError" });
+    assert.equal(req.aborted, true);
+  }
+});
 
 test("channels select the highest eligible release without downgrading", () => {
   const rows = [
