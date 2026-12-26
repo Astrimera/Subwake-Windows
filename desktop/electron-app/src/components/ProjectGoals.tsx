@@ -74,6 +74,20 @@ const labels: Record<string, [string, string]> = {
   stopped: ["已停止", "Stopped"],
   done: ["已完成", "Complete"],
 };
+// Some state transitions persist the same note as the reason and summary.
+// Keep the status badge, and surface only additional information below it.
+function progressText(g: Goal, status: string, due: string, details = false) {
+  const reason = g.reason.trim();
+  const summary = g.summary?.trim();
+  const repeated = (s: string) =>
+    s === status || (status === labels[g.state]?.[1] && s === labels[g.state]?.[0]);
+  const line = [repeated(reason) ? "" : reason, due].filter(Boolean).join(" · ");
+  if (details && summary && summary !== reason && !repeated(summary)) {
+    return <>{line}{line ? <p>{summary}</p> : summary}</>;
+  }
+  return line;
+}
+
 const lines = (s: string) =>
   s
     .split(/\r?\n/)
@@ -130,8 +144,7 @@ export function GoalReceipt({ goal, project, onOpen }: { goal: Goal; project: st
       </span>
       <strong>{goal.title}</strong>
       <span>
-        {goal.reason}
-        {goal.due_at ? " · " + new Date(goal.due_at).toLocaleString(locale) : ""}
+        {progressText(goal, status, goal.due_at ? new Date(goal.due_at).toLocaleString(locale) : "")}
       </span>
       <small>
         {zh ? "验收" : "Acceptance"} · {criteria} · {zh ? "决策" : "Rounds"} {goal.rounds}/{goal.budget}
@@ -375,8 +388,7 @@ export function ProjectGoalsDialog({
                 <span className="cy-goal-brief">
                   <strong>{g.title}</strong>
                   <small>
-                    {g.reason}
-                    {g.due_at ? " · " + time(g.due_at) : ""}
+                    {progressText(g, status(g), g.due_at ? time(g.due_at) : "")}
                   </small>
                 </span>
                 <span className="cy-goal-state" data-attention={attention(g)}>
@@ -621,9 +633,7 @@ export function ProjectGoalsDialog({
                 </p>
               )}
               <div className="cy-goal-next">
-                {current.reason}
-                {current.due_at ? " · " + time(current.due_at) : ""}
-                {current.summary && <p>{current.summary}</p>}
+                {progressText(current, status(current), current.due_at ? time(current.due_at) : "", true)}
               </div>
               {current.acceptance && (
                 <p>

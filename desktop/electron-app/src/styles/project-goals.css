@@ -212,6 +212,11 @@ dialog.cy-goals {
 .cy-goal-detail > button {
   margin: 3px 6px 6px 0;
 }
+.cy-goal-next:empty,
+.cy-goal-brief > small:empty,
+.cy-goal-receipt > span:empty {
+  display: none;
+}
 .cy-goal-next {
   background: var(--accent-soft);
   padding: 12px 14px;
