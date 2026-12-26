@@ -554,6 +554,33 @@ impl Store {
         Ok(current)
     }
 
+    /// Reuse the persisted failure receipt so restarting the desktop cannot
+    /// make a failing automatic job bill the same unprocessed turns every minute.
+    pub(crate) async fn dream_retry_delayed(&self, watermark: i64, ts: i64) -> Result<bool> {
+        let failure: Option<(i64, i64)> = sqlx::query_as(
+            "SELECT json_extract(value,'$.at'),json_extract(value,'$.count')
+             FROM preferences WHERE key='dream_last_failure'
+               AND json_valid(value) AND json_extract(value,'$.after_seq')=?
+               AND json_type(value,'$.at')='integer' AND json_type(value,'$.count')='integer'",
+        )
+        .bind(watermark)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((at, count)) = failure else {
+            return Ok(false);
+        };
+        let minutes = match count {
+            ..=0 => return Ok(false),
+            1 => 5,
+            2 => 15,
+            3 => 60,
+            4 => 240,
+            _ => 720,
+        };
+        // A clock adjustment must not keep an old receipt in force indefinitely.
+        Ok(at > 0 && at <= ts && ts.saturating_sub(at) < minutes * 60_000)
+    }
+
     /// Only stable codes and local sequence numbers are persisted. Provider
     /// errors might contain model output or excerpts from the conversation.
     pub(crate) async fn record_dream_failure(&self, code: &'static str) -> Result<()> {

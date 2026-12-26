@@ -405,6 +405,20 @@ impl Service {
             });
         }
 
+        if !force
+            && self
+                .store
+                .dream_retry_delayed(settings.last_processed_seq, ts)
+                .await?
+        {
+            return Ok(DreamOutcome {
+                ran: false,
+                reason: "waiting before retrying failed consolidation".into(),
+                processed_through_seq: settings.last_processed_seq,
+                ..Default::default()
+            });
+        }
+
         let batch = DreamBatch::load(&self.store, settings.last_processed_seq).await?;
         if batch.len() == 0 || (!force && batch.len() < MIN_UNPROCESSED_MESSAGES) {
             return Ok(DreamOutcome {

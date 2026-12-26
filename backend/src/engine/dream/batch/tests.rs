@@ -27,6 +27,34 @@ async fn snapshot(store: &Store) -> Result<DreamEpoch> {
     Ok(DreamEpoch::read(&mut *store.pool.acquire().await?).await?)
 }
 
+#[tokio::test]
+async fn repeated_failed_dreams_back_off_across_reopens_until_success() -> Result<()> {
+    let (dir, store) = fixture().await?;
+    assert!(!store.dream_retry_delayed(0, 1).await?);
+    for minutes in [5, 15, 60, 240, 720, 720] {
+        store.record_dream_failure("provider_error").await?;
+        let failure = store.memory_health_counts("top").await?.last_failure.unwrap();
+        let at = failure["at"].as_i64().unwrap();
+        assert!(store.dream_retry_delayed(0, at + minutes * 60_000 - 1).await?);
+        assert!(!store.dream_retry_delayed(0, at + minutes * 60_000).await?);
+        assert!(!store.dream_retry_delayed(0, at - 1).await?);
+        assert!(!store.dream_retry_delayed(1, at).await?);
+    }
+    store.pool.close().await;
+    drop(store);
+    let store = Store::open(dunce::canonicalize(dir.path())?).await?;
+    let ts = crate::types::now();
+    assert!(store.dream_retry_delayed(0, ts).await?);
+    let epoch = snapshot(&store).await?;
+    DreamBatch::load(&store, 0)
+        .await?
+        .publish(&store, &epoch, &[], candidate())
+        .await?;
+    assert!(!store.dream_retry_delayed(0, ts).await?);
+    assert!(store.memory_health_counts("top").await?.last_failure.is_none());
+    Ok(())
+}
+
 fn candidate() -> DreamPayload {
     parse_dream_payload(&json!({
         "episodes":[{"topic":"Solstice","summary":"Automatic summary","scope":"top","source_seqs":[2]}],
