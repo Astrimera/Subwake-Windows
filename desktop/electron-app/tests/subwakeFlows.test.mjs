@@ -985,6 +985,15 @@ it("preserves equals assignments, empty arguments, Windows paths and adjacent qu
   assert.equal(formatCommandArgs(["--folder=Work Notes", "--tag", ""]), '"--folder=Work Notes" --tag ""');
 });
 
+it("keeps quick conversations distinct from the project manager in session search", () => {
+  const row = { id: "quick-row", kind: "project", mode: "quick" };
+  assert.equal(delegationRole(row, "other"), null);
+  assert.equal(delegationRole(row, row.id), null);
+  assert.equal(delegationRole({ ...row, kind: "standalone" }, null), null);
+  assert.equal(delegationRole({ ...row, kind: "agent" }, row.id), "worker");
+  assert.equal(delegationRole({ ...row, mode: "workspace" }, row.id), "manager");
+});
+
 it("recognizes only the registered project manager and keeps the coordinator separate", () => {
   const chat = {kind: "project", mode: "workspace", id: "worker"};
   assert.equal(delegationRole(chat, "manager"), null);

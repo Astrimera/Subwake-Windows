@@ -4,6 +4,7 @@ import { useModalDialog } from "../lib/dialogFocus";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { settingsShortcuts, type SettingsTarget } from "../lib/settingsSearch";
 import { catalogSearch } from "../lib/catalogSearch";
+import { delegationRole } from "../lib/v1Delegation";
 import type { DraftLocation } from "../lib/composerDraft";
 import type { AppPageId, SessionSummary, ThemePreference, V1Project } from "../types/protocol";
 import type { ResponsibilityView } from "../lib/responsibilities";
@@ -318,8 +319,11 @@ export function CommandPalette({
 
     const sessionItems: PaletteItem[] = sortedSessions.map((s) => {
       const isGlobal = s.scope === "global";
-      const isWorker = s.chat_kind === "agent";
-      const isProjectManager = s.chat_kind === "project";
+      const project = s.project_id ? projects?.get(s.project_id) : undefined;
+      const role = delegationRole({ id: s.id, kind: s.chat_kind ?? "", mode: s.mode }, project?.manager_chat_id);
+      const isWorker = role === "worker";
+      const isProjectManager = role === "manager";
+      const isQuick = s.mode === "quick" && !isWorker;
       const isPinned = Boolean(s.pinned) && !isGlobal;
       const isRunning = Boolean(
         s.running || ACTIVE_AGENT_STATUSES.has(s.status)
@@ -327,20 +331,19 @@ export function CommandPalette({
       const label = isGlobal
         ? coordinatorName?.trim() || s.title || t("sidebar.globalSubwake")
         : s.title || t("chat.defaultTitle");
+      const roleName = isWorker ? t("delegation.roleWorker")
+        : isProjectManager ? t("delegation.roleManager")
+        : isQuick ? t("v1.quickTitle") : "";
       const subtitle = isGlobal
         ? t("sidebar.globalSubwakeDesc")
-        : isWorker
-          ? [t("delegation.roleWorker"), s.cwd].filter(Boolean).join(" · ")
-          : isProjectManager
-            ? [t("delegation.roleManager"), s.cwd].filter(Boolean).join(" · ")
-            : s.cwd;
+        : [roleName, s.cwd].filter(Boolean).join(" · ");
 
       return {
         id: `session:${s.id}`,
         group: "sessions",
         label,
         subtitle,
-        keywords: `${s.title} ${s.cwd} ${isGlobal ? `global top-level 顶层 总控 ${coordinatorName?.trim() || ""}` : isWorker ? "worker agent 执行代理" : isProjectManager ? "project manager 项目 负责人" : ""}`,
+        keywords: `${s.title} ${s.cwd} ${project?.title ?? ""} ${isGlobal ? `global top-level 顶层 总控 ${coordinatorName?.trim() || ""}` : isWorker ? "worker agent 执行代理" : isProjectManager ? "project manager 项目 负责人" : isQuick ? "quick chat 快速对话" : ""}`,
         icon: isGlobal ? (
           <IconGlobe size={15} />
         ) : isWorker ? (
@@ -406,6 +409,7 @@ export function CommandPalette({
   }, [
     coordinatorName,
     sessions,
+    projects,
     locale,
     t,
     onNewChat,

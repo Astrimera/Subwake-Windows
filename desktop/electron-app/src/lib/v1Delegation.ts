@@ -10,8 +10,9 @@ export function delegationRole(
 ): DelegationRole | null {
   if (chat?.kind === "top") return "coordinator";
   if (chat?.kind === "agent") return "worker";
+  if (chat?.mode === "quick") return null;
   if (chat?.kind === "project" && managerId && managerId === chat.id) return "manager";
-  if (chat?.mode !== "quick" && chat?.kind === "standalone") return "manager";
+  if (chat?.kind === "standalone") return "manager";
   return null;
 }
 
