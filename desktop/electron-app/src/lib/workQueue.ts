@@ -9,6 +9,12 @@ export type WorkFilter = WorkGroup | "all";
 const live = new Set(["queued", "running", "waiting_approval", "waiting_workers", "needs_recovery"]);
 const attention = new Set(["waiting_approval", "needs_recovery"]);
 
+// Local follow-up cards bind runs to the current schedule revision. Other
+// schedules may still be run manually while their automatic trigger is paused.
+export function workNeedsResume(item: Pick<ResponsibilityView, "paused" | "local_delivery">) {
+  return item.paused && (item.local_delivery ?? "off") !== "off";
+}
+
 export function workRunning(item: ResponsibilityView) {
   return item.runs.some(run => run.run_state && live.has(run.run_state));
 }

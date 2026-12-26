@@ -26,7 +26,7 @@ import type {
 import { CustomSelect } from "../CustomSelect";
 import { MemoryLibrary, type MemoryEditor } from "./MemoryLibrary";
 import { draftField, useDraftField } from "../../lib/workDrafts";
-import { legacyGroup, workGroup, workGroups, workQueue, workRunning, type WorkFilter } from "../../lib/workQueue";
+import { legacyGroup, workGroup, workGroups, workNeedsResume, workQueue, workRunning, type WorkFilter } from "../../lib/workQueue";
 import { NotificationChannels } from "./NotificationChannels";
 import { NoticeInbox } from "./NoticeInbox";
 import { WebhookSecret, WorkActionDialog, type WorkDecision } from "./WorkActionDialog";
@@ -713,6 +713,8 @@ export function WorkPanel({
       const message = displayError(failure);
       setError(message.includes("another credential in this scope") ? copy.credKeyTaken :
         message.includes("credential changed") ? copy.credChanged :
+        message.includes("resume this responsibility before running it")
+          ? (chinese ? "此事项已暂停，请先恢复再运行。" : "This item is paused. Resume it before running.") :
         message.includes("responsibility changed") || message.includes("notification channel changed")
           ? (chinese ? "信息已更新，请核对后重试。" : "This item changed. Check the latest details and try again.") : message);
     } finally {
@@ -729,12 +731,12 @@ export function WorkPanel({
 
   function submitRun(id: string, action: "manual" | "trial" | number) {
     void perform(async () => {
-      const retried = await submitWorkRequest(id, action, key => {
+      await submitWorkRequest(id, action, key => {
         if (typeof action === "number") return workApi.replayRun(id, action, key);
         return action === "trial" ? workApi.trial(id, key) : workApi.run(id, key);
       });
-      setFeedback(retried ? (chinese ? "已确认上次请求，未重复发起。" : "Request confirmed without duplication.")
-        : (chinese ? "已提交，可在执行记录查看进度。" : "Submitted. Check run history for progress."));
+      // A retry may be the first request that actually reached the scheduler.
+      setFeedback(chinese ? "请求已受理，可在执行记录查看进度。" : "Request accepted. Check run history for progress.");
     });
   }
 
@@ -1043,6 +1045,11 @@ export function WorkPanel({
     const delivery = deliveryOf(item);
     const isSilentMode = delivery === "off" && item.plan.silent_when_idle !== false;
     const isRunning = workRunning(item);
+    const needsResume = workNeedsResume(item);
+    const runDisabled = busy || isRunning || item.model_unavailable || needsResume;
+    const resumeHint = needsResume
+      ? (chinese ? "请先恢复此事项，再运行、试跑或补跑。" : "Resume this item before starting a run, trial, or replay.")
+      : undefined;
     const runLabel = (label: string, action: "manual" | "trial" | number) =>
       awaitingWorkReceipt(item.id, action) ? (chinese ? "重试上次" : "Retry ") + label : label;
     return (
@@ -1118,7 +1125,7 @@ export function WorkPanel({
           <button type="button" className="cy-btn cy-btn-sm" onClick={() => onOpenChat(item.chat_id, latest?.result_seq ?? undefined)}>
             {latest?.result_seq ? copy.openResult : copy.open}
           </button>
-          <button type="button" className="cy-btn cy-btn-sm" disabled={busy || isRunning || item.model_unavailable}
+          <button type="button" className="cy-btn cy-btn-sm" disabled={runDisabled} title={resumeHint}
             onClick={() => submitRun(item.id, "manual")}>{runLabel(copy.run, "manual")}</button>
           <button type="button" className="cy-btn cy-btn-sm" disabled={busy}
             onClick={() => void perform(async () => { await workApi.update(item, { paused: !item.paused }); }, copy.saved)}>
@@ -1159,7 +1166,7 @@ export function WorkPanel({
               : "Trial runs and replays execute the task. Replays use the selected run’s original input."}
           </p>
           <div className="cy-work-actions">
-            <button type="button" className="cy-btn cy-btn-sm" disabled={busy || isRunning || item.model_unavailable}
+            <button type="button" className="cy-btn cy-btn-sm" disabled={runDisabled} title={resumeHint}
               onClick={() => submitRun(item.id, "trial")}>{runLabel(copy.trialRun, "trial")}</button>
             <button type="button" className="cy-btn cy-btn-sm" disabled={busy} onClick={() =>
               beginWorkEdit({ type: "note", item, key: makeRequestId(), text: "", expiry: "auto" })}>{copy.note}</button>
@@ -1209,8 +1216,8 @@ export function WorkPanel({
                 <button
                   type="button"
                   className="cy-work-inline-btn"
-                  disabled={busy || isRunning || item.model_unavailable || entry.can_replay === false}
-                  title={entry.can_replay === false ? (chinese ? "该历史记录缺少原始输入" : "Original input unavailable for this run") : undefined}
+                  disabled={runDisabled || entry.can_replay === false}
+                  title={entry.can_replay === false ? (chinese ? "该历史记录缺少原始输入" : "Original input unavailable for this run") : resumeHint}
                   onClick={() => submitRun(item.id, entry.seq)}
                 >
                   {runLabel(copy.replayRun, entry.seq)}

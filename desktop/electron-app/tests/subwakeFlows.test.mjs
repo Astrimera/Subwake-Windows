@@ -266,7 +266,14 @@ it("bounds jumps by real chat cursors, keeps attachment names and filters automa
   }), /cursor/);
 });
 
-const { workQueue, workGroup } = await load("lib/workQueue");
+const { workQueue, workGroup, workNeedsResume } = await load("lib/workQueue");
+
+it("only paused local follow-ups require resuming before manual, trial or replay runs", () => {
+  for (const local_delivery of [undefined, "off", "changes", "each", "stopped"]) {
+    assert.equal(workNeedsResume({ paused: false, local_delivery }), false);
+    assert.equal(workNeedsResume({ paused: true, local_delivery }), Boolean(local_delivery && local_delivery !== "off"));
+  }
+});
 
 it("keeps recurring schedules in next-run order after delivery and distinguishes paused from active", () => {
   const make = (name, at, state = "succeeded", paused = false) => ({
