@@ -233,11 +233,7 @@ export function ModelsModal({
   summarySettings = null,
   onV1Updated,
 }: ModelsModalProps) {
-  const { t, locale } = useI18n();
-  const bi = useCallback(
-    (zh: string, en: string) => (locale === "zh-CN" ? zh : en),
-    [locale]
-  );
+  const { t } = useI18n();
 
   // Core v1 catalog state
   const [models, setModels] = useState<V1Model[]>(v1Models || []);
@@ -1299,19 +1295,16 @@ export function ModelsModal({
         {services.length > 0 && (
           <label className="cy-field">
             <span className="cy-field-label">
-              {bi("关联共享模型服务（选填）", "Linked Model Service (optional)")}
+              {t("v1.linkedServiceOptional")}
             </span>
             <CustomSelect
               value={draft.service_id}
               disabled={busy}
-              ariaLabel={bi("关联共享模型服务", "Linked Model Service")}
+              ariaLabel={t("v1.linkedServiceLabel")}
               options={[
                 {
                   value: "",
-                  label: bi(
-                    "独立端点配置（不绑定服务）",
-                    "Standalone endpoint (no shared service)"
-                  ),
+                  label: t("v1.standaloneEndpoint"),
                 },
                 ...services.map((svc) => ({
                   value: svc.id,
@@ -1342,7 +1335,7 @@ export function ModelsModal({
       {/* Model ID + Display Name */}
       <div className="cy-models-form-grid">
         <label className="cy-field">
-          <span className="cy-field-label">{editingSubscription ? bi("模型 ID", "Model ID") : t("models.formModelId")}</span>
+          <span className="cy-field-label">{editingSubscription ? t("v1.modelIdLabel") : t("models.formModelId")}</span>
           <input
             type="text"
             className="cy-input cy-mono"
@@ -1369,7 +1362,7 @@ export function ModelsModal({
             type="text"
             className="cy-input"
             maxLength={120}
-            placeholder={draft.model || bi("例如：主力代码模型", "e.g. Primary Coding Model")}
+            placeholder={draft.model || t("v1.primaryExample")}
             value={draft.name}
             disabled={busy}
             onChange={(event) => updateDraft("name", event.target.value)}
@@ -1387,16 +1380,16 @@ export function ModelsModal({
                 disabled={busy}
                 value={draft.context_mode || "default"}
                 options={[
-                  { value: "default", label: bi("默认", "Default") + " · " + policy.default_tokens.toLocaleString() },
-                  { value: "maximum", label: bi("最大", "Maximum") + " · " + policy.max_tokens.toLocaleString() },
-                  { value: "custom", label: bi("自定义", "Custom") },
+                  { value: "default", label: t("v1.defaultWindow") + " · " + policy.default_tokens.toLocaleString() },
+                  { value: "maximum", label: t("v1.maxWindow") + " · " + policy.max_tokens.toLocaleString() },
+                  { value: "custom", label: t("v1.customWindow") },
                 ]}
                 onChange={(v) => updateDraft("context_mode", v as ModelDraft["context_mode"])}
               />
             </div>
             {draft.context_mode === "custom" && (
               <label className="cy-field">
-                <span className="cy-field-label">{bi("窗口大小", "Window size")}</span>
+                <span className="cy-field-label">{t("v1.windowSize")}</span>
                 <input type="number" className="cy-input cy-mono" required step={1}
                   min={Math.min(8192, policy.default_tokens)} max={policy.max_tokens}
                   value={draft.context_tokens} disabled={busy}
@@ -1405,14 +1398,14 @@ export function ModelsModal({
             )}
           </div>
           <div className="cy-window-caption">
-            {bi("目录上限", "Catalog limit")} {policy.max_tokens.toLocaleString()} tokens
+            {t("v1.catalogLimit")} {policy.max_tokens.toLocaleString()} tokens
             {Number(selectedWindow) > policy.default_tokens &&
-              bi("。长上下文可能增加耗时和用量。", ". Longer prompts can increase latency and usage.")}
+              t("v1.windowCostHint")}
           </div>
         </div>
       )}
       {editingSubscription && !policy && (
-        <div className="cy-window-caption">{bi("刷新订阅模型后可调整上下文窗口。", "Refresh subscription models to configure the context window.")}</div>
+        <div className="cy-window-caption">{t("v1.refreshWindowHint")}</div>
       )}
 
       {!editingSubscription && <>
@@ -1427,7 +1420,7 @@ export function ModelsModal({
           {linkedService.encrypted_key && (
             <span className="cy-pill" data-tone="done">
               <IconKey size={11} />
-              <span>{bi("已存密钥", "Key saved")}</span>
+              <span>{t("v1.keyStored")}</span>
             </span>
           )}
           {linkedService.api_key_env && (
@@ -1470,10 +1463,7 @@ export function ModelsModal({
 
           {storedKeyNeedsUpdate && (
             <div className="cy-alert" role="alert">
-              {bi(
-                "服务地址已更换。请为新地址填写凭据，或勾选清除已保存的 API Key。",
-                "The provider address changed. Enter credentials for the new address or clear the stored key."
-              )}
+              {t("v1.serviceMoved")}
             </div>
           )}
           {endpointChangedWithEnv && (
@@ -1489,10 +1479,7 @@ export function ModelsModal({
               />
               <IconShield size={14} />
               <span>
-                {bi(
-                  "确认在新地址继续使用此环境变量",
-                  "Confirm reusing this env variable at the new URL"
-                )}
+                {t("v1.confirmReuseEnv")}
               </span>
             </label>
           )}
@@ -1660,7 +1647,7 @@ export function ModelsModal({
             ) : (
               <IconZap size={12} />
             )}
-            <span>{bi("测试已保存的配置", "Test saved settings")}</span>
+            <span>{t("v1.testSaved")}</span>
           </button>
         )}
 
@@ -1773,13 +1760,13 @@ export function ModelsModal({
   );
 
   const modalTitle = isFocusedEdit
-    ? editingSubscription ? bi("订阅模型设置", "Subscription model") : t("models.editModalTitle")
+    ? editingSubscription ? t("v1.subscriptionModel") : t("models.editModalTitle")
     : isFocusedAdd
       ? t("models.addModalTitle")
       : t("models.title");
   const modalSubtitle = isFocusedEdit
     ? editingSubscription
-      ? bi("修改会应用到使用此模型的所有会话", "The display name and context window apply to all chats using this model.")
+      ? t("v1.subscriptionScope")
       : t("models.editModalSubtitle")
     : isFocusedAdd
       ? t("models.addModalSubtitle")
@@ -1917,16 +1904,10 @@ export function ModelsModal({
                   <div className="cy-models-section-head">
                     <div>
                       <h3 className="cy-models-section-title">
-                        {bi(
-                          "从旧版 Subwake 导入自定义 API 模型",
-                          "Import Legacy Subwake Custom API Models"
-                        )}
+                        {t("v1.legacyCustomTitle")}
                       </h3>
                       <p className="cy-models-section-desc">
-                        {bi(
-                          "导入旧版 Subwake 的 custom-models.json 模型配置。",
-                          "Import custom API models from a legacy custom-models.json file."
-                        )}
+                        {t("v1.legacyCustomHint")}
                       </p>
                     </div>
                     {hasDesktopBridge() && (
@@ -1989,9 +1970,9 @@ export function ModelsModal({
                           <table className="cy-legacy-table">
                             <thead>
                               <tr>
-                                <th>{bi("名称", "Name")}</th>
-                                <th>{bi("状态", "Status")}</th>
-                                <th>{bi("说明", "Detail")}</th>
+                                <th>{t("v1.columnName")}</th>
+                                <th>{t("v1.columnStatus")}</th>
+                                <th>{t("v1.columnDetail")}</th>
                               </tr>
                             </thead>
                             <tbody>
@@ -2131,7 +2112,7 @@ export function ModelsModal({
                                   {svc.encrypted_key && (
                                     <span className="cy-pill" data-tone="done">
                                       <IconKey size={10} />
-                                      <span>{bi("已存密钥", "Key saved")}</span>
+                                      <span>{t("v1.keyStored")}</span>
                                     </span>
                                   )}
                                   {svc.api_key_env && (
@@ -2622,7 +2603,7 @@ export function ModelsModal({
                                 {!linkedSvc && model.encrypted_key && (
                                   <span className="cy-pill" data-tone="done">
                                     <IconKey size={10} />
-                                    <span>{bi("已存密钥", "Key saved")}</span>
+                                    <span>{t("v1.keyStored")}</span>
                                   </span>
                                 )}
                                 {!linkedSvc && model.spec.api_key_env && (
@@ -2752,7 +2733,7 @@ export function ModelsModal({
                                       }
                                     >
                                       <IconActivity size={12} />
-                                      <span>{bi("能力", "Caps")}</span>
+                                      <span>{t("v1.modelCaps")}</span>
                                     </button>
                                   )}
                                   <button

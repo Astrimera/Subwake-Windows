@@ -815,6 +815,7 @@
 
 .cy-custom-model-top {
   display: flex;
+  flex-wrap: wrap;
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
@@ -825,7 +826,20 @@
   flex-direction: column;
   gap: 5px;
   min-width: 0;
-  flex: 1;
+  max-width: 100%;
+  flex: 1 1 min(100%, 255px);
+  overflow-wrap: anywhere;
+}
+
+.cy-custom-model-info :is(.cy-pill, .cy-model-tag) {
+  min-width: 0;
+  max-width: 100%;
+  height: auto;
+  min-height: 21px;
+  padding-block: 3px;
+  line-height: 1.3;
+  white-space: normal;
+  flex-wrap: wrap;
 }
 
 .cy-custom-model-name-row {
@@ -888,9 +902,21 @@
 
 .cy-custom-model-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 6px;
-  flex-shrink: 0;
+  max-width: 100%;
+  margin-inline-start: auto;
+}
+
+.cy-custom-model-actions .cy-btn,
+.cy-cap-drawer-head .cy-btn {
+  height: auto;
+  min-height: 27px;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
 
 .cy-model-del-btn:hover:not(:disabled) {
@@ -1479,7 +1505,7 @@
 
 .cy-cap-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
   gap: 7px;
 }
 
@@ -1508,18 +1534,21 @@
   font-size: 12px;
   font-weight: 500;
   color: var(--fg-primary);
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .cy-cap-badge {
   display: inline-flex;
   align-items: center;
-  height: 19px;
+  padding-block: 2px;
   padding: 0 7px;
   border-radius: var(--radius-pill);
   font-size: 10.5px;
   font-weight: 580;
-  white-space: nowrap;
+  min-height: 19px;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: anywhere;
   border: 1px solid transparent;
 }
 
@@ -1775,6 +1804,10 @@
 
   .cy-custom-model-top {
     flex-direction: column;
+  }
+
+  .cy-custom-model-info {
+    flex-basis: auto;
   }
 
   .cy-custom-model-actions {

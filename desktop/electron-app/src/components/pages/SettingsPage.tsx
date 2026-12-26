@@ -697,11 +697,7 @@ export function SettingsPage({
   returnToQuick,
   onCancelRun,
 }: SettingsPageProps) {
-  const { t, locale, preference, setPreference } = useI18n();
-  const bi = useCallback(
-    (zh: string, en: string) => (locale === "zh-CN" ? zh : en),
-    [locale]
-  );
+  const { t, preference, setPreference } = useI18n();
 
   const [section, setSection] = useState<SettingsSectionId>("models");
   const [edited, setEdited] = useState<Partial<Record<SettingsSectionId, boolean>>>({});
@@ -2396,7 +2392,7 @@ export function SettingsPage({
         return { label: t("v1.legacyStatusImported"), tone: "done" };
       }
       if (norm === "ready") {
-        return { label: bi("就绪", "Ready"), tone: "active" };
+        return { label: t("v1.legacyReady"), tone: "active" };
       }
       if (norm === "reused" || norm === "existing" || norm === "already_imported") {
         return { label: t("v1.legacyStatusReused"), tone: "active" };
@@ -2414,7 +2410,7 @@ export function SettingsPage({
       }
       return { label: status, tone: "idle" };
     },
-    [bi, t]
+    [t]
   );
 
   /* ------------------------------------------------------------------------ */
@@ -3542,7 +3538,7 @@ export function SettingsPage({
                           {svc.encrypted_key && (
                             <span className="cy-pill" data-tone="done">
                               <IconKey size={10} />
-                              <span>{bi("已存密钥", "Key saved")}</span>
+                              <span>{t("v1.keyStored")}</span>
                             </span>
                           )}
                           {svc.api_key_env && (
@@ -3964,7 +3960,7 @@ export function SettingsPage({
           onClick={() => onOpenModelsModal(false)}
         >
           <IconExternalLink size={13} />
-          <span>{bi("打开完整模型编辑器", "Open Full Models Editor")}</span>
+          <span>{t("v1.openModelEditor")}</span>
         </button>
       </header>
 
@@ -4164,7 +4160,7 @@ export function SettingsPage({
                           {!linkedSvc && model.encrypted_key && (
                             <span className="cy-pill" data-tone="done">
                               <IconKey size={10} />
-                              <span>{bi("已存密钥", "Key saved")}</span>
+                              <span>{t("v1.keyStored")}</span>
                             </span>
                           )}
                           {!linkedSvc && model.spec.api_key_env && (
@@ -4269,7 +4265,7 @@ export function SettingsPage({
                                 }
                               >
                                 <IconActivity size={12} />
-                                <span>{bi("能力", "Caps")}</span>
+                                <span>{t("v1.modelCaps")}</span>
                               </button>
                             )}
                             <button
@@ -6323,9 +6319,9 @@ export function SettingsPage({
                     <table className="cy-legacy-table">
                       <thead>
                         <tr>
-                          <th>{bi("名称", "Name")}</th>
-                          <th>{bi("状态", "Status")}</th>
-                          <th>{bi("说明", "Detail")}</th>
+                          <th>{t("v1.columnName")}</th>
+                          <th>{t("v1.columnStatus")}</th>
+                          <th>{t("v1.columnDetail")}</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -6410,18 +6406,18 @@ export function SettingsPage({
   const diagnosticIssue = {
     unchecked: "",
     ready: "",
-    offline: bi("无法连接后端，请检查服务并重新刷新。", "Cannot reach the backend. Check the service and refresh."),
-    missingHealth: bi("已获取能力清单，但无法确认后端状态。", "Capabilities loaded, but the health check failed."),
-    missingCapabilities: bi("后端已响应，但无法获取能力清单。", "The backend responded, but capabilities could not be loaded."),
-    notReady: bi("后端仍未就绪，请稍后刷新。", "The backend is not ready yet. Refresh in a moment."),
+    offline: t("v1.backendOffline"),
+    missingHealth: t("v1.backendMissingHealth"),
+    missingCapabilities: t("v1.backendMissingCapabilities"),
+    notReady: t("v1.backendNotReady"),
   }[diagnosticState];
   const diagnosticTone = v1DiagLoading ? "active" : diagnosticState === "ready" ? "done"
     : diagnosticState === "offline" ? "error" : diagnosticIssue ? "warn" : "idle";
-  const diagnosticLabel = v1DiagLoading ? bi("正在检查", "Checking")
+  const diagnosticLabel = v1DiagLoading ? t("v1.backendChecking")
     : diagnosticState === "ready" ? t("v1.backendReady")
-    : diagnosticState === "offline" ? bi("无法连接", "Unavailable")
-    : diagnosticState === "notReady" ? bi("尚未就绪", "Starting")
-    : diagnosticIssue ? bi("检查不完整", "Partial result") : t("status.unknown");
+    : diagnosticState === "offline" ? t("v1.backendUnavailable")
+    : diagnosticState === "notReady" ? t("v1.backendStarting")
+    : diagnosticIssue ? t("v1.backendPartial") : t("status.unknown");
   const checkedCaps = diagnosticState === "offline" || diagnosticState === "missingCapabilities"
     ? null : localV1Caps;
 
@@ -6470,13 +6466,10 @@ export function SettingsPage({
               </span>
               <div>
                 <h2 className="cy-page-card-title">
-                  {bi("后端诊断", "Backend diagnostics")}
+                  {t("v1.backendDiagnostics")}
                 </h2>
                 <p className="cy-page-card-desc">
-                  {bi(
-                    "Subwake Rust 后端协议版本、数据库 Schema 与能力清单",
-                    "Subwake Rust backend protocol version, schema version, and capabilities"
-                  )}
+                  {t("v1.backendDiagnosticsHint")}
                 </p>
               </div>
             </div>
@@ -6538,7 +6531,7 @@ export function SettingsPage({
             <div className="cy-v1-caps-groups">
               <div className="cy-v1-caps-group">
                 <div className="cy-field-label">
-                  {bi("后端能力特性（features）", "Advertised Features")}
+                  {t("v1.backendFeatures")}
                 </div>
                 {checkedCaps.features.length === 0 ? (
                   <span className="cy-models-muted-hint">—</span>
@@ -6560,7 +6553,7 @@ export function SettingsPage({
 
               <div className="cy-v1-caps-group">
                 <div className="cy-field-label">
-                  {bi("支持的 MCP 协议版本（mcp_versions）", "Supported MCP Protocol Versions")}
+                  {t("v1.backendMcp")}
                 </div>
                 {checkedCaps.mcp_versions.length === 0 ? (
                   <span className="cy-models-muted-hint">—</span>

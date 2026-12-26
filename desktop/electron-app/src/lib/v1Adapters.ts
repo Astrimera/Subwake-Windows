@@ -534,8 +534,9 @@ export function mapV1ModelsToNativeList(
       auth: m.spec.auth ?? "api",
       serviceTiers: m.spec.service_tiers || [],
       supportedReasoningEfforts: efforts.map((e) => ({ reasoningEffort: e })),
+      // A list of supported levels doesn't define the provider's default.
       defaultReasoningEffort: m.spec.default_reasoning_level && efforts.includes(m.spec.default_reasoning_level)
-        ? m.spec.default_reasoning_level : efforts.find((level) => level !== "persistent") ?? null,
+        ? m.spec.default_reasoning_level : null,
     };
   });
 }

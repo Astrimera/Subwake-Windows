@@ -982,6 +982,7 @@ it("selects the same registered model for display, capabilities and submission d
     { id: "shared", service_id: "s1", spec: { name: "Sol", auth: "api", model: "shared", efforts: ["low"] } },
     { id: "api-b", service_id: "s2", spec: { name: "Sol", auth: "api", model: "shared", efforts: ["medium"] } },
   ];
+  for (const row of rows) row.spec.default_reasoning_level = row.spec.efforts[0];
   const models = withModelProviders(rows, new Map([["s1", "Alpha"], ["s2", "Beta"]]));
   const catalog = composerModelCatalog(
     mapV1ModelsToNativeList(models), mapV1ModelsToConnections(models, null, {}, { connected: true })
@@ -998,6 +999,19 @@ it("selects the same registered model for display, capabilities and submission d
   assert.equal(modelLabel(models[1]), "Sol · Alpha");
   assert.equal(modelLabel(models[2]), "Sol · Beta");
   assert.equal(rows[1].providerName, undefined);
+});
+
+it("distinguishes supported reasoning levels from an upstream default", () => {
+  const model = { id: "gateway", spec: { name: "QA", model: "gpt-6.3-astra", auth: "api",
+    wire: "responses", efforts: ["minimal", "medium", "high", "persistent"] } };
+  const displayed = (level) => {
+    const models = [{ ...model, spec: { ...model.spec, default_reasoning_level: level } }];
+    return composerModelCatalog(mapV1ModelsToNativeList(models), mapV1ModelsToConnections(models, null))
+      .resolve("gateway").defaultEffort;
+  };
+  assert.equal(displayed(undefined), null);
+  assert.equal(displayed("medium"), "medium");
+  assert.equal(displayed("unsupported"), null);
 });
 
 it("never guesses a provider from a legacy slug, even if a subscription is filtered out", () => {

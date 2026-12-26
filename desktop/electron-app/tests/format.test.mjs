@@ -2,6 +2,7 @@ import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { readFileSync } from "node:fs";
 import { buildSync } from "esbuild";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -496,6 +497,21 @@ describe("i18n parity (zh-CN.ts <-> en-US.ts)", () => {
     for (const [key, val] of enMap.entries()) {
       assert.equal(typeof val, "string", `en-US.${key} must be a string`);
       assert.ok(val.trim().length > 0, `en-US.${key} must not be blank`);
+    }
+  });
+
+  it("uses the renderer's double braces for capability counts and fallback levels in every language", () => {
+    const catalogs = [flattenDictionary(zhCN), flattenDictionary(enUS)];
+    for (const locale of ["de-DE", "es-ES", "fr-FR", "ja-JP", "zh-TW"]) {
+      const json = readFileSync(path.join(APP_ROOT, "src/i18n", locale + ".json"), "utf8");
+      catalogs.push(new Map(Object.entries(JSON.parse(json))));
+    }
+    for (const strings of catalogs) {
+      assert.deepEqual(extractPlaceholders(strings.get("v1.capProbeAll")), ["count"]);
+      assert.deepEqual(extractPlaceholders(strings.get("v1.capAlternative")), ["level"]);
+      for (const [key, text] of strings) {
+        assert.doesNotMatch(text, /(?<!\{)\{\w+\}(?!\})/, key);
+      }
     }
   });
 
