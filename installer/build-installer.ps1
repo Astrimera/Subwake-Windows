@@ -3,7 +3,7 @@ param(
     [switch]$SkipFrontendBuild,
     [string]$OutputDir,
     [string]$Version,
-    [string]$UpdateRepository = 'Astrimera/CodeY',
+    [string]$UpdateRepository = 'Astrimera/Subwake-Windows',
     [string]$UpdatePublicKeyFile,
     [string]$BackendBinary,
     [string]$FrontendDist,
