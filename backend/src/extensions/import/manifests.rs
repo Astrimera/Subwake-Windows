@@ -49,6 +49,7 @@ pub(super) fn read(root: &Path) -> Result<(String, String, &'static str, Compone
                 Value::Null
             };
             host_components(&overlay, &mut parts);
+            desktop_component(&manifest, &mut parts);
         }
         _ => {
             let directories = items(&manifest["skills"])?;
@@ -67,6 +68,7 @@ pub(super) fn read(root: &Path) -> Result<(String, String, &'static str, Compone
                 servers::read(root, &read_json(root, ".mcp.json")?, &mut parts)?;
             }
             host_components(&manifest, &mut parts);
+            desktop_component(&manifest, &mut parts);
         }
     }
     Ok((name.into(), description.into(), format, parts))
@@ -92,6 +94,19 @@ fn items(field: &Value) -> Result<Vec<&str>> {
                 .ok_or_else(|| Fault::invalid("expected a relative skill path"))
         })
         .collect()
+}
+
+/// Codex manifests keep host data under namespaced `extensions`; the desktop
+/// app runs `extensions.subwake.desktop` once the user enables it.
+fn desktop_component(manifest: &Value, parts: &mut Components) {
+    if manifest["extensions"]["subwake"]["desktop"].is_object() {
+        parts.record(
+            "desktop",
+            "extensions.subwake.desktop",
+            "available",
+            "enable the desktop component in the plugin details",
+        );
+    }
 }
 
 fn host_components(manifest: &Value, parts: &mut Components) {
