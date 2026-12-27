@@ -2536,6 +2536,20 @@ export interface V1LegacyImportResponse {
   entries: V1LegacyImportEntry[];
 }
 
+/** Desktop component of an installed plugin (extensions.subwake.desktop). */
+export interface DesktopPluginComponent {
+  id: string;
+  name: string;
+  version: string | null;
+  description: string;
+  capabilities: string[];
+  enabled: boolean;
+  active: boolean;
+  status: { text: string; tone: string } | null;
+  actions: { id: string; title: string }[];
+  error: string | null;
+}
+
 export interface V1File {
   id: string;
   chat_id: string;
@@ -2813,6 +2827,10 @@ export interface SubwakeDesktopBridge {
   v1SaveFile?(fileId: string): Promise<SaveAttachmentResult>;
   v1OpenFile?(opts: { fileId: string; reveal?: boolean; workspaceRoot?: string | null }): Promise<{ ok: boolean; revealed?: boolean; opened?: boolean; path?: string }>;
   v1UploadLocalFile?(chatId: string, filePath: string): Promise<V1File>;
+  listDesktopPlugins?(): Promise<DesktopPluginComponent[]>;
+  setDesktopPluginEnabled?(id: string, enabled: boolean): Promise<DesktopPluginComponent>;
+  runDesktopPluginAction?(id: string, action: string): Promise<DesktopPluginComponent>;
+  onDesktopPluginsChanged?(listener: () => void): () => void;
   v1StreamStart?(afterSeq?: number): Promise<{ ok: boolean; cursor: number }>;
   v1StreamStop?(): Promise<{ ok: boolean }>;
   onV1Event?(listener: (event: V1Event) => void): () => void;

@@ -8,6 +8,7 @@ import type {
   BuiltinBrowserStatus,
   BuiltinBrowserViewportRect,
   CodexRawConfigFile,
+  DesktopPluginComponent,
   SubwakeAgentRoleEntry,
   SubwakeDesktopBridge,
   TrayStatusInfo,
@@ -421,6 +422,20 @@ export const desktopBridge = {
     if (!fn) return Promise.reject(new Error("Subwake v1 upload bridge unavailable"));
     return fn(chatId, filePath);
   },
+  listDesktopPlugins: (): Promise<DesktopPluginComponent[]> =>
+    getBridge().listDesktopPlugins ? getBridge().listDesktopPlugins!() : Promise.resolve([]),
+  setDesktopPluginEnabled: (id: string, enabled: boolean): Promise<DesktopPluginComponent> => {
+    const fn = getBridge().setDesktopPluginEnabled;
+    if (!fn) return Promise.reject(new Error("Desktop plugins are unavailable"));
+    return fn(id, enabled);
+  },
+  runDesktopPluginAction: (id: string, action: string): Promise<DesktopPluginComponent> => {
+    const fn = getBridge().runDesktopPluginAction;
+    if (!fn) return Promise.reject(new Error("Desktop plugins are unavailable"));
+    return fn(id, action);
+  },
+  onDesktopPluginsChanged: (listener: () => void): (() => void) =>
+    getBridge().onDesktopPluginsChanged ? getBridge().onDesktopPluginsChanged!(listener) : () => {},
   v1StreamStart: (afterSeq?: number): Promise<{ ok: boolean; cursor: number }> =>
     getBridge().v1StreamStart
       ? getBridge().v1StreamStart!(afterSeq)

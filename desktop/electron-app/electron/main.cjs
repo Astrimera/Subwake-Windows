@@ -50,6 +50,7 @@ const { installationInfo, fetchUpdate } = require("./updateReleases.cjs");
 const { prepareUpdateInstaller } = require("./updateInstall.cjs");
 const { listenForAgentRestart } = require("./agentRestart.cjs");
 const { parseAgentRoleToml } = require("./nativeAppServerClient.cjs");
+const { DesktopPluginHost } = require("./desktopPlugins.cjs");
 const {
   getGitStatus,
   getGitDiff,
@@ -257,6 +258,7 @@ const ALLOWED_OPEN_APP_TARGETS = new Set([
 
 /** @type {import("electron").BrowserWindow | null} */
 let mainWindow = null;
+let desktopPluginHost = null;
 /** @type {import("electron").Tray | null} */
 let tray = null;
 let ipcRegistered = false;
@@ -1877,9 +1879,56 @@ function installApplicationMenu(locale = desktopLocale(app.getLocale())) {
   syncWindowsTasks?.(locale);
 }
 
+function getDesktopPluginHost() {
+  if (!desktopPluginHost) {
+    desktopPluginHost = new DesktopPluginHost({
+      v1Request,
+      uploadLocalFile: (chatId, filePath) => handleV1UploadLocalFile({ chatId, filePath }),
+      getDataDir: getV1DataDir,
+      userDataDir: app.getPath("userData"),
+      onChange: () => {
+        const contents = mainWindow?.webContents;
+        if (contents && !contents.isDestroyed()) contents.send("subwake:desktop-plugins-changed");
+      },
+      log: appendUiLogLine,
+    });
+  }
+  return desktopPluginHost;
+}
+
+async function restoreDesktopPlugins() {
+  // The backend may still be starting; enabled components start once it answers.
+  for (let attempt = 0; attempt < 60 && !isQuitting; attempt += 1) {
+    try {
+      await getDesktopPluginHost().restore();
+      return;
+    } catch {
+      // Unref so a backend that never answers cannot keep the process alive.
+      await new Promise((resolve) => setTimeout(resolve, 2000).unref?.());
+    }
+  }
+}
+
 function registerIpcHandlers() {
   if (ipcRegistered) return;
   ipcRegistered = true;
+
+  ipcMain.handle("subwake:desktop-plugins-list", (event) => {
+    assertTrustedSender(event);
+    return getDesktopPluginHost().list();
+  });
+
+  ipcMain.handle("subwake:desktop-plugins-set-enabled", (event, id, enabled) => {
+    assertTrustedSender(event);
+    if (typeof id !== "string" || typeof enabled !== "boolean") throw new Error("Invalid desktop plugin request");
+    return getDesktopPluginHost().setEnabled(id, enabled);
+  });
+
+  ipcMain.handle("subwake:desktop-plugins-run-action", (event, id, action) => {
+    assertTrustedSender(event);
+    if (typeof id !== "string" || typeof action !== "string") throw new Error("Invalid desktop plugin request");
+    return getDesktopPluginHost().runAction(id, action);
+  });
 
   ipcMain.on("subwake:navigation-ready", (event, ready) => {
     try { assertTrustedSender(event); } catch { return; }
@@ -3238,6 +3287,9 @@ if (!gotSingleInstanceLock) {
       });
       return;
     }
+    // Only once the quit can no longer be cancelled: a failed backend
+    // shutdown keeps the app, and its enabled desktop plugins, running.
+    void desktopPluginHost?.shutdown().catch(() => {});
     stopEventStream();
     desktopUpdater?.stop();
     abortAllRequests();
@@ -3311,6 +3363,7 @@ if (!gotSingleInstanceLock) {
     await desktopUpdater.start();
     installApplicationMenu();
     registerIpcHandlers();
+    void restoreDesktopPlugins();
     await getBuiltinBrowser()
       .startRpcServer()
       .catch((err) => {

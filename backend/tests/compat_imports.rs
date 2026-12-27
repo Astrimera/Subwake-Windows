@@ -151,7 +151,8 @@ async fn explicitly_imports_legacy_settings_and_portable_and_codex_plugins() -> 
     skill(&codex, "codex-review", "LEGACY_SKILL")?;
     std::fs::write(
         codex.join(".codex-plugin/plugin.json"),
-        json!({"name":"codex","skills":"./skills","mcpServers":"./.mcp.json"}).to_string(),
+        json!({"name":"codex","skills":"./skills","mcpServers":"./.mcp.json",
+            "extensions":{"subwake":{"desktop":{"main":"./desktop/main.cjs"}}}}).to_string(),
     )?;
     std::fs::write(codex.join(".mcp.json"),json!({"mcpServers":{
         "test-stdio":{"command":"example-executable","args":["--stdio"],"env":{"TOKEN":"${SUBWAKE_TEST_TOKEN}"}},
@@ -295,6 +296,7 @@ async fn explicitly_imports_legacy_settings_and_portable_and_codex_plugins() -> 
         .post("/extensions/plugins", json!({"directory":codex}))
         .await?;
     assert_eq!(legacy["format"], "codex");
+    assert!(legacy["report"].to_string().contains("extensions.subwake.desktop"));
     assert_eq!(array(&legacy["skills"]).len(), 1);
     assert_eq!(array(&legacy["mcp_servers"]).len(), 2);
     let catalog = back.get("/extensions").await?;

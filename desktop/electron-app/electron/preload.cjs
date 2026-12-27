@@ -800,6 +800,29 @@ const subwakeBridge = Object.freeze({
       ipcRenderer.removeListener("subwake:browser-reveal", handler);
     };
   },
+
+  listDesktopPlugins() {
+    return ipcRenderer.invoke("subwake:desktop-plugins-list");
+  },
+
+  setDesktopPluginEnabled(id, enabled) {
+    return ipcRenderer.invoke("subwake:desktop-plugins-set-enabled", id, enabled);
+  },
+
+  runDesktopPluginAction(id, action) {
+    return ipcRenderer.invoke("subwake:desktop-plugins-run-action", id, action);
+  },
+
+  onDesktopPluginsChanged(listener) {
+    if (typeof listener !== "function") {
+      return () => {};
+    }
+    const handler = () => listener();
+    ipcRenderer.on("subwake:desktop-plugins-changed", handler);
+    return () => {
+      ipcRenderer.removeListener("subwake:desktop-plugins-changed", handler);
+    };
+  },
 });
 
 contextBridge.exposeInMainWorld("subwake", subwakeBridge);

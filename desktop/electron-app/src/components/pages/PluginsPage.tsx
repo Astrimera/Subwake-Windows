@@ -16,6 +16,7 @@ import { useI18n } from "../../i18n";
 import type { ShowReferences } from "../ExtensionUsageDialog";
 import { ComputerUseSession } from "./ComputerUseSession";
 import { QqBridgePanel } from "./QqBridgePanel";
+import { DesktopPluginSection } from "./DesktopPluginSection";
 import { desktopBridge, hasDesktopBridge } from "../../lib/ipc";
 import { v1Api } from "../../lib/v1Client";
 import { cn } from "../../lib/format";
@@ -920,6 +921,8 @@ export function PluginsPage({
               {selectedPlugin.description ? (
                 <p className="cy-plugin-detail-desc">{selectedPlugin.description}</p>
               ) : null}
+
+              {selectedPlugin.snapshot ? <DesktopPluginSection pluginId={selectedPlugin.id} /> : null}
 
               {/* Linked Skills */}
               <div className="cy-plugin-detail-section">
