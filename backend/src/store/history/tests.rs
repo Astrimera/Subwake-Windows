@@ -491,3 +491,108 @@ async fn rewind_hides_cancelled_inputs_and_drops_only_undo_batches_past_the_cut(
     assert_eq!(json!(s.inputs(&chat, None, 20).await?), json!(&receipts[..2]));
     Ok(())
 }
+
+#[tokio::test]
+async fn codex_handoff_keeps_failed_progress_and_unsent_notes_but_not_other_workers() -> Result<()> {
+    let (_dir, s) = fresh().await?;
+    let worker = s.save_acp_worker(serde_json::from_value(json!({
+        "kind":"codex","protocol":"cli","name":"Mock Codex","command":"codex",
+        "enabled":true,"env":{},"args":[]
+    }))?).await?;
+    let chat = s.create_chat(Default::default()).await?.id;
+    let other = start(&s, &chat, "unrelated").await?;
+    finish(&s, &other).await?;
+    sqlx::query("UPDATE chats SET settings=json_set(settings,'$.acp_worker_id',?) WHERE id=?")
+        .bind(&worker.id).bind(&chat).execute(&s.pool).await?;
+    let task = format!("chat:{chat}");
+    let r = start(&s, &chat, "original goal").await?;
+    s.begin_model_for_worker(&r, Some(&worker.id)).await?;
+    s.append_cli_progress(&r, format!("started{}done", "测试🚲".repeat(20000)), r.created_at).await?;
+    s.steer(&r.id, "more", prompt("more","extra requirement").input).await?;
+    sqlx::query("INSERT INTO acp_sessions(task_id,worker_id,project_id,external_session_id,updated_at)
+                 VALUES(?,?,'__global__','old',?)")
+        .bind(&task).bind(&worker.id).bind(r.created_at).execute(&s.pool).await?;
+    assert!(s.reconnect_codex(&task, Some(&r.id), "continue").await.is_err());
+    assert!(s.reset_acp_session(&task).await.is_err());
+    assert_eq!(s.acp_session(&task).await?.unwrap().external_session_id, "old");
+    s.fail_run(&r.id, "session limit").await?;
+    // A rejected submission rolls back the reset too.
+    assert!(s.reconnect_codex(&task, Some(&r.id), "").await.is_err());
+    assert_eq!(s.acp_session(&task).await?.unwrap().external_session_id, "old");
+    let queued = s.reconnect_codex(&task, Some(&r.id), "continue").await?;
+    assert!(s.reconnect_codex(&task, Some(&r.id), "continue").await.is_err());
+    assert!(s.acp_session(&task).await?.unwrap().external_session_id.is_empty());
+    let next = claim(&s).await?;
+    assert_eq!(next.id, queued);
+    s.apply_inputs(&next).await?;
+    assert_eq!(s.cli_prompt(&next, String::new(), false).await?, "continue");
+    assert!(s.codex_handoff(&task, "other", Some(&next), "continue").await?.is_none());
+    let text = s.codex_handoff(&task, &worker.id, Some(&next), "continue").await?.unwrap();
+    assert!(text.contains("original goal") && text.contains("started") && text.contains("done"));
+    assert!(text.contains("unsent_note") && text.contains("extra requirement"));
+    assert!(text.ends_with("\ncontinue") && !text.contains("unrelated") && text.len() < 100_000);
+    s.fail_run(&next.id, "test").await?;
+    assert!(s.reconnect_codex(&task, Some(&r.id), "continue").await.is_err());
+    let again = s.reconnect_codex(&task, Some(&next.id), "continue").await?;
+    let retry = claim(&s).await?;
+    assert_eq!(again, retry.id);
+    let text = s.codex_handoff(&task, &worker.id, Some(&retry), "continue").await?.unwrap();
+    assert_eq!(text.matches("extra requirement").count(), 1);
+    s.fail_run(&retry.id, "test").await?;
+    assert!(s.reset_acp_session(&task).await?);
+    assert!(s.codex_handoff(&task, &worker.id, Some(&next), "again").await?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn cli_profiles_switch_sessions_models_and_handoffs_without_mixing_services() -> Result<()> {
+    let (_dir, s) = fresh().await?;
+    let worker = s.save_acp_worker(serde_json::from_value(json!({
+        "kind":"codex","protocol":"cli","name":"Demo","command":"codex",
+        "enabled":true,"env":{},"args":["-p","original"]
+    }))?).await?;
+    let chat = s.create_chat(Default::default()).await?.id;
+    let task = format!("chat:{chat}");
+    sqlx::query("UPDATE chats SET settings=json_set(settings,'$.acp_worker_id',?,'$.acp_model','original-model') WHERE id=?")
+        .bind(&worker.id).bind(&chat).execute(&s.pool).await?;
+    let mut ids=vec![];
+    for service in ["A","B"] {
+        ids.push(s.save_model_service(None,serde_json::from_value(json!({
+            "name":service,"url":format!("https://{}.example.com",service)
+        }))?,false).await?.id);
+    }
+    let cfg=|rev,idx:usize|serde_json::from_value::<crate::acp::profiles::ConfigRequest>(json!({
+        "action":"apply","expected_updated_at":rev,"profile":{"service_id":ids[idx],"model":"fixture"}
+    })).unwrap();
+    let a=s.configure_cli(&worker.id,&cfg(worker.updated_at,0)).await?;
+    let r=start(&s,&chat,"first service goal").await?;
+    assert_eq!(r.model_id,"cli:codex");
+    s.begin_model_for_worker(&r,Some(&worker.id)).await?;
+    sqlx::query("INSERT INTO acp_sessions(task_id,worker_id,project_id,external_session_id,updated_at)
+                VALUES(?,?,'__global__','first-id',?)")
+        .bind(&task).bind(&worker.id).bind(r.created_at).execute(&s.pool).await?;
+    s.append_cli_progress(&r,"first progress".into(),r.created_at).await?;
+    assert!(s.configure_cli(&worker.id,&cfg(a["updated_at"].as_i64().unwrap(),1)).await.is_err());
+    s.fail_run(&r.id,"test").await?;
+    let b=s.configure_cli(&worker.id,&cfg(a["updated_at"].as_i64().unwrap(),1)).await?;
+    assert!(s.acp_session(&task).await?.unwrap().external_session_id.is_empty());
+    let b_run=start(&s,&chat,"second private goal").await?;
+    s.begin_model_for_worker(&b_run,Some(&worker.id)).await?;
+    s.append_cli_progress(&b_run,"second private progress".into(),b_run.created_at).await?;
+    s.fail_run(&b_run.id,"test").await?;
+    let a=s.configure_cli(&worker.id,&cfg(b["updated_at"].as_i64().unwrap(),0)).await?;
+    assert_eq!(s.acp_session(&task).await?.unwrap().external_session_id,"first-id");
+    s.reconnect_codex(&task,Some(&b_run.id),"continue").await?;
+    let retry=claim(&s).await?;
+    let text=s.codex_handoff(&task,&worker.id,Some(&retry),"continue").await?.unwrap();
+    assert!(text.contains("first progress") && text.contains("first service goal"));
+    assert!(!text.contains("second private"));
+    s.fail_run(&retry.id,"test").await?;
+    let reset=serde_json::from_value(json!({"action":"restore","expected_updated_at":a["updated_at"]}))?;
+    assert!(s.configure_cli(&worker.id,&reset).await?["active"].is_null());
+    let original=s.acp_worker(&worker.id).await?;
+    assert_eq!(original.parsed_args(),["-p","original"]);
+    assert_eq!(s.chat(&chat).await?.settings.acp_model.as_deref(),Some("original-model"));
+    assert!(s.codex_handoff(&task,&worker.id,Some(&retry),"continue").await?.is_none());
+    Ok(())
+}

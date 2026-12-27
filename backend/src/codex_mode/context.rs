@@ -562,16 +562,21 @@ impl CodexContextState {
                         for it in raw {
                             self.push_item(it.clone(), policy);
                         }
-                    } else if let Some(reasoning) = crate::provider::chat_reasoning(provider_items, binding) {
-                        // Chat Completions returns text and parallel calls in ONE assistant
-                        // message. Keep the opaque field once, on its first item. The original
-                        // function arguments (including apply_patch) are already in chat format.
+                    } else if let Some((field, replay)) =
+                        crate::provider::chat_reasoning(provider_items, binding)
+                            .map(|text| ("reasoning_content", json!(text)))
+                            .or_else(|| crate::provider::gemini_replay(provider_items, binding)
+                                .map(|raw| ("_subwake_gemini", raw.clone())))
+                    {
+                        // Parallel calls and text form one assistant message. Keep
+                        // the provider-bound replay data once, on its first item.
                         if calls.is_empty() {
-                            self.push_item(json!({
+                            let mut item = json!({
                                 "type":"message", "role":"assistant",
                                 "content":[{"type":"output_text","text":text}],
-                                "reasoning_content":reasoning,
-                            }), policy);
+                            });
+                            item[field] = replay.clone();
+                            self.push_item(item, policy);
                         }
                         for (index, call) in calls.iter().enumerate() {
                             let mut item = json!({
@@ -579,7 +584,7 @@ impl CodexContextState {
                                 "name":call.name, "arguments":call.arguments,
                             });
                             if index == 0 {
-                                item["reasoning_content"] = json!(reasoning);
+                                item[field] = replay.clone();
                                 if !text.is_empty() {
                                     item["_subwake_chat_text"] = json!(text);
                                 }
@@ -786,15 +791,20 @@ pub fn normalize_history_for_prompt(
     }
 
     let mut out = Vec::with_capacity(items.len());
-    // On interrupted Chat Completions turns a synthetic output for a missing
-    // call must follow the whole batch. Inserting it between calls would turn
-    // the remaining calls into a new assistant without their replay field.
+    // A synthetic output must not split a parallel assistant batch with
+    // replay metadata or a real receipt still to come. Otherwise Anthropic
+    // receives a second assistant before every tool_use has its tool_result.
     let mut aborted = Vec::new();
     let mut in_chat_batch = false;
     for item in items {
-        if item["type"] != "function_call" || item["reasoning_content"].is_string() {
+        let call = matches!(item["type"].as_str(), Some("function_call" | "custom_tool_call"));
+        let starts_batch = item["reasoning_content"].is_string() || item["_subwake_gemini"].is_object();
+        if !call || starts_batch {
             out.append(&mut aborted);
-            in_chat_batch = item["type"] == "function_call" && item["reasoning_content"].is_string();
+            in_chat_batch = call && starts_batch;
+        }
+        if call && item["call_id"].as_str().is_some_and(|id| output_ids.contains(id)) {
+            in_chat_batch = true;
         }
         match item["type"].as_str() {
             Some("function_call_output" | "custom_tool_call_output" | "tool_search_output") => {
@@ -827,7 +837,8 @@ pub fn normalize_history_for_prompt(
                     && !output_ids.contains(cid)
                 {
                     let id = deterministic_item_id("ctco", thread_id, cid);
-                    out.push(json!({
+                    let target = if in_chat_batch { &mut aborted } else { &mut out };
+                    target.push(json!({
                         "id": id,
                         "type": "custom_tool_call_output",
                         "call_id": cid,

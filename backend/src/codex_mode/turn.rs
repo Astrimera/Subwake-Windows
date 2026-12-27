@@ -1833,6 +1833,7 @@ pub fn build_codex_request_json(
             if let Some(fields) = item.as_object_mut() {
                 fields.remove("reasoning_content");
                 fields.remove("_subwake_chat_text");
+                fields.remove("_subwake_gemini");
             }
         }
         obj.insert("input".into(), Value::Array(wire_input));
@@ -1889,6 +1890,9 @@ pub fn build_codex_request_json(
                     let assistant = pending.get_or_insert_with(|| {
                         let text = item["_subwake_chat_text"].as_str().unwrap_or_default();
                         let mut message = json!({"role":"assistant","content":text,"tool_calls":[]});
+                        if model.wire == Wire::Gemini && let Some(raw) = item.get("_subwake_gemini") {
+                            message["_subwake_gemini"] = raw.clone();
+                        }
                         if let Some(reasoning) = item["reasoning_content"].as_str() {
                             message["reasoning_content"] = json!(reasoning);
                         }
@@ -1945,6 +1949,11 @@ pub fn build_codex_request_json(
                         String::new()
                     };
                     let mut message = json!({"role":role, "content":text});
+                    if role == "assistant" && model.wire == Wire::Gemini
+                        && let Some(raw) = item.get("_subwake_gemini")
+                    {
+                        message["_subwake_gemini"] = raw.clone();
+                    }
                     if role == "assistant" && let Some(reasoning) = item["reasoning_content"].as_str() {
                         message["reasoning_content"] = json!(reasoning);
                     }

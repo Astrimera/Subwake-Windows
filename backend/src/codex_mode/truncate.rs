@@ -153,7 +153,11 @@ pub fn estimate_wire_item_bytes(item: &Value) -> usize {
 
 fn item_bytes(item: &Value, image_bytes: usize) -> usize {
     let replay = item["reasoning_content"].as_str().map_or(0, str::len)
-        + item["_subwake_chat_text"].as_str().map_or(0, str::len);
+        + item["_subwake_chat_text"].as_str().map_or(0, str::len)
+        // Count only the opaque provider signatures; text and calls already
+        // contribute through their normalized replay items.
+        + item["_subwake_gemini"]["parts"].as_array().into_iter().flatten()
+            .filter_map(|p| p["thoughtSignature"].as_str()).map(str::len).sum::<usize>();
     replay + estimate_item_body_bytes(item, image_bytes)
 }
 

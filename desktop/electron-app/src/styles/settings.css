@@ -5406,6 +5406,23 @@
   white-space: nowrap;
 }
 
+.cy-cli-reconnect-row,
+.cy-cli-reconnect-row .cy-cli-session-actions,
+.cy-cli-reconnect-alert,
+.cy-cli-reset-actions {
+  flex-wrap: wrap;
+}
+.cy-cli-reconnect-row .cy-cli-session-main { flex-basis: 220px; }
+.cy-cli-reconnect-alert .cy-alert-content { flex: 1 1 260px; overflow-wrap: anywhere; }
+.cy-cli-reset-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-left: auto;
+}
+.cy-cli-reconnect-row .cy-cli-session-actions { flex-shrink: 1; }
+
 .cy-cli-session-actions {
   display: flex;
   align-items: center;

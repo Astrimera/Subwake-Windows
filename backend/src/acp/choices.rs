@@ -16,7 +16,7 @@ pub(crate) fn valid_model(m: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "-_./:[]@+".contains(c))
 }
 
-fn levels(kind: &str) -> &'static [&'static str] {
+pub(super) fn levels(kind: &str) -> &'static [&'static str] {
     match kind {
         "chatgpt-desktop" | "codex" => &[
             "none",

@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
 import { workApi } from "../lib/responsibilities";
+import { desktopBridge, hasDesktopBridge } from "../lib/ipc";
 import { PersistentToggle } from "./PersistentMode";
 import type { V1AcpWorker, V1ChatSettings } from "../types/protocol";
 import { useI18n } from "../i18n";
@@ -28,6 +29,17 @@ export function ExternalModelControls({ workerId, worker, chatId, settings, disa
   const [custom, setCustom] = useState("");
   const showingCatalog = open === "model" || open === "effort";
   useEffect(() => {
+    // New-chat drafts carry a snapshot of the launcher. The composer receives live rows.
+    if (chatId || !hasDesktopBridge()) return;
+    return desktopBridge.onV1Event(event => {
+      if (event.kind === "acp_workers.changed" && event.data?.id === workerId) {
+        setCatalog(null);
+        refresh(v => v + 1);
+      }
+    });
+  }, [chatId, workerId]);
+  useEffect(() => { setCatalog(null); }, [workerId, worker?.updated_at]);
+  useEffect(() => {
     const controller = new AbortController();
     let pending = false;
     const update = () => {
@@ -49,7 +61,7 @@ export function ExternalModelControls({ workerId, worker, chatId, settings, disa
     update();
     window.addEventListener("focus", update);
     return () => { controller.abort(); window.removeEventListener("focus", update); };
-  }, [workerId, worker?.model, revision]);
+  }, [workerId, worker?.model, worker?.updated_at, revision]);
   useEffect(() => {
     if (!showingCatalog) { setQuery(""); setCustom(""); }
     else refresh((v) => v + 1);
@@ -57,6 +69,7 @@ export function ExternalModelControls({ workerId, worker, chatId, settings, disa
   const model = settings.acp_model || "";
   const effort = settings.acp_effort || "";
   const selected = catalog?.items.find((option) => option.id === (model || catalog.default_model));
+  const inheritedEffort = catalog?.source === "configured" ? selected?.default_effort : undefined;
   const allLevels = selected?.efforts ?? catalog?.efforts ?? [];
   const levels = allLevels.filter(level => level !== "persistent");
   // Only surface the long-running mode when the active model advertises it.
@@ -116,7 +129,7 @@ export function ExternalModelControls({ workerId, worker, chatId, settings, disa
         </div>}
       </div>}
     </div>
-    {effort !== "persistent" && <div className="cy-popover-anchor" data-cy-popover="effort">
+    {(effort || inheritedEffort) !== "persistent" && <div className="cy-popover-anchor" data-cy-popover="effort">
       <button type="button" className={cn("cy-composer-trigger", open === "effort" && "is-open")}
         disabled={disabled || (!levels.length && !effort)} aria-expanded={open === "effort"} aria-haspopup="listbox"
         title={t("chat.effortLabel")} aria-label={t("chat.effortLabel") + " · " + effortText} onClick={() => onToggle("effort")}>
@@ -131,7 +144,7 @@ export function ExternalModelControls({ workerId, worker, chatId, settings, disa
       </div>}
     </div>}
     <PersistentToggle identity={(chatId || "draft") + "|" + workerId + "|" + (model || catalog?.default_model || "")}
-      selected={effort} levels={offered} disabled={disabled} onSelect={level => {
+      selected={effort} inherited={inheritedEffort} levels={offered} disabled={disabled} onSelect={level => {
         onChange({ acp_effort: level || null });
         onToggle(null);
       }} />

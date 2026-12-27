@@ -1189,7 +1189,7 @@ impl Service {
         }
         let read_only = task.as_ref().is_some_and(|t| t.spec.read_only)
             || cli_chat_requires_read_only(&chat.settings);
-        if !self.store.begin_model(run).await? {
+        if !self.store.begin_model_for_worker(run, Some(&worker_id)).await? {
             return Ok(true);
         }
         let outcome = self

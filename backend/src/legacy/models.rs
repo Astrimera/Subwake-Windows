@@ -73,13 +73,17 @@ pub(super) async fn apply(
     let url = item["url"]
         .as_str()
         .ok_or_else(|| Fault::invalid("legacy model URL is missing"))?;
-    let wire = item["protocol"].as_str().unwrap_or(
-        if url.trim_end_matches('/').ends_with("/chat/completions") {
-            "chat_completions"
-        } else {
-            "responses"
-        },
-    );
+    let route = url.trim_end_matches('/');
+    let wire = match item["protocol"].as_str().or_else(|| item["wire"].as_str()) {
+        Some("anthropic_messages") => "anthropic",
+        Some("gemini_generate_content") => "gemini",
+        Some(protocol) => protocol,
+        None if route.ends_with("/chat/completions") => "chat_completions",
+        None if route.ends_with("/messages") => "anthropic",
+        None if route.ends_with(":generateContent") || route.ends_with(":streamGenerateContent")
+            || route.ends_with(":streamGenerateContent?alt=sse") => "gemini",
+        None => "responses",
+    };
     let fingerprint = format!(
         "model\0{}\0{url}\0{wire}\0{model}",
         item["id"].as_str().unwrap_or_default()

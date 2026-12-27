@@ -3,7 +3,9 @@
 use super::transport::Pipe;
 use super::*;
 
-pub(super) struct Server {
+use crate::acp::lifecycle::steer::CliProgress;
+
+pub(crate) struct Server {
     pipe: Pipe,
     seq: u64,
 }
@@ -11,6 +13,28 @@ pub(super) struct Server {
 pub(crate) struct Turn {
     server: Server,
     id: String,
+}
+
+// A CLI gateway may include full request details in errors. Only return
+// allowlisted diagnostics; never surface provider bodies or auth values.
+fn cli_failure(error: &Value) -> &'static str {
+    let message = error["message"].as_str().unwrap_or_default();
+    let limited = ["codexErrorInfo", "codex_error_info"].iter().any(|key| {
+        error[*key].as_object().is_some_and(|info| {
+            info.values().any(|reason| {
+                reason["httpStatusCode"] == 429 || reason["http_status_code"] == 429
+            })
+        })
+    });
+    if message.contains("100 轮") {
+        "Codex CLI 已达到 100 轮上限，请选择保留上下文重连。"
+    } else if limited || message.contains("429 Too Many Requests")
+        || message.contains("last status: 429") || message.contains("HTTP 429")
+    {
+        "Codex CLI 上游限流（HTTP 429），请稍后再试。重连无法解除限流。"
+    } else {
+        "Codex CLI 本轮未完成，请核对原会话和服务状态。"
+    }
 }
 
 fn thread_ok(t: &Value) -> bool {
@@ -187,6 +211,12 @@ impl Server {
             exe.parent().ok_or_else(unsupported)?,
             &["app-server", "--listen", "stdio://"],
         )?;
+        let mut server = Self::initialize(pipe).await?;
+        server.signed_in().await?;
+        Ok(server)
+    }
+
+    async fn initialize(pipe: Pipe) -> Result<Self> {
         let mut server = Self { pipe, seq: 0 };
         server.call("initialize",json!({
             "clientInfo":{"name":"subwake","title":"Subwake","version":env!("CARGO_PKG_VERSION")},
@@ -196,8 +226,42 @@ impl Server {
             .pipe
             .write(json!({"method":"initialized","params":{}}))
             .await?;
-        server.signed_in().await?;
         Ok(server)
+    }
+
+    // This is a new, short-lived child of the configured CLI worker. Never
+    // borrow the desktop reader, its environment or its account.
+    pub(crate) async fn cli_thread(
+        cmd: tokio::process::Command,
+        sid: Option<&str>,
+        mut params: Value,
+    ) -> Result<(String, Turn)> {
+        let mut server = Self::initialize(Pipe::from_command(cmd)?).await?;
+        let method = if let Some(sid) = sid {
+            params["threadId"] = json!(sid);
+            params["excludeTurns"] = json!(true);
+            "thread/resume"
+        } else {
+            "thread/start"
+        };
+        let provider = params["modelProvider"].clone();
+        let sandbox = match params["sandbox"].as_str() {
+            Some("read-only") => "readOnly",
+            Some("workspace-write") => "workspaceWrite",
+            Some("danger-full-access") => "dangerFullAccess",
+            _ => return Err(unsupported()),
+        };
+        let reply = server.call(method, params).await?;
+        let thread = reply["thread"]["id"].as_str().filter(|s| valid_id(s))
+            .ok_or_else(unsupported)?;
+        if sid.is_some_and(|id| id != thread)
+            || (!provider.is_null() && reply["modelProvider"] != provider)
+            || !(reply["sandbox"]["type"] == sandbox || reply["sandbox"]["type"] == "readOnly"
+                || (sandbox == "dangerFullAccess" && reply["sandbox"]["type"] == "workspaceWrite"))
+        {
+            return Err(Fault::conflict("Codex CLI 会话、服务商或权限不一致，未发送消息。"));
+        }
+        Ok((thread.to_owned(), Turn { server, id: thread.to_owned() }))
     }
 
     pub async fn connect() -> Result<Self> {
@@ -431,11 +495,22 @@ fn turn_input(thread: &str, run: Option<&Run>, seq: Option<i64>, text: &str) -> 
 
 impl Turn {
     pub async fn send(
+        self,
+        text: &str,
+        opts: &CliTurnOptions,
+        store: &Store,
+        run: Option<&Run>,
+    ) -> Result<String> {
+        self.send_inner(text, opts, store, run, None).await
+    }
+
+    pub(crate) async fn send_inner(
         mut self,
         text: &str,
         opts: &CliTurnOptions,
         store: &Store,
         run: Option<&Run>,
+        mut cli: Option<&mut CliProgress<'_>>,
     ) -> Result<String> {
         let mut params = turn_input(&self.id, run, None, text);
         if let Some(model) = &opts.model_override {
@@ -458,6 +533,13 @@ impl Turn {
         loop {
             let event = tokio::select! {
                 msg=self.server.pipe.read()=>msg?,
+                _=async {
+                    if let Some(c) = cli.as_ref() {
+                        tokio::time::sleep_until(c.deadline).await
+                    } else {
+                        std::future::pending::<()>().await
+                    }
+                }=>return Err(Fault::conflict("Codex CLI 长时间未响应，请核对会话后再试。")),
                 _=tick.tick(), if steer && pending.is_none() && !done=>{
                     if let Some(run)=run && let Some((seq,text))=store.pending_desktop_text(run).await? {
                         let mut params=turn_input(&self.id,Some(run),Some(seq),&text);
@@ -494,6 +576,10 @@ impl Turn {
                     }
                     steer = false;
                 } else if event["result"]["turnId"] == id {
+                    // A delayed ACK must never consume a completed final reply.
+                    if !done && let Some(c) = cli.as_mut() {
+                        c.before_steer().await?;
+                    }
                     store
                         .accept_desktop_text(run.ok_or_else(uncertain)?, seq)
                         .await?;
@@ -510,6 +596,9 @@ impl Turn {
             if data["threadId"] != self.id {
                 continue;
             }
+            if let Some(c) = cli.as_mut() && data["turnId"] == id {
+                c.event(event["method"].as_str().unwrap_or_default(), data).await?;
+            }
             match event["method"].as_str() {
                 Some("item/completed")
                     if data["turnId"] == id && data["item"]["type"] == "agentMessage" =>
@@ -523,6 +612,9 @@ impl Turn {
                 }
                 Some("turn/completed") if data["turn"]["id"] == id => {
                     if data["turn"]["status"] != "completed" {
+                        if cli.is_some() {
+                            return Err(Fault::upstream(cli_failure(&data["turn"]["error"])));
+                        }
                         return Err(Fault::conflict(
                             "ChatGPT 已接收消息，但本轮未完成。请查看原会话。",
                         ));
@@ -534,6 +626,9 @@ impl Turn {
                 }
                 _ => {}
             }
+        }
+        if let Some(c) = cli {
+            return c.finish();
         }
         if final_text.is_empty() {
             return Err(uncertain());
@@ -552,6 +647,21 @@ impl Turn {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cli_limit_is_clear_without_echoing_provider_details() {
+        for error in [
+            json!({"message":"exceeded retry limit, last status: 429 Too Many Requests (private)"}),
+            json!({"codexErrorInfo":{"responseStreamDisconnected":{"httpStatusCode":429}}}),
+            json!({"codex_error_info":{"other":{"http_status_code":429}}}),
+        ] {
+            assert!(cli_failure(&error).contains("429"));
+            assert!(!cli_failure(&error).contains("private"));
+        }
+        assert!(cli_failure(&json!({"message":"当前会话已达 100 轮上限"})).contains("100 轮"));
+        let msg = cli_failure(&json!({"message":"private unknown error 1429"}));
+        assert!(!msg.contains("private") && !msg.contains("429"));
+    }
+
     #[tokio::test]
     async fn steering_ack_after_completion_is_bound_to_the_exact_turn() -> anyhow::Result<()> {
         let Some(node) = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
@@ -586,7 +696,8 @@ mod tests {
             } else if(method==="thread/unsubscribe") emit({id,result:{}});
           });
         "#;
-        for outcome in ["active", "other", "rejected", "unknown", "closed"] {
+        for (outcome, is_cli) in ["active", "other", "rejected", "unknown", "closed"]
+            .into_iter().flat_map(|outcome| [(outcome, false), (outcome, true)]) {
             let (dir, store, run) = crate::store::desktop_steer_fixture().await?;
             let pipe = Pipe::spawn(&node, dir.path(), &["-e", script, outcome])?;
             let turn = Turn {
@@ -598,9 +709,12 @@ mod tests {
                 effort_override: Some(if outcome == "active" { "persistent" } else { "high" }.into()),
                 ..Default::default()
             };
+            let mut live = is_cli.then(|| CliProgress::new(
+                &store, &run, "chat:test", Duration::from_secs(5), "thread"
+            ));
             let result = tokio::time::timeout(
                 Duration::from_secs(8),
-                turn.send("original", &options, &store, Some(&run)),
+                turn.send_inner("original", &options, &store, Some(&run), live.as_mut()),
             )
             .await?;
             assert_eq!(
@@ -608,6 +722,9 @@ mod tests {
                 matches!(outcome, "active" | "rejected"),
                 "{outcome}: {result:?}"
             );
+            if let Ok(text) = &result {
+                assert_eq!(text, "complete");
+            }
             assert_eq!(
                 store.pending_desktop_text(&run).await?.is_none(),
                 outcome == "active"

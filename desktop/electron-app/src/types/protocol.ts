@@ -340,7 +340,7 @@ export interface CustomModelPublic {
   model: string;
   name: string;
   url: string;
-  protocol: "responses" | "chat_completions";
+  protocol: V1Wire;
   context_window: number;
   efforts: string[];
   vision: boolean;
@@ -2093,6 +2093,7 @@ export interface V1CliSessionOverview {
   worker_kind: string;
   external_session_id: string;
   session_verified: boolean;
+  reconnect_pending?: boolean;
   chat_id: string | null;
   chat_title: string | null;
   project_id: string | null;
@@ -2106,7 +2107,27 @@ export interface V1CliSessionOverview {
   updated_at: number;
 }
 
+export interface V1CliProfile {
+  service_id: string;
+  service_name?: string;
+  model: string;
+  effort?: string | null;
+  extras?: Record<string, string | number | boolean>;
+}
+
+export interface V1CliConfig {
+  profiles: V1CliProfile[];
+  active: V1CliProfile | null;
+  updated_at: number;
+  file_name: string;
+  content: string;
+  draft?: V1CliProfile;
+  ok?: boolean;
+  elapsed_ms?: number;
+}
+
 export interface V1AcpWorkersResponse {
+  cli_profiles?: Record<string, V1CliProfile>;
   items: V1AcpWorker[];
   detected: V1DetectedCliAgent[];
   active_turns?: V1CliActiveTurn[];
@@ -2132,7 +2153,7 @@ export interface V1UncertainCall {
   call: V1Call;
 }
 
-export type V1Wire = "responses" | "chat_completions";
+export type V1Wire = "responses" | "chat_completions" | "anthropic" | "gemini";
 export type V1ModelAuth = "api" | "chatgpt";
 
 export interface V1ServiceTierOption {

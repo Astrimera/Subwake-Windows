@@ -141,6 +141,7 @@ async fn probe(first: FirstResponse) -> anyhow::Result<Observation> {
                     )
                 {
                     return match (wire, streaming) {
+                        (Wire::Anthropic | Wire::Gemini, _) => unreachable!("OpenAI retry fixture"),
                         (Wire::Responses, _) => (
                             [(CONTENT_TYPE, "text/event-stream")],
                             "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"recovered\"}]}]}}\n\n",

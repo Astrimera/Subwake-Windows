@@ -166,7 +166,8 @@ impl crate::store::Store {
         let (origin,history) = if worker.protocol=="desktop" {
             (None,self.desktop_history(id, command, None).await?)
         } else {
-            let (cwd,snapshot) = super::library::open(&worker,command).await?;
+            let scoped = self.cli_library_worker(worker.clone()).await?;
+            let (cwd,snapshot) = super::library::open(&scoped,command).await?;
             (Some(cwd),snapshot)
         };
         let mut tx = self.write().await?;

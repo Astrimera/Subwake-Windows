@@ -540,7 +540,8 @@ it("only rechecks a launcher backend after its connected process actually exits"
     t.mock.timers.reset();
     srv.server.closeAllConnections();
     await srv.close();
-    fs.rmSync(tmp, { recursive: true, force: true });
+    // On Windows the previous connection file may still be delete-pending.
+    await fs.promises.rm(tmp, { recursive: true, force: true, maxRetries: 4, retryDelay: 50 });
   }
 });
 

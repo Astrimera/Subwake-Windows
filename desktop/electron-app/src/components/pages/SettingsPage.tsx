@@ -48,7 +48,7 @@ import { ModelCredentialFields, ServiceHttpConsent } from "../ModelCredentialFie
 import { requiresHttpConsent, type ModelCredentialDraft } from "../../lib/modelCredentialDraft";
 import { useI18n } from "../../i18n";
 import { apiProviderName, modelLabel } from "../../lib/modelSelection";
-import { normalizeImportedReasoningEfforts } from "../../lib/reasoningEfforts";
+import { WIRE_OPTIONS, discoveryEfforts, discoveryKey, isNativeWire, suggestServiceWire, wireLabel } from "../../lib/modelWire";
 import { useModelFilter } from "../ModelFilter";
 import { ModelProbeStatus } from "../ModelProbeStatus";
 import { UpdateSettings } from "./UpdateSettings";
@@ -929,7 +929,7 @@ export function SettingsPage({
   const [svcDiscovered, setSvcDiscovered] = useState<Record<string, V1ServiceDiscoverResponse>>({});
   const [svcExpandedDiscoverId, setSvcExpandedDiscoverId] = useState<string | null>(null);
   const [svcDiscoverFilter, setSvcDiscoverFilter] = useState("");
-  const [svcDiscoverWire, setSvcDiscoverWire] = useState<V1Wire>("chat_completions");
+  const [svcDiscoverWires, setSvcDiscoverWires] = useState<Record<string, V1Wire>>({});
   const [svcRegisteringKey, setSvcRegisteringKey] = useState<string | null>(null);
 
   // V1 Per-Model Probe & Capabilities UI state
@@ -2022,11 +2022,12 @@ export function SettingsPage({
     [svcEditingId, svcExpandedDiscoverId, closeV1ServiceForm, loadV1ModelsSection, t]
   );
 
-  const handleDiscoverV1Service = useCallback(async (svc: V1ModelService) => {
+  const handleDiscoverV1Service = useCallback(async (svc: V1ModelService, wire: V1Wire) => {
     setSvcDiscoveringId(svc.id);
+    setSvcExpandedDiscoverId(null);
     try {
-      const res = await v1Api.discoverServiceModels(svc.id);
-      setSvcDiscovered((prev) => ({ ...prev, [svc.id]: res }));
+      const res = await v1Api.discoverServiceModels(svc.id, isNativeWire(wire) ? wire : undefined);
+      setSvcDiscovered((prev) => ({ ...prev, [discoveryKey(svc, wire)]: res }));
       setSvcExpandedDiscoverId(svc.id);
       setSvcDiscoverFilter("");
     } catch (err) {
@@ -2037,41 +2038,21 @@ export function SettingsPage({
   }, []);
 
   const handleRegisterV1Discovered = useCallback(
-    async (svc: V1ModelService, upstreamId: string, efforts?: string[] | null) => {
+    async (svc: V1ModelService, svcDiscoverWire: V1Wire, upstreamId: string, efforts?: string[] | null) => {
       const key = `${svc.id}::${upstreamId}`;
       setSvcRegisteringKey(key);
       try {
-        const reg = await v1Api.registerServiceModel(svc.id, {
+        await v1Api.registerServiceModel(svc.id, {
           spec: {
             name: upstreamId,
             model: upstreamId,
             url: svc.url,
             wire: svcDiscoverWire,
             context_tokens: DEFAULT_CONTEXT_TOKENS,
-            efforts: normalizeImportedReasoningEfforts(efforts),
+            efforts: discoveryEfforts(svcDiscoverWire, efforts),
             image_input: true,
             stream: true,
           },
-        });
-        setSvcDiscovered((prev) => {
-          const cur = prev[svc.id];
-          if (!cur) return prev;
-          return {
-            ...prev,
-            [svc.id]: {
-              ...cur,
-              models: cur.models.map((item) =>
-                item.id === upstreamId
-                  ? {
-                      ...item,
-                      registered_model_ids: item.registered_model_ids.includes(reg.id)
-                        ? item.registered_model_ids
-                        : [...item.registered_model_ids, reg.id],
-                    }
-                  : item
-              ),
-            },
-          };
         });
         await loadV1ModelsSection();
         await onV1RefreshRef.current?.();
@@ -2083,7 +2064,7 @@ export function SettingsPage({
         setSvcRegisteringKey(null);
       }
     },
-    [svcDiscoverWire, loadV1ModelsSection, t]
+    [loadV1ModelsSection, t]
   );
 
   /* ------------------------------------------------------------------------ */
@@ -3500,7 +3481,9 @@ export function SettingsPage({
                 const linkedCount = v1LinkedCountByService.get(svc.id) || 0;
                 const isSvcRemoving = svcRemovingId === svc.id;
                 const isDiscovering = svcDiscoveringId === svc.id;
-                const discovered = svcDiscovered[svc.id];
+                const wireKey = JSON.stringify([svc.id, svc.url]);
+                const svcDiscoverWire = svcDiscoverWires[wireKey] ?? suggestServiceWire(svc, v1ModelsList);
+                const discovered = svcDiscovered[discoveryKey(svc, svcDiscoverWire)];
                 const isDiscoverOpen =
                   svcExpandedDiscoverId === svc.id && Boolean(discovered);
                 const filteredDiscovered = discovered
@@ -3574,11 +3557,20 @@ export function SettingsPage({
                           </>
                         ) : (
                           <>
+                            <CustomSelect
+                              className="cy-discover-wire-select"
+                              ariaLabel={t("models.formProtocol") + " · " + svc.name}
+                              value={svcDiscoverWire}
+                              disabled={modelsBusy || isDiscovering || Boolean(svcRegisteringKey)}
+                              options={WIRE_OPTIONS}
+                              menuClassName="cy-model-wire-menu"
+                              onChange={value => setSvcDiscoverWires(prev => ({ ...prev, [wireKey]: value as V1Wire }))}
+                            />
                             <button
                               type="button"
                               className="cy-btn cy-btn-sm"
-                              disabled={modelsBusy || isDiscovering}
-                              onClick={() => void handleDiscoverV1Service(svc)}
+                              disabled={modelsBusy || Boolean(svcDiscoveringId) || Boolean(svcRegisteringKey)}
+                              onClick={() => void handleDiscoverV1Service(svc, svcDiscoverWire)}
                             >
                               <IconRefresh
                                 size={12}
@@ -3640,17 +3632,6 @@ export function SettingsPage({
                             )}
                           </div>
 
-                          <CustomSelect
-                            className="cy-discover-wire-select"
-                            ariaLabel={t("models.formProtocol")}
-                            value={svcDiscoverWire}
-                            options={[
-                              { value: "chat_completions", label: "Chat Completions" },
-                              { value: "responses", label: "Responses" },
-                            ]}
-                            onChange={(val) => setSvcDiscoverWire(val as V1Wire)}
-                          />
-
                           <button
                             type="button"
                             className="cy-icon-btn"
@@ -3691,7 +3672,7 @@ export function SettingsPage({
                                     disabled={Boolean(svcRegisteringKey) || modelsBusy}
                                     onClick={() =>
                                       registered ? modelFilter.showLinked(svc, registered)
-                                        : void handleRegisterV1Discovered(svc, dm.id, dm.efforts)
+                                        : void handleRegisterV1Discovered(svc, svcDiscoverWire, dm.id, dm.efforts)
                                     }
                                   >
                                     {isRegistering ? (
@@ -4105,10 +4086,7 @@ export function SettingsPage({
             <div className="cy-custom-model-list">
               {modelFilter.filter}
               {modelFilter.visible.map((model) => {
-                const protocolLabel =
-                  model.spec.wire === "chat_completions"
-                    ? "Chat Completions"
-                    : "Responses";
+                const protocolLabel = wireLabel(model.spec.wire);
                 const contextLabel = formatCompactTokens(model.spec.context_tokens);
                 const linkedSvc = model.service_id
                   ? v1ServicesById.get(model.service_id)
@@ -4451,10 +4429,7 @@ export function SettingsPage({
         ) : (
           <div className="cy-custom-model-list">
             {customModels.map((model) => {
-              const protocolLabel =
-                model.protocol === "chat_completions"
-                  ? "Chat Completions"
-                  : "Responses";
+              const protocolLabel = wireLabel(model.protocol);
               const contextLabel = formatCompactTokens(model.context_window);
               const isRemoving = removingModelId === model.id;
 

@@ -240,3 +240,11 @@ it("configures, binds, launches and releases MCP App peers through the rendered 
     assert.ok(!launch.readOnly);
   }
 });
+
+it("keeps reconnect and clean reset separate for a direct Codex conversation", { timeout: 35000 }, (t) => {
+  const { validateV1Route } = createRequire(import.meta.url)("../electron/coordinatorClient.cjs");
+  const url = "/acp-workers/sessions/chat%3Areconnect-test";
+  assert.equal(validateV1Route("POST", url).pathname, url);
+  assert.throws(() => validateV1Route("PUT", url));
+  assert.deepEqual(renderPanel(t, "codexReconnect").methods, ["POST", "DELETE"]);
+});

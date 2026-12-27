@@ -22,6 +22,8 @@ pub fn default_reasoning_efforts() -> Vec<String> {
 pub enum Wire {
     Responses,
     ChatCompletions,
+    Anthropic,
+    Gemini,
 }
 
 impl Wire {
@@ -29,8 +31,68 @@ impl Wire {
         match self {
             Self::Responses => "responses",
             Self::ChatCompletions => "chat/completions",
+            Self::Anthropic => "messages",
+            Self::Gemini => "generateContent",
         }
     }
+
+    pub(crate) fn authenticate(
+        self,
+        mut request: reqwest::RequestBuilder,
+        key: Option<&str>,
+    ) -> reqwest::RequestBuilder {
+        let name = match self {
+            Self::Anthropic => {
+                request = request.header("anthropic-version", "2023-06-01");
+                "x-api-key"
+            }
+            Self::Gemini => "x-goog-api-key",
+            _ => return match key {
+                Some(key) => request.bearer_auth(key),
+                None => request,
+            },
+        };
+        let Some(key) = key else { return request };
+        let Ok(mut value) = reqwest::header::HeaderValue::from_bytes(key.as_bytes()) else {
+            // Use reqwest's normal invalid-header error instead of omitting the key.
+            return request.header(name, key);
+        };
+        value.set_sensitive(true);
+        request.header(name, value)
+    }
+
+    // Preserve reverse proxy prefixes and explicit versions. OpenAI-compatible
+    // services continue to use their configured path exactly as before.
+    pub(super) fn versioned_base(self, base: &str) -> String {
+        let base = base.trim_end_matches('/');
+        let version = match self {
+            Self::Anthropic => "v1",
+            Self::Gemini => "v1beta",
+            _ => return base.into(),
+        };
+        if matches!(base.rsplit('/').next(), Some("v1" | "v1beta" | "v1alpha")) {
+            base.into()
+        } else {
+            format!("{base}/{version}")
+        }
+    }
+}
+
+pub(super) fn gemini_route(path: &str) -> Option<(&str, &str)> {
+    let route = path.strip_suffix(":generateContent")
+        .or_else(|| path.strip_suffix(":streamGenerateContent"))?;
+    route.rsplit_once("/models/")
+}
+
+fn gemini_id(model: &str) -> Result<&str> {
+    let slug = model.strip_prefix("models/").unwrap_or(model);
+    // This value is a path component, never a URL or a query.
+    if slug.is_empty() || matches!(slug, "." | "..")
+        || !slug.bytes().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+    {
+        return Err(Fault::invalid("invalid Gemini model ID"));
+    }
+    Ok(slug)
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -240,7 +302,8 @@ pub struct Model {
 
 impl ModelSpec {
     pub(crate) fn is_astra63(&self) -> bool {
-        super::pricing::model_slug(&self.model) == "gpt-6.3-astra"
+        matches!(self.wire, Wire::Responses | Wire::ChatCompletions)
+            && super::pricing::model_slug(&self.model) == "gpt-6.3-astra"
     }
 
     pub(crate) fn accepts_audio(&self) -> bool {
@@ -274,6 +337,15 @@ impl ModelSpec {
     // Project an effective catalog for old records too. No write-back to the
     // user's database is needed when an application update adds a capability.
     pub(crate) fn normalize_capabilities(&mut self) {
+        if matches!(self.wire, Wire::Anthropic | Wire::Gemini) {
+            self.efforts.clear();
+            self.default_reasoning_level = None;
+            self.audio_input = Some(false);
+            self.video_input = Some(false);
+            self.persistent_mode = None;
+            self.service_tiers.clear();
+            return;
+        }
         let mut levels = Vec::new();
         for raw in &self.efforts {
             let level = self.canonical_effort(raw);
@@ -323,6 +395,11 @@ impl ModelSpec {
 
     pub fn endpoint(&self) -> Result<Url> {
         let mut url = Url::parse(&self.url).map_err(|_| Fault::invalid("invalid model API URL"))?;
+        if self.wire == Wire::Gemini && url.query() == Some("alt=sse")
+            && url.path().trim_end_matches('/').ends_with(":streamGenerateContent")
+        {
+            url.set_query(None);
+        }
         if !matches!(url.scheme(), "https" | "http")
             || url.host().is_none()
             || !url.username().is_empty()
@@ -341,15 +418,34 @@ impl ModelSpec {
         }
         let required = self.wire.path();
         let current = url.path().trim_end_matches('/').to_owned();
-        if current.ends_with("/responses") || current.ends_with("/chat/completions") {
+        if let Some((base, model)) = gemini_route(&current) {
+            if self.wire != Wire::Gemini || gemini_id(&self.model)? != model {
+                return Err(Fault::invalid("Gemini endpoint and model ID do not match"));
+            }
+            url.set_path(base);
+        } else if current.ends_with("/responses") || current.ends_with("/chat/completions")
+            || current.ends_with("/messages")
+        {
             if !current.ends_with(&format!("/{required}")) {
                 return Err(Fault::invalid(
                     "model endpoint and wire protocol do not match",
                 ));
             }
             url.set_path(&current);
+        } else if self.wire == Wire::Gemini {
+            let base = current.strip_suffix("/models").unwrap_or(&current);
+            url.set_path(&self.wire.versioned_base(base));
         } else {
-            url.set_path(&format!("{current}/{required}"));
+            url.set_path(&format!("{}/{required}", self.wire.versioned_base(&current)));
+        }
+        if self.wire == Wire::Gemini {
+            let model = gemini_id(&self.model)?;
+            let action = if self.stream { "streamGenerateContent" } else { "generateContent" };
+            let path = format!("{}/models/{model}:{action}", url.path().trim_end_matches('/'));
+            url.set_path(&path);
+            if self.stream {
+                url.set_query(Some("alt=sse"));
+            }
         }
         if self.auth == ModelAuth::Chatgpt {
             let trusted = format!("{}/responses", super::chatgpt::api_base());
@@ -409,6 +505,77 @@ impl ModelSpec {
             {
                 return Err(Fault::invalid(format!("{label} is too long")));
             }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod native_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn spec(wire: Wire, base: &str, model: &str, stream: bool) -> ModelSpec {
+        serde_json::from_value(json!({
+            "name":"Native","model": model, "stream":stream,
+            "wire":wire,"url":format!("https://fixture.invalid{base}"),
+        })).unwrap()
+    }
+
+    #[test]
+    fn native_endpoints_respect_versions_and_stream_mode() -> anyhow::Result<()> {
+        for base in ["", "/v1/", "/v1/messages/"] {
+            assert_eq!(spec(Wire::Anthropic, base, "claude", true).endpoint()?.path(), "/v1/messages");
+        }
+        for base in ["/proxy", "/proxy/v1beta/", "/proxy/v1beta/models", "/proxy/v1beta/models/gemini-flash:generateContent"] {
+            let mut model = spec(Wire::Gemini, base, "models/gemini-flash", true);
+            let stream = model.endpoint()?;
+            assert_eq!(stream.path(), "/proxy/v1beta/models/gemini-flash:streamGenerateContent");
+            assert_eq!(stream.query(), Some("alt=sse"));
+            model.url = stream.into();
+            model.stream = false;
+            let plain = model.endpoint()?;
+            assert_eq!(plain.path(), "/proxy/v1beta/models/gemini-flash:generateContent");
+            assert_eq!(plain.query(), None);
+        }
+        assert_eq!(
+            spec(Wire::Gemini, "/v1", "custom-model", false).endpoint()?.path(),
+            "/v1/models/custom-model:generateContent"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn native_endpoints_reject_mismatched_models_or_credentials_in_urls() {
+        for id in ["..", "models/../../other", "unsafe?key=secret", "bad%2fpath", "a#b"] {
+            assert!(spec(Wire::Gemini, "", id, true).endpoint().is_err());
+        }
+        for path in ["/v1/messages", "/v1/chat/completions", "/v1beta/models/other:generateContent",
+                     "/v1beta/models/id:streamGenerateContent?alt=sse&key=secret"] {
+            assert!(spec(Wire::Gemini, path, "id", true).endpoint().is_err());
+        }
+        let mut model = spec(Wire::Anthropic, "", "gpt-6.3-astra", true);
+        model.efforts = vec!["persistent".into()];
+        model.normalize_capabilities();
+        assert!(model.efforts.is_empty() && !model.accepts_video() && !model.accepts_audio());
+        model.auth = ModelAuth::Chatgpt;
+        assert!(model.endpoint().is_err());
+    }
+
+    #[test]
+    fn native_key_headers_are_sensitive_and_protocol_specific() -> anyhow::Result<()> {
+        let client = reqwest::Client::new();
+        for (wire, expected, absent) in [
+            (Wire::Gemini, "x-goog-api-key", "x-api-key"),
+            (Wire::Anthropic, "x-api-key", "x-goog-api-key"),
+        ] {
+            let request = wire.authenticate(client.get("https://fixture.invalid"), Some("dummy-test-key")).build()?;
+            assert!(request.headers()[expected].is_sensitive());
+            assert_eq!(request.headers()[expected], "dummy-test-key");
+            assert!(!request.headers().contains_key(absent));
+            assert!(!request.headers().contains_key("authorization"));
+            assert!(!format!("{request:?}").contains("dummy-test-key"));
+            assert!(wire.authenticate(client.get("https://fixture.invalid"), Some("bad\nheader")).build().is_err());
         }
         Ok(())
     }

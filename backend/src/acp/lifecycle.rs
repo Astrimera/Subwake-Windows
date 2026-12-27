@@ -1,4 +1,5 @@
 mod desktop;
+pub(crate) mod steer;
 
 use super::adapters::{
     CliRunParams, EffectiveProtocol, build_cli_command, build_cli_invocation, effective_protocol,
@@ -276,8 +277,16 @@ impl Store {
             Some(guard)
         } else { None };
         let mut existing = self.acp_session(task_id).await?;
-        let prompt_hash = format!("{:x}", Sha256::digest(prompt.as_bytes()));
         let proto = effective_protocol(&worker.kind, &worker.protocol);
+        let handoff = if existing.as_ref().is_some_and(|s| s.worker_id == worker.id)
+            && worker.kind == "codex" && proto == EffectiveProtocol::Cli
+        {
+            self.codex_handoff(task_id, worker_id, run, prompt).await?
+        } else {
+            None
+        };
+        let prompt = handoff.as_deref().unwrap_or(prompt);
+        let prompt_hash = format!("{:x}", Sha256::digest(prompt.as_bytes()));
         // ACP peers may run tools without ever asking the client for permission.
         // Refuse before launching the peer or changing a saved session.
         if opts.read_only && proto == EffectiveProtocol::Acp {
@@ -392,7 +401,7 @@ impl Store {
                 self.execute_native_cli_turn(
                     run,
                     &worker,
-                    existing.as_ref(),
+                    existing.as_ref().filter(|_| handoff.is_none()),
                     project_id,
                     root,
                     task_id,
@@ -660,10 +669,7 @@ impl Store {
                     error = %detail,
                     "external CLI reported saved session not found; resetting session and retrying fresh"
                 );
-                let _ = sqlx::query("DELETE FROM acp_sessions WHERE task_id = ?")
-                    .bind(task_id)
-                    .execute(&self.pool)
-                    .await;
+                self.clear_failed_binding(task_id).await?;
                 if let Some(r) = run {
                     self.emit_ephemeral(
                         r,
@@ -716,6 +722,10 @@ impl Store {
         max_timeout: Duration,
     ) -> Result<NativeAttemptOutcome> {
         let full_access = self.global_permissions().await?.full_access;
+        // Never mutate or serialize provider credentials into saved worker settings.
+        let mut effective = worker.clone();
+        let profile = self.prepare_cli_profile(&mut effective, project_id, root).await?;
+        let worker = &effective;
         let user_args = super::choices::cli_args(worker, opts)?;
         let model = opts
             .model_override
@@ -747,7 +757,82 @@ impl Store {
         );
 
         let extra_env = worker.parsed_env();
-        let mut cmd = build_cli_command(&invocation.program, &extra_env);
+        let launch = || {
+            let mut cmd = build_cli_command(&invocation.program, &extra_env);
+            if let Some(profile) = &profile { profile.apply(&mut cmd); }
+            cmd
+        };
+        let mut cmd = launch();
+        if let Some(r) = run
+            && let Some(mut params) = steer::params(worker, r, root, opts, full_access, model)
+        {
+            let home = if profile.is_some() {
+                params["modelProvider"] = json!("subwake");
+                None
+            } else { steer::PrivateHome::select(
+                &self.root, &worker.id, &extra_env, &params, resumable_sid,
+            )? };
+            if let Some(home) = &home {
+                home.apply(&mut cmd);
+            }
+            cmd.args(["app-server", "--listen", "stdio://"])
+                .current_dir(root)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            let opened = tokio::time::timeout(idle_timeout.min(max_timeout).min(Duration::from_secs(30)),
+                super::desktop::native::codex::Server::cli_thread(cmd, resumable_sid, params)
+            ).await;
+            match opened {
+                Ok(Ok((sid, turn))) => {
+                    if let Some(home) = &home && resumable_sid.is_none() {
+                        home.remember(&sid)?;
+                    }
+                    self.mark_acp_pending(task_id, worker, project_id, &sid, prompt_hash).await?;
+                    let mut live = steer::CliProgress::new(self, r, task_id, idle_timeout, &sid);
+                    let result = tokio::time::timeout(max_timeout,
+                        turn.send_inner(prompt, opts, self, run, Some(&mut live))
+                    ).await.unwrap_or_else(|_| Err(Fault::conflict("Codex CLI 已达到运行时限。")));
+                    match result {
+                        Ok(text) => {
+                            self.finish_acp_session(task_id, &sid, &text).await?;
+                            turn_guard.finish(run, "succeeded", None);
+                            return Ok(NativeAttemptOutcome::Success(AcpTurnOutcome {
+                                external_session_id: sid,
+                                resumed_existing_session: resumable_sid.is_some(),
+                                output_text: text,
+                                protocol_used: "cli".into(),
+                            }));
+                        }
+                        Err(mut err) => {
+                            let _ = live.flush().await;
+                            self.cleanup_failed_native_session(task_id, worker, resumable_sid, Some(&sid), None).await;
+                            if err.message.contains("桌面") || err.message.contains("ChatGPT") {
+                                err = Fault::conflict("Codex CLI 未确认投递结果，请核对会话。未自动重发。");
+                            }
+                            turn_guard.finish(run, "failed", Some(&err.message));
+                            return Err(err);
+                        }
+                    }
+                }
+                Ok(Err(err)) if err.message.starts_with("Codex CLI") => {
+                    turn_guard.finish(run, "failed", Some(&err.message));
+                    return Err(err);
+                }
+                _ if home.is_some() => {
+                    // Running exec in the shared home here could expose the handoff
+                    // or silently start a different session. No prompt was sent.
+                    let err = Fault::conflict("Codex CLI 无法打开独立会话，未发送消息。请检查 CLI 版本和服务配置。");
+                    turn_guard.finish(run, "failed", Some(&err.message));
+                    return Err(err);
+                }
+                _ => {
+                    // Older binaries may lack the protocol. Only fall back before
+                    // turn/start, when the child has not received any user input.
+                    cmd = launch();
+                }
+            }
+        }
         cmd.args(&invocation.args)
             .current_dir(root)
             .stdin(if invocation.stdin_prompt.is_some() {
@@ -820,6 +905,11 @@ impl Store {
         let mut stdout_buf = Vec::new();
         let mut stderr_buf = Vec::new();
         let mut stderr_captured = Vec::new();
+        let diagnostic = |bytes: &[u8]| {
+            let mut raw = String::from_utf8_lossy(bytes).into_owned();
+            if let Some(p) = &profile { p.redact(&mut raw); }
+            format_stderr_snippet(raw.as_bytes())
+        };
         let mut acc = StreamAccumulator::new(invocation.output_mode);
         let mut last_mirrored_activity: Option<String> = None;
         let mut message_started_at = None;
@@ -856,7 +946,8 @@ impl Store {
                         Ok(_) => {
                             // Any stdout line proves the CLI is actively working -> reset idle deadline!
                             idle_sleep.as_mut().reset(tokio::time::Instant::now() + idle_timeout);
-                            let line = String::from_utf8_lossy(&stdout_buf);
+                            let mut line = String::from_utf8_lossy(&stdout_buf);
+                            if let Some(p) = &profile { p.redact(line.to_mut()); }
                             let feed = acc.feed_line_rich(&line);
                             stdout_buf.clear();
                             // Tool events can arrive out of order across the two
@@ -1007,6 +1098,20 @@ impl Store {
             .clone()
             .filter(|sid| !is_synthetic_session_id(&worker.kind, task_id, sid));
 
+        // The live bubble normally becomes the final reply. When the CLI
+        // fails there is no record_reply, so preserve its last progress too.
+        let save_interrupted = async |acc: &StreamAccumulator| {
+            if worker.kind == "codex"
+                && let (Some(r), Some(at), Some(text)) = (run, message_started_at, acc.final_result.as_ref())
+                && !text.trim().is_empty()
+                && self.append_cli_progress(r, text.clone(), at).await.is_err()
+            {
+                tracing::warn!("Could not save the last interrupted Codex progress message");
+            }
+        };
+        if !matches!(stop_reason, LoopStop::Eof) {
+            save_interrupted(&acc).await;
+        }
         match stop_reason {
             LoopStop::Eof => {
                 let status = match tokio::time::timeout(Duration::from_secs(10), child.wait()).await {
@@ -1016,6 +1121,7 @@ impl Store {
                     }
                     Ok(Err(e)) => {
                         drop(tree);
+                        save_interrupted(&acc).await;
                         let msg = format!("{} CLI wait failed: {e}", worker.name);
                         self.cleanup_failed_native_session(
                             task_id,
@@ -1037,12 +1143,15 @@ impl Store {
                     }
                 };
 
-                let stderr_diag = format_stderr_snippet(&stderr_captured);
+                let stderr_diag = diagnostic(&stderr_captured);
                 let sid = discovered_real_sid
                     .clone()
                     .or_else(|| resumable_sid.map(str::to_owned))
                     .unwrap_or_else(|| invocation.fallback_session_id.clone());
                 let failed = acc.failed(status.success());
+                if failed {
+                    save_interrupted(&acc).await;
+                }
                 let stream_err = acc.error_message.clone();
                 let had_streamed_text = !acc.streamed_text.trim().is_empty();
                 let output_text = acc.into_final_text();
@@ -1101,7 +1210,7 @@ impl Store {
                 drop(tree);
                 let _ = child.kill().await;
                 let _ = child.wait().await;
-                let diag = format_stderr_snippet(&stderr_captured);
+                let diag = diagnostic(&stderr_captured);
                 if !diag.is_empty() {
                     fault.message = format!("{} (stderr: {})", fault.message, diag);
                 }
@@ -1120,7 +1229,7 @@ impl Store {
                 drop(tree);
                 let _ = child.kill().await;
                 let _ = child.wait().await;
-                let diag = format_stderr_snippet(&stderr_captured);
+                let diag = diagnostic(&stderr_captured);
                 let elapsed_secs = started_instant.elapsed().as_secs();
                 let last_act = acc
                     .last_activity
@@ -1195,12 +1304,20 @@ impl Store {
             .execute(&self.pool)
             .await;
         } else {
-            // Never leave an unverified synthetic placeholder ID behind to poison the next turn!
-            let _ = sqlx::query("DELETE FROM acp_sessions WHERE task_id=?")
-                .bind(task_id)
-                .execute(&self.pool)
-                .await;
+            let _ = self.clear_failed_binding(task_id).await;
         }
+    }
+
+    // Keep the row that owns pending handoffs and inactive providers' threads.
+    async fn clear_failed_binding(&self, task_id: &str) -> Result<()> {
+        let mut tx = self.write().await?;
+        sqlx::query("DELETE FROM acp_sessions WHERE task_id=?1
+            AND NOT EXISTS(SELECT 1 FROM cli_reconnects WHERE task_id=?1)
+            AND NOT EXISTS(SELECT 1 FROM cli_parked_threads WHERE task_id=?1)")
+            .bind(task_id).execute(&mut *tx).await?;
+        sqlx::query("UPDATE acp_sessions SET pending_prompt_hash=NULL, external_session_id=''
+            WHERE task_id=?").bind(task_id).execute(&mut *tx).await?;
+        self.commit(tx).await
     }
 
     async fn finish_acp_session(
@@ -1210,6 +1327,7 @@ impl Store {
         output_text: &str,
     ) -> Result<()> {
         let preview: String = output_text.chars().take(240).collect();
+        let mut tx = self.write().await?;
         sqlx::query(
             "UPDATE acp_sessions
              SET external_session_id=?, pending_prompt_hash=NULL, last_checkpoint=?, updated_at=?
@@ -1219,9 +1337,11 @@ impl Store {
         .bind(preview)
         .bind(now())
         .bind(task_id)
-        .execute(&self.pool)
+        .execute(&mut *tx)
         .await?;
-        Ok(())
+        sqlx::query("DELETE FROM cli_reconnects WHERE task_id=?")
+            .bind(task_id).execute(&mut *tx).await?;
+        self.commit(tx).await
     }
 
     async fn mark_acp_pending(

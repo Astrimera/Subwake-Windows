@@ -20,7 +20,8 @@ import { ModelCredentialFields, ServiceHttpConsent } from "./ModelCredentialFiel
 import { requiresHttpConsent, modelOriginChanged, type ModelCredentialDraft } from "../lib/modelCredentialDraft";
 import { useI18n } from "../i18n";
 import { apiProviderName, modelLabel } from "../lib/modelSelection";
-import { DEFAULT_REASONING_EFFORTS, normalizeImportedReasoningEfforts } from "../lib/reasoningEfforts";
+import { DEFAULT_REASONING_EFFORTS } from "../lib/reasoningEfforts";
+import { WIRE_OPTIONS, discoveryEfforts, discoveryKey, isNativeWire, suggestServiceWire, wireLabel } from "../lib/modelWire";
 import { useModelFilter } from "./ModelFilter";
 import { ModelProbeStatus } from "./ModelProbeStatus";
 import { desktopBridge, hasDesktopBridge } from "../lib/ipc";
@@ -133,8 +134,8 @@ interface ProviderPreset {
 
 const PROVIDER_PRESETS: ReadonlyArray<ProviderPreset> = [
   { name: "OpenAI", url: "https://api.openai.com/v1", wire: "responses", envHint: "OPENAI_API_KEY" },
-  { name: "Anthropic", url: "https://api.anthropic.com/v1", wire: "chat_completions", envHint: "ANTHROPIC_API_KEY" },
-  { name: "Google Gemini", url: "https://generativelanguage.googleapis.com/v1beta/openai", wire: "chat_completions", envHint: "GEMINI_API_KEY" },
+  { name: "Anthropic", url: "https://api.anthropic.com/v1", wire: "anthropic", envHint: "ANTHROPIC_API_KEY" },
+  { name: "Google Gemini", url: "https://generativelanguage.googleapis.com/v1beta", wire: "gemini", envHint: "GEMINI_API_KEY" },
   { name: "DeepSeek", url: "https://api.deepseek.com/v1", wire: "chat_completions", envHint: "DEEPSEEK_API_KEY" },
   { name: "xAI", url: "https://api.x.ai/v1", wire: "chat_completions", envHint: "XAI_API_KEY" },
   { name: "Mistral", url: "https://api.mistral.ai/v1", wire: "chat_completions", envHint: "MISTRAL_API_KEY" },
@@ -206,7 +207,7 @@ function modelToDraft(model: V1Model): ModelDraft {
     name: model.spec.name || "",
     model: model.spec.model || "",
     url: model.spec.url || "",
-    wire: model.spec.wire === "chat_completions" ? "chat_completions" : "responses",
+    wire: model.spec.wire,
     api_key: "",
     api_key_env: model.service_id ? "" : model.spec.api_key_env || "",
     clear_secret: false,
@@ -291,7 +292,7 @@ export function ModelsModal({
   >({});
   const [expandedDiscoverId, setExpandedDiscoverId] = useState<string | null>(null);
   const [discoverFilter, setDiscoverFilter] = useState("");
-  const [discoverWire, setDiscoverWire] = useState<V1Wire>("chat_completions");
+  const [discoverWires, setDiscoverWires] = useState<Record<string, V1Wire>>({});
   const [registeringUpstreamKey, setRegisteringUpstreamKey] = useState<string | null>(null);
 
   // Per-Model Capability Probing & Manual Overrides state
@@ -574,6 +575,7 @@ export function ModelsModal({
       setDraft((prev) => ({
         ...prev,
         service_id: serviceId,
+        wire: svc ? suggestServiceWire(svc, models) : prev.wire,
         rebind_credential: false,
         url: svc ? svc.url : prev.url,
         api_key: svc ? "" : prev.api_key,
@@ -581,7 +583,7 @@ export function ModelsModal({
         clear_secret: false,
       }));
     },
-    [servicesById]
+    [servicesById, models]
   );
 
   const closeForm = useCallback(() => {
@@ -798,6 +800,7 @@ export function ModelsModal({
       };
 
       const parsedCtx = Number(draft.context_tokens);
+      const native = isNativeWire(draft.wire);
       const original = models.find((m) => m.id === editingId)?.spec;
       const sameModel = original && original.model === modelCode && original.wire === draft.wire &&
         original.url === effectiveUrl;
@@ -815,11 +818,11 @@ export function ModelsModal({
           url: effectiveUrl,
           wire: draft.wire,
           context_tokens: Number.isFinite(parsedCtx) && parsedCtx >= 1024 ? Math.round(parsedCtx) : DEFAULT_CONTEXT_TOKENS,
-          efforts: isAstra63(modelCode) && draft.persistent_mode !== "off"
+          efforts: native ? [] : isAstra63(modelCode) && draft.persistent_mode !== "off"
             ? [...new Set([...draft.efforts, "persistent"])] : draft.efforts,
-          persistent_mode: isAstra63(modelCode) ? draft.persistent_mode : undefined,
-          audio_input: draft.audio_input,
-          video_input: draft.video_input,
+          persistent_mode: !native && isAstra63(modelCode) ? draft.persistent_mode : undefined,
+          audio_input: native ? false : draft.audio_input,
+          video_input: native ? false : draft.video_input,
           image_input: draft.image_input,
           input_price: parsePrice(draft.input_price),
           output_price: parsePrice(draft.output_price),
@@ -980,12 +983,13 @@ export function ModelsModal({
   );
 
   const handleDiscoverService = useCallback(
-    async (service: V1ModelService) => {
+    async (service: V1ModelService, wire: V1Wire) => {
       setDiscoveringServiceId(service.id);
+      setExpandedDiscoverId(null);
       setError("");
       try {
-        const res = await v1Api.discoverServiceModels(service.id);
-        setDiscoveredByService((prev) => ({ ...prev, [service.id]: res }));
+        const res = await v1Api.discoverServiceModels(service.id, isNativeWire(wire) ? wire : undefined);
+        setDiscoveredByService((prev) => ({ ...prev, [discoveryKey(service, wire)]: res }));
         setExpandedDiscoverId(service.id);
         setDiscoverFilter("");
       } catch (err) {
@@ -1000,7 +1004,7 @@ export function ModelsModal({
   );
 
   const handleRegisterDiscoveredModel = useCallback(
-    async (service: V1ModelService, upstreamId: string, efforts: string[] | null = null) => {
+    async (service: V1ModelService, discoverWire: V1Wire, upstreamId: string, efforts: string[] | null = null) => {
       const key = `${service.id}::${upstreamId}`;
       setRegisteringUpstreamKey(key);
       setError("");
@@ -1012,30 +1016,10 @@ export function ModelsModal({
             url: service.url,
             wire: discoverWire,
             context_tokens: DEFAULT_CONTEXT_TOKENS,
-            efforts: normalizeImportedReasoningEfforts(efforts),
+            efforts: discoveryEfforts(discoverWire, efforts),
             image_input: true,
             stream: true,
           },
-        });
-        setDiscoveredByService((prev) => {
-          const cur = prev[service.id];
-          if (!cur) return prev;
-          return {
-            ...prev,
-            [service.id]: {
-              ...cur,
-              models: cur.models.map((item) =>
-                item.id === upstreamId
-                  ? {
-                      ...item,
-                      registered_model_ids: item.registered_model_ids.includes(registered.id)
-                        ? item.registered_model_ids
-                        : [...item.registered_model_ids, registered.id],
-                    }
-                  : item
-              ),
-            },
-          };
         });
         setSavedModelId(registered.id);
         await fetchCatalog();
@@ -1049,7 +1033,7 @@ export function ModelsModal({
         setRegisteringUpstreamKey(null);
       }
     },
-    [discoverWire, fetchCatalog, notifyParentRefresh, onToast, t]
+    [fetchCatalog, notifyParentRefresh, onToast, t]
   );
 
   /* ------------------------------------------------------------------------ */
@@ -1255,14 +1239,18 @@ export function ModelsModal({
   const editingSubscription = editingSpec?.auth === "chatgpt";
   const policy = editingSubscription ? editingSpec?.context_policy : undefined;
   const priceHint = referencePrices(draft.model);
-  const astra = isAstra63(draft.model);
+  const nativeWire = isNativeWire(draft.wire);
+  const astra = !nativeWire && isAstra63(draft.model);
   const selectedWindow = draft.context_mode === "custom" ? Number(draft.context_tokens)
     : draft.context_mode === "maximum" ? policy?.max_tokens : policy?.default_tokens;
   const linkedService = draft.service_id ? servicesById.get(draft.service_id) : undefined;
   const changedOrigin = isEditing && !editingSubscription && !linkedService &&
     modelOriginChanged(editingOriginalUrl, draft.url);
-  const endpointChangedWithEnv = changedOrigin && Boolean(draft.api_key_env.trim()) &&
-    draft.api_key_env.trim() === editingOriginalEnv;
+  const preset = !isEditing && !linkedService ? PROVIDER_PRESETS.find(item => item.name === provider) : undefined;
+  const endpointChangedWithEnv = Boolean(draft.api_key_env.trim()) && (
+    (changedOrigin && draft.api_key_env.trim() === editingOriginalEnv) ||
+    (preset && draft.api_key_env.trim() === preset.envHint && modelOriginChanged(preset.url, draft.url))
+  );
   const storedKeyNeedsUpdate = changedOrigin && editingHasEncryptedKey &&
     !draft.api_key_env.trim() && !draft.api_key.trim() && !draft.clear_secret;
 
@@ -1339,11 +1327,20 @@ export function ModelsModal({
             value={draft.wire}
             disabled={busy}
             ariaLabel={t("models.formProtocol")}
-            options={[
-              { value: "responses", label: "Responses" },
-              { value: "chat_completions", label: "Chat Completions" },
-            ]}
-            onChange={(val) => updateDraft("wire", val as V1Wire)}
+            options={WIRE_OPTIONS}
+            menuClassName="cy-model-wire-menu"
+            onChange={(val) => {
+              const wire = val as V1Wire;
+              setDraft(prev => {
+                let url = prev.url;
+                if (!prev.service_id && provider === "Google Gemini") {
+                  const base = "https://generativelanguage.googleapis.com/v1beta";
+                  if (wire === "chat_completions" && url === base) url = base + "/openai";
+                  if (wire === "gemini" && url === base + "/openai") url = base;
+                }
+                return { ...prev, url, wire };
+              });
+            }}
           />
         </label>
       </div>
@@ -1358,7 +1355,7 @@ export function ModelsModal({
             className="cy-input cy-mono"
             required
             maxLength={240}
-            placeholder="gpt-5 / claude-sonnet-4 / deepseek-chat"
+            placeholder={draft.wire === "anthropic" ? "claude-sonnet-4" : draft.wire === "gemini" ? "gemini-2.5-flash" : "gpt-5 / deepseek-chat"}
             value={draft.model}
             disabled={busy || editingSubscription}
             onChange={(event) => {
@@ -1579,7 +1576,7 @@ export function ModelsModal({
                 <small className="cy-service-help">{t("models.referenceHint", { date: PRICE_AS_OF })}</small>
               )}
 
-              <fieldset className="cy-effort-fieldset">
+              {!nativeWire && <fieldset className="cy-effort-fieldset">
                 <legend className="cy-field-label">{t("models.formEfforts")}</legend>
                 <div className="cy-effort-chips">
                   {REASONING_EFFORTS.map((level) => {
@@ -1604,7 +1601,7 @@ export function ModelsModal({
                     );
                   })}
                 </div>
-              </fieldset>
+              </fieldset>}
 
               {astra && draft.persistent_mode !== "off" && (
                 <div className="cy-field">
@@ -1630,19 +1627,19 @@ export function ModelsModal({
                   <IconImage size={14} />
                   <span>{t("models.formVision")}</span>
                 </label>
-                <label className="cy-checkbox-row">
+                {!nativeWire && <label className="cy-checkbox-row">
                   <input type="checkbox" checked={draft.audio_input ?? defaultAudio(draft.model)} disabled={busy}
                     onChange={(event) => updateDraft("audio_input", event.target.checked)} />
                   <span>{t("models.formAudio")}</span>
-                </label>
-                <label className="cy-checkbox-row">
+                </label>}
+                {!nativeWire && <label className="cy-checkbox-row">
                   <input type="checkbox" checked={draft.video_input ?? astra} disabled={busy}
                     onChange={(event) => updateDraft("video_input", event.target.checked)} />
                   <span>{t("models.formVideo")}</span>
-                </label>
+                </label>}
               </div>
               {astra && draft.wire === "chat_completions" && <small className="cy-service-help">{t("models.astraWireHelp")}</small>}
-              {(draft.video_input ?? astra) && <small className="cy-service-help">{t("models.videoUploadHelp")}</small>}
+              {!nativeWire && (draft.video_input ?? astra) && <small className="cy-service-help">{t("models.videoUploadHelp")}</small>}
             </div>
           </div>
         </div>
@@ -2091,7 +2088,9 @@ export function ModelsModal({
                         const isSvcEditing = editingServiceId === svc.id;
                         const isSvcRemoving = removingServiceId === svc.id;
                         const isDiscovering = discoveringServiceId === svc.id;
-                        const discovered = discoveredByService[svc.id];
+                        const wireKey = JSON.stringify([svc.id, svc.url]);
+                        const discoverWire = discoverWires[wireKey] ?? suggestServiceWire(svc, models);
+                        const discovered = discoveredByService[discoveryKey(svc, discoverWire)];
                         const isDiscoverOpen = expandedDiscoverId === svc.id && Boolean(discovered);
                         const filteredDiscovered = discovered
                           ? discovered.models.filter((item) =>
@@ -2163,11 +2162,20 @@ export function ModelsModal({
                                   </>
                                 ) : (
                                   <>
+                                    <CustomSelect
+                                      className="cy-discover-wire-select"
+                                      ariaLabel={t("models.formProtocol") + " · " + svc.name}
+                                      value={discoverWire}
+                                      disabled={busy || isDiscovering || Boolean(registeringUpstreamKey)}
+                                      options={WIRE_OPTIONS}
+                                      menuClassName="cy-model-wire-menu"
+                                      onChange={value => setDiscoverWires(prev => ({ ...prev, [wireKey]: value as V1Wire }))}
+                                    />
                                     <button
                                       type="button"
                                       className="cy-btn cy-btn-sm"
-                                      disabled={busy || isDiscovering}
-                                      onClick={() => void handleDiscoverService(svc)}
+                                      disabled={busy || Boolean(discoveringServiceId) || Boolean(registeringUpstreamKey)}
+                                      onClick={() => void handleDiscoverService(svc, discoverWire)}
                                     >
                                       <IconRefresh
                                         size={12}
@@ -2230,17 +2238,6 @@ export function ModelsModal({
                                     )}
                                   </div>
 
-                                  <CustomSelect
-                                    className="cy-discover-wire-select"
-                                    ariaLabel={t("models.formProtocol")}
-                                    value={discoverWire}
-                                    options={[
-                                      { value: "chat_completions", label: "Chat Completions" },
-                                      { value: "responses", label: "Responses" },
-                                    ]}
-                                    onChange={(val) => setDiscoverWire(val as V1Wire)}
-                                  />
-
                                   <button
                                     type="button"
                                     className="cy-icon-btn"
@@ -2260,7 +2257,7 @@ export function ModelsModal({
                                   <div className="cy-discover-list">
                                     {filteredDiscovered.map((dm) => {
                                       const regKey = `${svc.id}::${dm.id}`;
-                                      const normalizedEfforts = normalizeImportedReasoningEfforts(dm.efforts);
+                                      const normalizedEfforts = discoveryEfforts(discoverWire, dm.efforts);
                                       const isRegistering = registeringUpstreamKey === regKey;
                                       const registered = modelFilter.registered(svc.id, dm.id, discoverWire);
                                       const isRegistered = Boolean(registered);
@@ -2288,7 +2285,7 @@ export function ModelsModal({
                                             disabled={Boolean(registeringUpstreamKey) || busy}
                                             onClick={() =>
                                               registered ? modelFilter.showLinked(svc, registered)
-                                                : void handleRegisterDiscoveredModel(svc, dm.id, normalizedEfforts)
+                                                : void handleRegisterDiscoveredModel(svc, discoverWire, dm.id, normalizedEfforts)
                                             }
                                           >
                                             {isRegistering ? (
@@ -2556,10 +2553,7 @@ export function ModelsModal({
                   <div className="cy-custom-model-list">
                     {modelFilter.filter}
                     {modelFilter.visible.map((model) => {
-                      const protocolLabel =
-                        model.spec.wire === "chat_completions"
-                          ? "Chat Completions"
-                          : "Responses";
+                      const protocolLabel = wireLabel(model.spec.wire);
                       const contextLabel = formatCompactTokens(
                         model.spec.context_tokens
                       );

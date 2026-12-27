@@ -14,6 +14,8 @@ pub(crate) mod library;
 mod installed;
 mod lifecycle;
 mod protocol;
+pub(crate) mod profiles;
+mod reconnect;
 mod removal;
 pub mod stream_parser;
 
@@ -267,6 +269,7 @@ pub struct CliSessionOverview {
     pub worker_kind: String,
     pub external_session_id: String,
     pub session_verified: bool,
+    pub reconnect_pending: bool,
     pub chat_id: Option<String>,
     pub chat_title: Option<String>,
     pub project_id: Option<String>,
@@ -794,6 +797,7 @@ impl Store {
         } else {
             None
         };
+        let previous_args = existing.args_json.clone();
         let args_json = if rebind {
             desktop_binding(&kind, &command).await?
         } else if is_desktop {
@@ -827,6 +831,16 @@ impl Store {
         let read_only_supported = adapters::supports_read_only(&kind, &protocol);
         let ts = now();
         let mut tx = self.write().await?;
+        if !is_desktop {
+            let changing_kind = kind != existing.kind || protocol != existing.protocol;
+            let changing_launch = command != existing.command
+                || args_json != previous_args || env_json != existing.env_json;
+            if (changing_kind || changing_launch) && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM cli_provider_profiles WHERE worker_id=? AND (active=1 OR ?))"
+            ).bind(worker_id).bind(changing_kind).fetch_one(&mut *tx).await? {
+                return Err(Fault::conflict("请先恢复 CLI 原配置。更改 CLI 类型前还需移除已保存的供应商配置。"));
+            }
+        }
         if rebind {
             ensure_channel_available(&mut tx, &command, Some(worker_id)).await?;
             // An explicit rebind starts a new conversation association.
@@ -975,6 +989,7 @@ impl Store {
             run_id: Option<String>,
             run_state: Option<String>,
             run_error: Option<String>,
+            reconnect_pending: bool,
             pending_prompt_hash: Option<String>,
             last_checkpoint: Option<String>,
             updated_at: i64,
@@ -994,6 +1009,7 @@ impl Store {
                 r.id AS run_id,
                 r.state AS run_state,
                 r.error AS run_error,
+                EXISTS(SELECT 1 FROM cli_reconnects k WHERE k.task_id=s.task_id) AS reconnect_pending,
                 s.pending_prompt_hash,
                 s.last_checkpoint,
                 s.updated_at
@@ -1027,6 +1043,7 @@ impl Store {
                     worker_kind: r.worker_kind,
                     external_session_id: r.external_session_id,
                     session_verified,
+                    reconnect_pending: r.reconnect_pending,
                     chat_id: r.chat_id,
                     chat_title: r.chat_title,
                     project_id: r.project_id,
@@ -1044,12 +1061,8 @@ impl Store {
     }
 
     pub async fn reset_acp_session(&self, task_id: &str) -> Result<bool> {
-        if self.cli_runtime.is_active(task_id) {
-            return Err(Fault::conflict(
-                "cannot reset an external CLI session while a turn is actively running",
-            ));
-        }
         let mut tx = self.write().await?;
+        let _guard = self.lock_session_reset(&mut tx, task_id).await?;
         let deleted = sqlx::query("DELETE FROM acp_sessions WHERE task_id = ?")
             .bind(task_id)
             .execute(&mut *tx)

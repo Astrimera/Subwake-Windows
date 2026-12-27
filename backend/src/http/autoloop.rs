@@ -41,7 +41,7 @@ pub fn routes() -> Router<Arc<Service>> {
         .route("/acp-workers/probe-all", post(probe_all_acp_workers))
         .route(
             "/acp-workers/sessions/{task_id}",
-            axum::routing::delete(reset_acp_session),
+            axum::routing::delete(reset_acp_session).post(reconnect_codex),
         )
         .route(
             "/acp-workers/{id}",
@@ -49,6 +49,7 @@ pub fn routes() -> Router<Arc<Service>> {
         )
         .route("/acp-workers/{id}/probe", post(probe_acp_worker))
         .route("/acp-workers/{id}/models", get(external_models))
+        .route("/acp-workers/{id}/config", get(cli_config).post(configure_cli))
         .route("/acp-workers/{id}/cli-sessions", get(cli_sessions))
         .route("/acp-workers/{id}/desktop-messages", get(desktop_messages))
         .route("/acp-workers/{id}/desktop-history", post(desktop_history))
@@ -167,6 +168,7 @@ async fn cli_sessions(
     State(s): State<Arc<Service>>, Path(id): Path<String>,
 ) -> Result<Json<Value>> {
     let worker = s.store.enabled_acp_worker(&id).await?;
+    let worker = s.store.cli_library_worker(worker).await?;
     Ok(Json(crate::acp::library::list(&worker).await?))
 }
 
@@ -174,6 +176,9 @@ async fn external_models(
     State(s): State<Arc<Service>>, Path(id): Path<String>,
 ) -> Result<Json<Value>> {
     let worker = s.store.enabled_acp_worker(&id).await?;
+    if let Some(menu) = s.store.cli_profile_catalog(&worker).await? {
+        return Ok(Json(menu));
+    }
     Ok(Json(crate::acp::choices::catalog(&worker).await?))
 }
 
@@ -228,10 +233,44 @@ async fn list_acp_workers(State(s): State<Arc<Service>>) -> Result<Json<Value>> 
     Ok(Json(json!({
         "items": items,
         "detected": detected,
+        "cli_profiles": s.store.cli_active_profiles().await?,
         "active_turns": active_turns,
         "probes": probes,
         "recent_sessions": recent_sessions,
     })))
+}
+
+async fn cli_config(State(s): State<Arc<Service>>, Path(id): Path<String>) -> Result<Json<Value>> {
+    Ok(Json(s.store.cli_config(&id).await?))
+}
+
+async fn configure_cli(
+    State(s): State<Arc<Service>>,
+    Path(id): Path<String>,
+    agent: Option<axum::Extension<super::agent_app::AgentRequest>>,
+    Body(input): Body<crate::acp::profiles::ConfigRequest>,
+) -> Result<Json<Value>> {
+    if agent.is_some() {
+        return Err(Fault::invalid("请在 Subwake 的 CLI 设置中管理供应商。"));
+    }
+    let mut result = s.store.configure_cli(&id, &input).await?;
+    if input.is_test() {
+        let selected = s.store.cli_test_model(&id, &input).await?;
+        let start = std::time::Instant::now();
+        let probe = tokio::time::timeout(Duration::from_secs(25),
+            super::catalog::test_connection(&s, &selected)).await
+            .map_err(|_| Fault::upstream("CLI 模型连接测试超时"))?;
+        probe.map_err(|err| {
+            let mut msg = err.message;
+            if let Some(key) = selected.secret.as_deref().filter(|s| !s.is_empty()) {
+                msg = msg.replace(key, "[redacted]");
+            }
+            Fault::upstream(msg)
+        })?;
+        result["ok"] = json!(true);
+        result["elapsed_ms"] = json!(start.elapsed().as_millis());
+    }
+    Ok(Json(result))
 }
 
 async fn create_acp_worker(
@@ -292,6 +331,24 @@ async fn probe_all_acp_workers(State(s): State<Arc<Service>>) -> Result<Json<Val
     })))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CodexContinuation {
+    expected_run_id: Option<String>,
+    continuation: String,
+}
+
+async fn reconnect_codex(
+    State(s): State<Arc<Service>>,
+    Path(task_id): Path<String>,
+    Body(body): Body<CodexContinuation>,
+) -> Result<Json<Value>> {
+    let run_id = s.store.reconnect_codex(
+        &task_id, body.expected_run_id.as_deref(), &body.continuation,
+    ).await?;
+    Ok(Json(json!({"ok": true, "task_id": task_id, "run_id": run_id})))
+}
+
 async fn reset_acp_session(
     State(s): State<Arc<Service>>,
     Path(task_id): Path<String>,
@@ -319,6 +376,7 @@ async fn sync_detected_acp_workers(State(s): State<Arc<Service>>) -> Result<Json
         "added": created,
         "items": items,
         "detected": detected,
+        "cli_profiles": s.store.cli_active_profiles().await?,
         "active_turns": active_turns,
         "probes": probes,
         "recent_sessions": recent_sessions,

@@ -1,6 +1,7 @@
 import { useLayoutEffect, useMemo, useRef, useState, type KeyboardEventHandler } from "react";
 import { useI18n } from "../i18n";
 import { catalogSearch } from "../lib/catalogSearch";
+import { wireLabel } from "../lib/modelWire";
 import { modelLabel } from "../lib/modelSelection";
 import type { V1Model, V1ModelService } from "../types/protocol";
 import { IconSearch, IconX } from "./Icons";
@@ -13,7 +14,8 @@ export function useModelFilter(models: V1Model[], services: ReadonlyMap<string, 
   const [scope, setScope] = useState<Scope | null>(null);
   const container = useRef<HTMLDivElement>(null);
   const filtered = Boolean(query.trim() || scope);
-  const key = (service: string, upstream: string, wire: string) => JSON.stringify([service, upstream, wire]);
+  const key = (service: string, upstream: string, wire: string) =>
+    JSON.stringify([service, wire === "gemini" ? upstream.replace(/^models\//, "") : upstream, wire]);
   // Use the live catalog. The last discovery can predate an edit or a removal.
   const registrations = useMemo(() => {
     const active = new Map<string, V1Model>();
@@ -41,7 +43,7 @@ export function useModelFilter(models: V1Model[], services: ReadonlyMap<string, 
     return scoped.filter((model) => matches(
       modelLabel(model, true, model.service_id ? services.get(model.service_id)?.name : undefined),
       model.spec.auth === "chatgpt" ? t("models.sourceChatgpt") : t("models.sourceApi"),
-      model.spec.wire === "chat_completions" ? "Chat Completions" : "Responses",
+      wireLabel(model.spec.wire),
     ));
   }, [models, services, query, filtered, scope, t]);
 

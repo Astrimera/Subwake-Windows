@@ -5,6 +5,7 @@ import type {
   DesktopHarnessSession,
   LocalProject,
   V1AcpWorker,
+  V1CliProfile,
   V1CachedCliProbe,
   V1CliActiveTurn,
   V1CliSessionOverview,
@@ -25,6 +26,7 @@ import { checkSelectedWorkers, currentCliChecks } from "../../lib/cliChecks";
 import { desktopBridge, hasDesktopBridge } from "../../lib/ipc";
 import { workApi } from "../../lib/responsibilities";
 import { CustomSelect } from "../CustomSelect";
+import { CliProfileEditor, supportsCliConfig } from "./CliProfileEditor";
 import {
   IconActivity,
   IconAlert,
@@ -223,6 +225,9 @@ function describeSessionState(t: I18nContextValue["t"], session: V1CliSessionOve
   if (session.run_state === "queued") {
     return { label: t("cli.queued"), tone: "accent" };
   }
+  if (session.reconnect_pending && session.run_state !== "failed") {
+    return { label: t("cli.reconnectPending"), tone: "accent" };
+  }
   if (session.run_state === "cancelled") {
     return { label: t("cli.stopped"), tone: "warn" };
   }
@@ -259,6 +264,7 @@ export function CliWorkersPanel({
 }: CliWorkersPanelProps) {
   const { t } = useI18n();
   const [workers, setWorkers] = useState<V1AcpWorker[]>([]);
+  const [profiles, setProfiles] = useState<Record<string, V1CliProfile>>({});
   const [preview, setPreview] = useState<{ id: string; justConnected?: boolean } | null>(null);
   const previewWorker = workers.find(w => w.id === preview?.id);
   const closePreview = useCallback(() => setPreview(null), []);
@@ -327,6 +333,7 @@ export function CliWorkersPanel({
       const nextActive = Array.isArray(res?.active_turns) ? res.active_turns : [];
       const nextRecent = Array.isArray(res?.recent_sessions) ? res.recent_sessions : [];
       setWorkers(nextWorkers);
+      setProfiles(res?.cli_profiles ?? {});
       setDetected(nextDetected);
       setServerActiveTurns(nextActive);
       setRecentSessions(nextRecent);
@@ -416,9 +423,10 @@ export function CliWorkersPanel({
   const filteredWorkers = useMemo(() => {
     if (!q) return workers;
     return workers.filter((w) =>
-      [w.name, w.kind, w.command, w.protocol, w.model || ""].join(" ").toLowerCase().includes(q)
+      [w.name, w.kind, w.command, w.protocol, profiles[w.id]?.service_name, profiles[w.id]?.model ?? w.model]
+        .join(" ").toLowerCase().includes(q)
     );
-  }, [workers, q]);
+  }, [workers, profiles, q]);
 
   const { filteredDetected, desktopApps } = useMemo(() => {
     const list = q
@@ -571,10 +579,16 @@ export function CliWorkersPanel({
 
 
   const handleResetSession = useCallback(
-    async (session: V1CliSessionOverview) => {
+    async (session: V1CliSessionOverview, retain = false) => {
       if (resettingSessionId) return;
       setResettingSessionId(session.task_id);
       try {
+        if (retain) {
+          await workApi.reconnectCodex(session.task_id, session.run_id, t("cli.continuePrompt"));
+          await loadAll();
+          onNotify?.(t("cli.reconnectDone"), "success");
+          return;
+        }
         await workApi.resetAcpSession(session.task_id);
         setRecentSessions((prev) => prev.filter((s) => s.task_id !== session.task_id));
         const worker = workers.find((w) => w.id === session.worker_id);
@@ -585,7 +599,7 @@ export function CliWorkersPanel({
         setResettingSessionId(null);
       }
     },
-    [onNotify, resettingSessionId, t, workers]
+    [loadAll, onNotify, resettingSessionId, t, workers]
   );
 
   const handleCancelActiveTurn = useCallback(
@@ -751,6 +765,7 @@ export function CliWorkersPanel({
   const needsModelClear = !supportsModel && !!form?.model.trim();
   const environment = useMemo(() => parseCliEnvironment(form?.envText ?? ""), [form?.envText]);
   const savedWorker = form?.id ? workers.find(w => w.id === form.id) : undefined;
+  const activeProfile = form?.id ? profiles[form.id] : undefined;
   const staleForm = !!form?.id && (!savedWorker || savedWorker.updated_at !== form.revision);
   const savedEnv = savedWorker?.env_json;
   const hasSavedEnv = Boolean(form?.id && savedEnv && savedEnv !== "{}");
@@ -1482,10 +1497,13 @@ export function CliWorkersPanel({
                       </div>
 
                       {supportsModel ? <label className="cy-field">
-                        <span className="cy-field-label">{t("cli.defaultModel")}</span>
+                        <span className="cy-field-label">
+                          {t("cli.defaultModel")}{activeProfile && ` · ${activeProfile.service_name || t("models.planActive")}`}
+                        </span>
                         <input
                           className="cy-input cy-mono"
-                          value={form.model}
+                          value={activeProfile?.model ?? form.model}
+                          readOnly={!!activeProfile}
                           placeholder={t("cli.modelHint")}
                           onChange={(e) =>
                             setForm((f) => (f ? { ...f, model: e.target.value } : f))
@@ -1663,7 +1681,7 @@ export function CliWorkersPanel({
                       {w.kind}
                     </span>
                     <span className="cy-tag">{protocolBadgeLabel(w.protocol, w.kind)}</span>
-                    {w.model ? <span className="cy-tag cy-mono">model: {w.model}</span> : null}
+                    {w.model && !profiles[w.id] ? <span className="cy-tag cy-mono">model: {w.model}</span> : null}
                     {probe?.ok && probe.version ? (
                       <span className="cy-tag cy-mono" data-tone="done" title={probe.version}>
                         {probe.version.length > 26 ? `${probe.version.slice(0, 25)}…` : probe.version}
@@ -1671,6 +1689,10 @@ export function CliWorkersPanel({
                     ) : null}
                     {w.protocol !== "acp" && w.read_only_supported ? <span className="cy-tag">{t("cli.supportsReadOnly")}</span> : null}
                   </div>
+
+                  {!desktop && supportsCliConfig(w) && (
+                    <CliProfileEditor worker={w} active={profiles[w.id]} running={Boolean(liveTurn)} onSaved={loadAll} />
+                  )}
 
                   {liveTurn ? (
                     <div className="cy-cli-probe-banner is-running">
@@ -1827,8 +1849,11 @@ export function CliWorkersPanel({
               const badge = describeSessionState(t, sess);
               const related = workers.find((w) => w.id === sess.worker_id);
               const desktop = isDesktopWorker(related) && !isHarnessApp(related);
+              const busy = sess.active || sess.run_state === "running" || sess.run_state === "queued";
+              const canReconnect = !busy && sess.task_id.startsWith("chat:") &&
+                related?.kind === "codex" && related.enabled && ["auto", "cli"].includes(related.protocol);
               return (
-                <div key={sess.task_id} className="cy-cli-session-row">
+                <div key={sess.task_id} className={cn("cy-cli-session-row", canReconnect && "cy-cli-reconnect-row")}>
                   <div className="cy-cli-session-main">
                     <div className="cy-cli-session-top">
                       <span className="cy-tag" data-tone={badge.tone}>
@@ -1850,7 +1875,9 @@ export function CliWorkersPanel({
                         {formatTimeAgo(t, sess.updated_at)}
                       </span>
                     </div>
-                    {sess.run_error ? (
+                    {sess.reconnect_pending && busy ? (
+                      <div className="cy-cli-session-preview">{t("cli.reconnectDone")}</div>
+                    ) : sess.run_error ? (
                       <div className="cy-cli-session-error" title={sess.run_error}>
                         <IconAlert size={12} />
                         <span>{sess.run_error}</span>
@@ -1870,7 +1897,16 @@ export function CliWorkersPanel({
                         <span>{t("cli.openConversation")}</span>
                       </button>
                     ) : null}
-                    {!sess.active ? (
+                    {canReconnect && (
+                      <button type="button" className="cy-btn cy-btn-sm"
+                        disabled={resettingSessionId === sess.task_id}
+                        onClick={() => void handleResetSession(sess, true)}
+                        title={t("cli.reconnectHint")}>
+                        <IconRefresh size={11} />
+                        <span>{t("cli.reconnect")}</span>
+                      </button>
+                    )}
+                    {!busy ? (
                       <button
                         type="button"
                         className="cy-btn cy-btn-sm"

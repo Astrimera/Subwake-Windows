@@ -134,7 +134,7 @@ async fn probe(State(s): State<Arc<Service>>, Path(id): Path<String>) -> Result<
     Ok(Json(json!({"ok":true,"model_id":id,"usage":outcome?.usage})))
 }
 
-async fn test_connection(s: &Service, selected: &provider::RegistryReply) -> Result<provider::Reply> {
+pub(super) async fn test_connection(s: &Service, selected: &provider::RegistryReply) -> Result<provider::Reply> {
     let history = [Item::User {
         text: "Reply with OK.".into(),
         files: vec![],

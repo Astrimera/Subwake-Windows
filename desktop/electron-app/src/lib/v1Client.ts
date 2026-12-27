@@ -54,6 +54,7 @@ import type {
   V1Run,
   V1ServiceDiscoverResponse,
   V1ServiceInput,
+  V1Wire,
   V1Skill,
   V1SkillImportResponse,
   V1Snapshot,
@@ -429,10 +430,10 @@ export const v1Api = {
     v1Call<V1ModelService>("PUT", `/model-services/${enc(serviceId)}`, input),
   deleteModelService: (serviceId: string) =>
     v1Call<{ ok: boolean }>("DELETE", `/model-services/${enc(serviceId)}`),
-  discoverServiceModels: (serviceId: string) =>
+  discoverServiceModels: (serviceId: string, wire?: V1Wire) =>
     v1Call<V1ServiceDiscoverResponse>(
       "GET",
-      `/model-services/${enc(serviceId)}/discover`,
+      `/model-services/${enc(serviceId)}/discover${wire ? "?wire=" + enc(wire) : ""}`,
       undefined,
       { timeout: 25000 }
     ),

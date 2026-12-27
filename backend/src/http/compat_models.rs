@@ -3,12 +3,12 @@ use crate::engine::Service;
 use crate::error::Result;
 use crate::provider::{
     capabilities::{OverrideInput, probe::ProbeInput},
-    registry::ModelInput,
+    registry::{ModelInput, Wire},
     services::ServiceInput,
 };
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     routing::{get, post, put},
 };
 use serde_json::{Value, json};
@@ -49,8 +49,20 @@ async fn update(
 async fn remove(State(s): State<Arc<Service>>, Path(id): Path<String>) -> Result<Json<Value>> {
     Ok(Json(s.store.remove_model_service(&id).await?))
 }
-async fn discover(State(s): State<Arc<Service>>, Path(id): Path<String>) -> Result<Json<Value>> {
-    Ok(Json(s.store.discover_models(&s.client, &id).await?))
+#[derive(serde::Deserialize)]
+struct DirectoryQuery {
+    wire: Option<Wire>,
+}
+async fn discover(
+    State(s): State<Arc<Service>>,
+    Path(id): Path<String>,
+    Query(query): Query<DirectoryQuery>,
+) -> Result<Json<Value>> {
+    let result = match query.wire {
+        Some(wire) => s.store.discover_models_for(&s.client, &id, wire).await?,
+        None => s.store.discover_models(&s.client, &id).await?,
+    };
+    Ok(Json(result))
 }
 async fn register(
     State(s): State<Arc<Service>>,

@@ -258,15 +258,15 @@ impl HistoryBudget {
             {
                 continue;
             }
-            // A Chat Completions assistant owns the entire adjacent batch.
+            // A Chat Completions or Gemini assistant owns the entire adjacent batch.
             // Its replay field lives only on the first call. Evicting just
             // that call would leave its siblings without the required field.
-            if item["reasoning_content"].is_string()
+            if (item["reasoning_content"].is_string() || item["_subwake_gemini"].is_object())
                 && matches!(item["type"].as_str(), Some("function_call" | "custom_tool_call"))
             {
                 for sibling in items[i + 1..].iter().take_while(|v| {
                     matches!(v["type"].as_str(), Some("function_call" | "custom_tool_call"))
-                        && !v["reasoning_content"].is_string()
+                        && !v["reasoning_content"].is_string() && !v["_subwake_gemini"].is_object()
                 }) {
                     if let Some(id) = sibling["call_id"].as_str() {
                         calls.insert(id.to_owned());

@@ -163,11 +163,13 @@ impl Store {
         let records: Vec<(String, String)> = sqlx::query_as(
             "SELECT json_extract(m.item,'$.type'), json_extract(m.item,'$.text')
              FROM messages m JOIN runs r ON r.id=m.run_id
-             WHERE m.chat_id=? AND r.task_id IS ? AND r.seq<? AND r.silent=0
+             WHERE m.chat_id=?1 AND r.task_id IS ?2 AND r.seq<?3 AND r.silent=0
                AND json_extract(m.item,'$.type') IN ('user','assistant')
                AND trim(COALESCE(json_extract(m.item,'$.text'),''))!=''
-               AND r.id IN (SELECT e.run_id FROM events e WHERE e.chat_id=? AND e.kind='model.completed'
-                 AND json_extract(e.data,'$.usage.acp_worker_id')=?)
+               AND r.id IN (SELECT e.run_id FROM events e WHERE e.chat_id=?4 AND e.kind='model.completed'
+                 AND json_extract(e.data,'$.usage.acp_worker_id')=?5)
+               AND COALESCE((SELECT service_id FROM cli_run_scopes WHERE run_id=r.id),'')
+                 =COALESCE((SELECT service_id FROM cli_provider_profiles WHERE worker_id=?5 AND active=1),'')
              ORDER BY m.seq DESC LIMIT 32"
         )
         .bind(&run.chat_id)

@@ -366,19 +366,21 @@ function DelegatedApprovalDisclosure({
 
 const MessageReceiptRow = React.memo(function MessageReceiptRow({
   inputState: receipt,
+  codex,
   status,
   isNew,
 }: {
   inputState: "pending" | "applied" | "closed";
+  codex: boolean;
   status: CoordinatorMessage["status"];
   isNew: boolean;
 }) {
   const { t } = useI18n();
   const inputState = status === "failed" || status === "error" ? "closed" : receipt;
   const sending = status === "queued" || status === "dispatching" || status === "uncertain";
-  const label = inputState === "applied" ? t("v1.inputApplied")
+  const label = inputState === "applied" ? (codex ? t("cli.delivered") : t("v1.inputApplied"))
     : inputState === "closed" ? t("v1.inputClosed")
-    : sending ? t("chat.pendingStatus") : t("v1.inputAccepted");
+    : sending ? t("chat.pendingStatus") : codex ? t("cli.inputQueued") : t("v1.inputAccepted");
   const [entering, setEntering] = useState(isNew);
 
   useEffect(() => {
@@ -802,12 +804,20 @@ export function ChatWorkspace({
     return matched || null;
   }, [activeRun?.id, activeRun?.task_id, isDraftingNew, liveCliTurns, selectedSessionId, session?.id]);
 
-  const handleResetBoundCliSession = useCallback(async () => {
+  const canReconnectCodex = boundCliWorker?.kind === "codex" && boundCliWorker.enabled &&
+    ["auto", "cli"].includes(boundCliWorker.protocol) && !activeRun?.task_id && !activeCliTurn && !isV1Active;
+  const handleResetBoundCliSession = useCallback(async (retain = false) => {
     const chatId = session?.id || selectedSessionId;
     if (!chatId || resettingCliSession) return;
     const targetTaskId = activeRun?.task_id || `chat:${chatId}`;
     setResettingCliSession(true);
     try {
+      if (retain) {
+        await workApi.reconnectCodex(targetTaskId, activeRun?.id ?? null, t("cli.continuePrompt"));
+        setLocalError("");
+        onToast?.(t("cli.reconnectDone"), "done");
+        return;
+      }
       await workApi.resetAcpSession(targetTaskId);
       onToast?.(t(isDesktopWorker(boundCliWorker) && !isHarnessApp(boundCliWorker) ? "cli.peerReleased" : "cli.resetDone"), "done");
     } catch (err) {
@@ -815,7 +825,7 @@ export function ChatWorkspace({
     } finally {
       setResettingCliSession(false);
     }
-  }, [activeRun?.task_id, boundCliWorker, onToast, resettingCliSession, selectedSessionId, session?.id, t]);
+  }, [activeRun?.id, activeRun?.task_id, boundCliWorker, onToast, resettingCliSession, selectedSessionId, session?.id, t]);
 
   const replyActivity = useMemo(() => {
     if (isDraftingNew || isV1Terminal || waitingForReports) return null;
@@ -2169,22 +2179,33 @@ export function ChatWorkspace({
             </div>
           ) : null}
           {session && sessionError ? (
-            <div className="cy-alert cy-alert-warn" role="status">
+            <div className={cn("cy-alert cy-alert-warn", canReconnectCodex && "cy-cli-reconnect-alert")} role="status">
               <div className="cy-alert-content">
                 <IconAlert size={15} />
                 <span>{formatRunError(t, sessionError)}</span>
               </div>
               {boundCliWorker ? (
-                <button
-                  type="button"
-                  className="cy-btn cy-btn-sm"
-                  disabled={resettingCliSession}
-                  onClick={() => void handleResetBoundCliSession()}
-                  title={t(isDesktopWorker(boundCliWorker) && !isHarnessApp(boundCliWorker) ? "cli.releaseHelp" : "cli.resetHint")}
-                >
-                  <IconRefresh size={12} className={cn(resettingCliSession && "cy-spin")} />
-                  <span>{t(isDesktopWorker(boundCliWorker) && !isHarnessApp(boundCliWorker) ? "cli.releasePeer" : "cli.resetSession")}</span>
-                </button>
+                <div className="cy-cli-reset-actions">
+                  {canReconnectCodex && (
+                    <button type="button" className="cy-btn cy-btn-sm cy-btn-primary"
+                      disabled={resettingCliSession}
+                      onClick={() => void handleResetBoundCliSession(true)}
+                      title={t("cli.reconnectHint")}>
+                      <IconRefresh size={12} />
+                      <span>{t("cli.reconnect")}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="cy-btn cy-btn-sm"
+                    disabled={resettingCliSession}
+                    onClick={() => void handleResetBoundCliSession()}
+                    title={t(isDesktopWorker(boundCliWorker) && !isHarnessApp(boundCliWorker) ? "cli.releaseHelp" : "cli.resetHint")}
+                  >
+                    <IconRefresh size={12} className={cn(resettingCliSession && "cy-spin")} />
+                    <span>{t(isDesktopWorker(boundCliWorker) && !isHarnessApp(boundCliWorker) ? "cli.releasePeer" : "cli.resetSession")}</span>
+                  </button>
+                </div>
               ) : onRetryModel && activeRun?.state === "failed" && activeRun.chat_id === session.id ? (
                 <ModelRetryButton
                   key={`${activeRun.id}:${activeRun.updated_at}:${historyRevision}`}
@@ -2437,6 +2458,7 @@ export function ChatWorkspace({
                       {block.message.role === "user" && block.message.input_state ? (
                         <MessageReceiptRow
                           inputState={block.message.input_state}
+                          codex={boundCliWorker?.kind === "codex"}
                           status={block.message.status}
                           isNew={enterAnim === "send"}
                         />

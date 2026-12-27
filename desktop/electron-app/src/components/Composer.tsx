@@ -1021,17 +1021,24 @@ function DraftComposer({
   const supervisorId = globalPermissions?.supervisor_model_id;
   const permissionLabel = t(globalPermissions ? "v1.permGlobal" : "chat.permissionsLabel");
 
-  const [cliWorkers, setCliWorkers] = useState<V1AcpWorker[]>([]);
+  const [cliWorkers, setCliWorkers] = useState<(V1AcpWorker & { providerName?: string })[]>([]);
+  const cliRequest = useRef(0);
   const [desktopTargets, setDesktopTargets] = useState<Map<string, string>>(new Map());
   const [peerOwners, setPeerOwners] = useState<Map<string, string>>(new Map());
   const [detectedCliCount, setDetectedCliCount] = useState(0);
   const historyCli = mode === "history" && Boolean(v1ChatSettings?.acp_worker_id);
   const loadCliWorkers = useCallback(() => {
     if ((!isV1PermMode && !historyCli) || !hasDesktopBridge()) return;
+    const request = ++cliRequest.current;
     void workApi
       .acpWorkers()
       .then((res) => {
-        setCliWorkers((res?.items || []).filter((w) => w.enabled));
+        if (request !== cliRequest.current) return;
+        // The picker shows the active defaults without rewriting the launcher's own model.
+        setCliWorkers((res?.items || []).filter((w) => w.enabled).map((w) => {
+          const profile = res.cli_profiles?.[w.id];
+          return profile ? { ...w, model: profile.model, providerName: profile.service_name || profile.service_id } : w;
+        }));
         setDesktopTargets(new Map((res?.detected || []).flatMap((d) =>
           desktopPeers(d).map((w) => [w.command, w.title || d.name] as const)
         )));
@@ -1045,7 +1052,12 @@ function DraftComposer({
 
   useEffect(() => {
     loadCliWorkers();
-  }, [loadCliWorkers, v1ChatSettings?.acp_worker_id]);
+    if ((!isV1PermMode && !historyCli) || !hasDesktopBridge()) return;
+    const off = desktopBridge.onV1Event(event => {
+      if (event.kind === "acp_workers.changed") loadCliWorkers();
+    });
+    return () => { cliRequest.current++; off(); };
+  }, [loadCliWorkers, v1ChatSettings?.acp_worker_id, isV1PermMode, historyCli]);
 
   useEffect(() => {
     if (openMenu === "harness" && !isTopCoordinator) {
@@ -1672,6 +1684,7 @@ function DraftComposer({
                     ? t("cli.peerInUse") : "";
               const protoTag = (worker.protocol || "cli").toUpperCase();
               const descParts = [worker.kind, protoTag];
+              if (worker.providerName) descParts.push(worker.providerName);
               if (worker.model) descParts.push(worker.model);
               return (
                 <button
@@ -1703,6 +1716,9 @@ function DraftComposer({
                       <span>{worker.name}</span>
                     </span>
                     {blocked && <span className="cy-popover-item-desc">{blocked}</span>}
+                    {!blocked && worker.providerName && (
+                      <span className="cy-popover-item-desc cy-truncate">{worker.providerName} · {worker.model}</span>
+                    )}
                   </div>
                   {isSelected ? (
                     <IconCheck size={13} className="cy-popover-check" />

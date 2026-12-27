@@ -1,3 +1,6 @@
+mod anthropic;
+mod gemini;
+mod native_request;
 pub mod capabilities;
 mod chat;
 pub(crate) mod connection_probe;
@@ -444,6 +447,11 @@ pub(crate) fn chat_reasoning<'a>(items: &'a [Value], binding: &str) -> Option<&'
         .find_map(|item| item["reasoning_content"].as_str())
 }
 
+/// Only replay opaque native parts for the exact model/credential binding.
+pub(crate) fn gemini_replay<'a>(items: &'a [Value], binding: &str) -> Option<&'a Value> {
+    items.iter().find(|item| item["wire"] == "gemini" && item["binding"] == binding)
+}
+
 /// Stream a pre-assembled wire JSON request (used by Codex native mode so its
 /// exact `ResponsesApiRequest` payload reuses Subwake's WebSocket, HTTP SSE,
 /// ChatGPT plan authorization, token refresh and bounded retries).
@@ -784,6 +792,9 @@ where
         None
     };
     multimodal::resolve(client, store, selected, prompt.turn_id, &mut request, compact).await?;
+    if matches!(wire, Wire::Anthropic | Wire::Gemini) {
+        request = native_request::convert(wire, &binding, request)?;
+    }
     let use_ws = !compact
         && (!is_chatgpt || prompt.cache_key.is_some_and(|key| !key.is_empty()))
         && responses_ws::should_use(selected, &endpoint);
@@ -1005,8 +1016,8 @@ where
                 call = call
                     .bearer_auth(&access.access_token)
                     .header(reqwest::header::ACCEPT, "text/event-stream");
-            } else if let Some(key) = &selected.secret {
-                call = call.bearer_auth(key);
+            } else {
+                call = wire.authenticate(call, selected.secret.as_deref());
             }
 
             let started = std::time::Instant::now();
@@ -1217,10 +1228,15 @@ where
                             tracing::info!("gateway rejected hosted clock, continuing with local Persistent tools");
                             continue;
                         }
-                        let error_msg = detail.message
-                            .unwrap_or_else(|| {
+                        // Native gateways sometimes echo the authentication header in
+                        // validation errors. Only expose a status and a local diagnostic.
+                        let error_msg = if matches!(wire, Wire::Anthropic | Wire::Gemini) {
+                            native_request::http_error(wire, status)
+                        } else {
+                            detail.message.unwrap_or_else(|| {
                                 format!("model service returned HTTP {}", status.as_u16())
-                            });
+                            })
+                        };
                         let mut error = Fault::upstream(error_msg);
                         if matches!(status, StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY)
                             && parse_retry_after_ms(&headers).is_none()
@@ -1334,6 +1350,8 @@ where
         let mut frames = Box::pin(stream::frames(response));
         let mut responses = responses::ResponseEvents::default();
         let mut chat = chat::ChatEvents::default();
+        let mut claude = anthropic::Events::default();
+        let mut gemini = gemini::Events::default();
         let mut done = false;
         let mut pending = String::new();
         let mut pending_reasoning = String::new();
@@ -1403,6 +1421,8 @@ where
                     }
                     Wire::Responses => responses.push_event(value)?,
                     Wire::ChatCompletions => chat.push(value)?,
+                    Wire::Anthropic => claude.push(value)?,
+                    Wire::Gemini => gemini.push(value)?,
                 },
             };
             match event {
@@ -1449,7 +1469,7 @@ where
                     }
                 }
             }
-            if wire == Wire::Responses && responses.done() {
+            if responses.done() || claude.done() || gemini.done() {
                 break;
             }
         }
@@ -1467,6 +1487,8 @@ where
         match wire {
             Wire::Responses => responses.result(binding)?,
             Wire::ChatCompletions => chat.result(done, binding)?,
+            Wire::Anthropic => claude.result(binding)?,
+            Wire::Gemini => gemini.result(binding)?,
         }
     } else {
         let body = tokio::time::timeout(MODEL_IDLE_TIMEOUT, stream::json_response(response))
@@ -1479,6 +1501,8 @@ where
         match wire {
             Wire::Responses => responses::json_result(&body, binding)?,
             Wire::ChatCompletions => chat::json_result(&body, binding)?,
+            Wire::Anthropic => anthropic::json_result(&body, binding)?,
+            Wire::Gemini => gemini::json_result(&body, binding)?,
         }
     };
     if is_chatgpt {

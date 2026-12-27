@@ -62,6 +62,8 @@ impl Encoded {
         let explicit_previous = object.contains_key("previous_response_id");
         let history = if object.contains_key("input") {
             "input"
+        } else if object.contains_key("contents") {
+            "contents"
         } else {
             "messages"
         };
@@ -99,7 +101,7 @@ impl Encoded {
                     check_size(body.len())?;
                     if index {
                         match key.as_str() {
-                            "instructions" => {
+                            "instructions" | "systemInstruction" | "system" => {
                                 prefix.instructions = Some(Sha256::digest(&body[at..]).into())
                             }
                             "tools" => prefix.tools = Some(Sha256::digest(&body[at..]).into()),
@@ -195,6 +197,22 @@ mod tests {
         }
         assert!(check_size(MAX_BODY_BYTES).is_ok());
         assert!(check_size(MAX_BODY_BYTES + 1).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn native_prefix_includes_each_turn_and_system_content() -> Result<()> {
+        for (system, history) in [("system", "messages"), ("systemInstruction", "contents")] {
+            let request = json!({(system): "first", (history): [{"role": "user"}]});
+            let first = Encoded::new(request.clone(), true)?;
+            assert!(first.prefix.instructions.is_some());
+            assert_eq!(first.prefix.items.len(), 1);
+            let mut next = request;
+            next[history].as_array_mut().unwrap().push(json!({"role":"model"}));
+            assert!(Encoded::new(next.clone(), true)?.prefix.extension_of(&first.prefix));
+            next[system] = json!("second");
+            assert!(!Encoded::new(next, true)?.prefix.extension_of(&first.prefix));
+        }
         Ok(())
     }
 

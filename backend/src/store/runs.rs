@@ -339,6 +339,10 @@ impl Store {
     }
 
     pub async fn begin_model(&self, run: &Run) -> Result<bool> {
+        self.begin_model_for_worker(run, None).await
+    }
+
+    pub(crate) async fn begin_model_for_worker(&self, run: &Run, worker: Option<&str>) -> Result<bool> {
         let mut tx = self.write().await?;
         let current = require_run(&mut tx, &run.id).await?;
         if current.state != "running" || current.cancel_requested {
@@ -350,13 +354,19 @@ impl Store {
         {
             return Ok(false);
         }
-        run_event(
-            &mut tx,
-            run,
-            "model.started",
-            json!({"step":run.steps+1,"model_id":run.model_id,"effort":run.effort}),
-        )
-        .await?;
+        let mut data = json!({"step":run.steps+1,"model_id":run.model_id,"effort":run.effort});
+        if let Some(id) = worker {
+            data["acp_worker_id"] = json!(id);
+            if let Some(service) = sqlx::query_scalar::<_, String>(
+                "SELECT service_id FROM cli_provider_profiles WHERE worker_id=? AND active=1"
+            ).bind(id).fetch_optional(&mut *tx).await? {
+                // Event pruning must not make a managed run look like a legacy login.
+                sqlx::query("INSERT OR IGNORE INTO cli_run_scopes(run_id,service_id) VALUES(?,?)")
+                    .bind(&run.id).bind(&service).execute(&mut *tx).await?;
+                data["acp_service_id"] = json!(service);
+            }
+        }
+        run_event(&mut tx, run, "model.started", data).await?;
         self.commit(tx).await?;
         Ok(true)
     }

@@ -55,6 +55,10 @@ impl Pipe {
                 cmd.env(key, value);
             }
         }
+        Self::from_command(cmd)
+    }
+
+    pub(super) fn from_command(mut cmd: tokio::process::Command) -> Result<Self> {
         let (mut child, tree) = process::spawn(&mut cmd)
             .map_err(|_| Fault::conflict("无法启动桌面后端，请检查应用是否已安装或更新。"))?;
         let stdin = child.stdin.take().ok_or_else(unsupported)?;

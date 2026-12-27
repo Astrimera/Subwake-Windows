@@ -1,5 +1,6 @@
 use super::{
-    registry::{Model, ModelInput},
+    model_config::gemini_route,
+    registry::{Model, ModelInput, Wire},
     secret, stream,
 };
 use crate::error::{Fault, Result};
@@ -36,6 +37,9 @@ pub struct ServiceInput {
 
 fn base_url(value: &str, allow_insecure_http: bool) -> Result<Url> {
     let mut url = Url::parse(value).map_err(|_| Fault::invalid("invalid model service URL"))?;
+    if url.query() == Some("alt=sse") && gemini_route(url.path().trim_end_matches('/')).is_some() {
+        url.set_query(None);
+    }
     if !matches!(url.scheme(), "http" | "https")
         || url.host().is_none()
         || !url.username().is_empty()
@@ -51,9 +55,10 @@ fn base_url(value: &str, allow_insecure_http: bool) -> Result<Url> {
         return Err(Fault::invalid("confirm unencrypted HTTP for this model service or use HTTPS"));
     }
     let raw = url.path().trim_end_matches('/');
-    let base = ["/responses", "/chat/completions", "/models"]
+    let base = ["/responses", "/chat/completions", "/models", "/messages"]
         .iter()
         .find_map(|suffix| raw.strip_suffix(suffix))
+        .or_else(|| gemini_route(raw).map(|(base, _)| base))
         .unwrap_or(raw)
         .to_owned();
     url.set_path(&base);
@@ -157,6 +162,17 @@ impl Store {
                 "remove linked model entries before removing the service",
             ));
         }
+        if sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM cli_provider_profiles WHERE service_id=?)",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?
+        {
+            return Err(Fault::conflict(
+                "switch or remove linked CLI provider profiles before removing the service",
+            ));
+        }
         if sqlx::query("DELETE FROM model_services WHERE id=?")
             .bind(id)
             .execute(&mut *tx)
@@ -181,7 +197,7 @@ impl Store {
         self.save_model(None, request).await
     }
 
-    pub async fn discover_models(&self, client: &Client, service_id: &str) -> Result<Value> {
+    pub(crate) async fn model_service_credentials(&self, service_id: &str) -> Result<(Url, Option<String>)> {
         let (base, env, stored, approved): (String, Option<String>, Option<Vec<u8>>, bool) =
             sqlx::query_as("SELECT url,api_key_env,secret,approved_url IS url
                 FROM model_services LEFT JOIN model_service_http_consents ON service_id=id WHERE id=?")
@@ -189,58 +205,112 @@ impl Store {
                 .fetch_optional(&self.pool)
                 .await?
                 .ok_or_else(|| Fault::missing("model service"))?;
-        let mut url = base_url(&base, approved)?;
-        let path = format!("{}/models", url.path().trim_end_matches('/'));
-        url.set_path(&path);
-        let mut call = crate::extensions::http_endpoint::client(client, &url)?.get(url).timeout(Duration::from_secs(20));
-        if let Some(key) = environment_or_secret(env.as_deref(), stored)? {
-            call = call.bearer_auth(key)
+        let url = base_url(&base, approved)?;
+        Ok((url, environment_or_secret(env.as_deref(), stored)?))
+    }
+
+    pub async fn discover_models(&self, client: &Client, service_id: &str) -> Result<Value> {
+        self.discover_models_for(client, service_id, Wire::ChatCompletions).await
+    }
+
+    pub async fn discover_models_for(
+        &self,
+        client: &Client,
+        service_id: &str,
+        wire: Wire,
+    ) -> Result<Value> {
+        let (mut url, key) = self.model_service_credentials(service_id).await?;
+        // An explicit Responses directory request also powers managed Codex
+        // profiles, where a bare origin means the standard /v1 base.
+        if wire == Wire::Responses && url.path() == "/" {
+            url.set_path("/v1/models");
+        } else {
+            let path = format!("{}/models", wire.versioned_base(url.path()));
+            url.set_path(&path);
         }
-        let response = call
-            .send()
-            .await
-            .map_err(|_| Fault::upstream("model directory endpoint is unreachable"))?;
-        if !response.status().is_success() {
-            return Err(Fault::upstream(format!(
-                "model directory returned HTTP {}",
-                response.status().as_u16()
-            )));
-        }
-        let body = stream::json_response(response).await?;
-        let Some(available) = body["data"].as_array() else {
-            return Err(Fault::upstream("model directory omitted its data array"));
-        };
+        let client = crate::extensions::http_endpoint::client(client, &url)?;
         let entries = self.models().await?;
         let mut seen = BTreeSet::new();
+        let mut cursors = BTreeSet::new();
         let mut results = vec![];
-        for item in available {
-            let Some(model) = item["id"]
-                .as_str()
-                .filter(|value| nonempty(value, 256, "model id").is_ok())
-            else {
-                continue;
-            };
-            if !seen.insert(model) {
-                continue;
+        let mut truncated = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        'pages: loop {
+            let remaining = deadline.checked_duration_since(tokio::time::Instant::now())
+                .ok_or_else(|| Fault::upstream("model directory request timed out"))?;
+            let call = wire.authenticate(client.get(url.clone()), key.as_deref());
+            let response = call.timeout(remaining).send().await
+                .map_err(|_| Fault::upstream("model directory endpoint is unreachable"))?;
+            if !response.status().is_success() {
+                return Err(Fault::upstream(format!(
+                    "model directory returned HTTP {}",
+                    response.status().as_u16()
+                )));
             }
-            let registered: Vec<_> = entries
-                .iter()
-                .filter(|entry| {
-                    entry.service_id.as_deref() == Some(service_id) && entry.spec.model == model
-                })
-                .map(|entry| entry.id.as_str())
-                .collect();
-            results.push(json!({
-                "id": model,
-                "registered_model_ids": registered,
-                "efforts": discovered_efforts(item),
-            }));
-            if results.len() == 2000 {
+            let body = stream::json_response(response).await?;
+            let field = if wire == Wire::Gemini { "models" } else { "data" };
+            let available = body[field].as_array().ok_or_else(||
+                Fault::upstream(format!("model directory omitted its {field} array")))?;
+            for item in available {
+                let Some(model) = directory_id(wire, item) else { continue };
+                if !seen.insert(model.to_owned()) {
+                    continue;
+                }
+                if results.len() == 2000 {
+                    truncated = true;
+                    break 'pages;
+                }
+                let registered: Vec<_> = entries
+                    .iter()
+                    .filter(|entry| {
+                        let id = entry.spec.model.as_str();
+                        entry.service_id.as_deref() == Some(service_id)
+                            && (entry.spec.wire == wire || matches!((wire, entry.spec.wire),
+                                (Wire::Responses | Wire::ChatCompletions, Wire::Responses | Wire::ChatCompletions)))
+                            && (id == model || (wire == Wire::Gemini && id.strip_prefix("models/") == Some(model)))
+                    })
+                    .map(|entry| entry.id.as_str())
+                    .collect();
+                results.push(json!({
+                    "id": model,
+                    "registered_model_ids": registered,
+                    "efforts": discovered_efforts(item),
+                }));
+            }
+            // Keep credentials on the originally approved origin and path. Never
+            // follow an upstream-provided URL for pagination.
+            let (name, value) = match wire {
+                Wire::Gemini => ("pageToken", body["nextPageToken"].as_str()),
+                Wire::Anthropic if body["has_more"] == true => ("after_id", body["last_id"].as_str()),
+                _ => break,
+            };
+            let Some(value) = value.filter(|s| !s.is_empty()) else { break };
+            if results.len() == 2000 || cursors.len() >= 19 || value.len() > 4096
+                || !cursors.insert(value.to_owned())
+            {
+                truncated = true;
                 break;
             }
+            url.set_query(None);
+            url.query_pairs_mut().append_pair(name, value);
         }
-        Ok(json!({"service_id":service_id,"models":results,"truncated":available.len()>2000}))
+        Ok(json!({"service_id":service_id,"models":results,"truncated":truncated}))
     }
+}
+
+fn directory_id(wire: Wire, item: &Value) -> Option<&str> {
+    let id = if wire == Wire::Gemini {
+        if let Some(methods) = item["supportedGenerationMethods"].as_array()
+            && !methods.iter().any(|method| method == "generateContent")
+        {
+            return None;
+        }
+        let name = item["name"].as_str()?;
+        name.strip_prefix("models/").unwrap_or(name)
+    } else {
+        item["id"].as_str()?
+    };
+    nonempty(id, 256, "model id").ok().map(|_| id)
 }
 
 // Directory metadata is optional. Keep unknown distinct from an explicit empty list.
@@ -346,6 +416,117 @@ mod discovery_tests {
         let mut changed = model.spec;
         changed.url.push_str("/elsewhere");
         assert!(changed.endpoint().is_err());
+        server.abort();
+        Ok(())
+    }
+
+    #[test]
+    fn service_bases_accept_native_full_endpoints_without_storing_model_or_query() {
+        for (input, expected) in [
+            ("/v1/messages/", "/v1"),
+            ("/gateway/v1beta/models/sample:generateContent", "/gateway/v1beta"),
+            ("/proxy/v1beta/models/sample:streamGenerateContent?alt=sse", "/proxy/v1beta"),
+        ] {
+            let raw = format!("https://fixture.invalid{input}");
+            assert_eq!(base_url(&raw, false).unwrap().as_str(), format!("https://fixture.invalid{expected}"));
+        }
+        assert!(base_url("https://fixture.invalid/v1beta/models/sample:generateContent?key=test", false).is_err());
+    }
+
+    #[tokio::test]
+    async fn explicit_responses_on_a_bare_origin_matches_codex_without_changing_default() -> anyhow::Result<()> {
+        use axum::{Json, Router, routing::get};
+        let app = Router::new()
+            .route("/models", get(|| async { Json(json!({"data":[{"id":"legacy"}]})) }))
+            .route("/v1/models", get(|| async { Json(json!({"data":[{"id":"codex"}]})) }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}", listener.local_addr()?);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dunce::canonicalize(dir.path())?).await?;
+        let service = store.save_model_service(None, serde_json::from_value(json!({
+            "name":"Fixture","url":url
+        }))?, false).await?;
+        let client = Client::new();
+        let legacy = store.discover_models(&client, &service.id).await?;
+        let codex = store.discover_models_for(&client, &service.id, Wire::Responses).await?;
+        assert_eq!(legacy["models"][0]["id"], "legacy");
+        assert_eq!(codex["models"][0]["id"], "codex");
+        server.abort();
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_directory_pagination_credentials_linking_and_removal() -> anyhow::Result<()> {
+        use axum::{Json, Router, extract::Query, http::HeaderMap, routing::get};
+        use std::collections::HashMap;
+        type Params = HashMap<String, String>;
+
+        let app = Router::new()
+            .route("/proxy/v1/models", get(|headers: HeaderMap, Query(params): Query<Params>| async move {
+                assert_eq!(headers["anthropic-version"], "2023-06-01");
+                assert!(!headers.contains_key("authorization") && !headers.contains_key("x-goog-api-key"));
+                #[cfg(windows)]
+                assert_eq!(headers["x-api-key"], "dummy-test-key");
+                if params.get("after_id").is_some_and(|id| id == "claude-a") {
+                    Json(json!({"data":[{"id":"claude-b"}],"has_more":false}))
+                } else {
+                    assert!(params.is_empty());
+                    Json(json!({"data":[{"id":"claude-a"}],"has_more":true,"last_id":"claude-a"}))
+                }
+            }))
+            .route("/proxy/v1beta/models", get(|headers: HeaderMap, Query(params): Query<Params>| async move {
+                assert!(!headers.contains_key("authorization") && !headers.contains_key("x-api-key"));
+                #[cfg(windows)]
+                assert_eq!(headers["x-goog-api-key"], "dummy-test-key");
+                if params.get("pageToken").is_some_and(|token| token == "a&b=c") {
+                    assert_eq!(params.len(), 1);
+                    Json(json!({"models":[{"name":"models/gemini-a"},{"name":"models/gemini-b"}]}))
+                } else {
+                    assert!(params.is_empty());
+                    Json(json!({"models":[
+                        {"name":"models/embedding","supportedGenerationMethods":["embedContent"]},
+                        {"name":"models/gemini-a","supportedGenerationMethods":["generateContent"]}
+                    ],"nextPageToken":"a&b=c"}))
+                }
+            }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/proxy", listener.local_addr()?);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let dir = tempfile::tempdir()?;
+        let store = Store::open(dunce::canonicalize(dir.path())?).await?;
+        let client = Client::new();
+        let key = cfg!(windows).then_some("dummy-test-key");
+        let service = store.save_model_service(None, serde_json::from_value(json!({
+            "name":"Fixture","url":url,"api_key":key
+        }))?, false).await?;
+        for (wire, family) in [(Wire::Anthropic, "claude"), (Wire::Gemini, "gemini")] {
+            let first = format!("{family}-a");
+            let model = store.link_model(&service.id, serde_json::from_value(json!({
+                "spec":{"model":first,"name":first,"wire":wire}
+            }))?).await?;
+            let (saved, credential) = store.model_credentials(&model.id).await?;
+            assert_eq!(saved.spec.wire, wire);
+            assert_eq!(credential.as_deref(), key);
+            let result = store.discover_models_for(&client, &service.id, wire).await?;
+            assert!(!result.to_string().contains("dummy-test-key"));
+            assert_eq!(result["models"].as_array().unwrap().len(), 2);
+            assert_eq!(result["models"][0]["id"], first);
+            assert_eq!(result["models"][0]["registered_model_ids"], json!([model.id]));
+            assert_eq!(result["models"][1]["id"], format!("{family}-b"));
+            assert_eq!(result["truncated"], false);
+            store.remove_model(&model.id).await?;
+        }
+        sqlx::query("INSERT INTO acp_workers(id,name,kind,command,protocol,updated_at)
+                     VALUES('fixture','Fixture','codex','codex','cli',1)")
+            .execute(&store.pool).await?;
+        sqlx::query("INSERT INTO cli_provider_profiles(worker_id,service_id,profile)
+                     VALUES('fixture',?,'{}')")
+            .bind(&service.id).execute(&store.pool).await?;
+        let conflict = store.remove_model_service(&service.id).await.unwrap_err();
+        assert!(conflict.message.contains("CLI provider"));
+        sqlx::query("DELETE FROM acp_workers WHERE id='fixture'").execute(&store.pool).await?;
+        store.remove_model_service(&service.id).await?;
         server.abort();
         Ok(())
     }

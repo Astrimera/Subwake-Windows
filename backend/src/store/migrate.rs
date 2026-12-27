@@ -330,6 +330,37 @@ pub(super) async fn upgrade(db: &mut SqliteConnection, root: &std::path::Path) -
             external_id TEXT NOT NULL, cwd TEXT NOT NULL
          )",
     ).execute(&mut *db).await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS cli_reconnects (
+            task_id TEXT PRIMARY KEY REFERENCES acp_sessions(task_id) ON DELETE CASCADE,
+            failed_seq INTEGER NOT NULL
+         )",
+    ).execute(&mut *db).await?;
+    sqlx::raw_sql(
+        "CREATE TABLE IF NOT EXISTS cli_provider_profiles (
+          worker_id TEXT NOT NULL REFERENCES acp_workers(id) ON DELETE CASCADE,
+          service_id TEXT NOT NULL REFERENCES model_services(id) ON DELETE RESTRICT,
+          profile TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY(worker_id,service_id)
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS cli_one_provider
+            ON cli_provider_profiles(worker_id) WHERE active=1;
+        CREATE TABLE IF NOT EXISTS cli_run_scopes (
+          run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+          service_id TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS cli_parked_picks (
+          chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+          worker_id TEXT NOT NULL REFERENCES acp_workers(id) ON DELETE CASCADE,
+          scope TEXT NOT NULL, model TEXT, effort TEXT,
+          PRIMARY KEY(chat_id,worker_id,scope)
+        );
+        CREATE TABLE IF NOT EXISTS cli_parked_threads (
+          task_id TEXT NOT NULL REFERENCES acp_sessions(task_id) ON DELETE CASCADE,
+          scope TEXT NOT NULL, sid TEXT NOT NULL, checkpoint TEXT, failed_seq INTEGER,
+          origin_id TEXT, cwd TEXT, PRIMARY KEY(task_id,scope)
+        );",
+    ).execute(&mut *db).await?;
     crate::acp::library::ensure_chat_workspaces(db).await?;
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS mcp_task_receipts (

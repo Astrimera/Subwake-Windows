@@ -5,6 +5,8 @@ import type {
   V1Chat,
   V1AcpWorker,
   V1AcpWorkersResponse,
+  V1CliConfig,
+  V1CliProfile,
   V1AgentNotice,
   V1CachedCliProbe,
   V1DetectedCliAgent,
@@ -353,6 +355,14 @@ export const workApi = {
     v1Call<V1WakeupAudit>("GET", `/wakeups?limit=${encodeURIComponent(String(limit))}`, undefined, { signal }),
   acpWorkers: () =>
     v1Call<V1AcpWorkersResponse>("GET", "/acp-workers"),
+  cliConfig: (workerId: string) =>
+    v1Call<V1CliConfig>("GET", `/acp-workers/${encodeURIComponent(workerId)}/config`),
+  configureCli: (workerId: string, input: {
+    action: "preview" | "parse" | "test" | "apply" | "restore" | "remove";
+    expected_updated_at: number;
+    profile?: V1CliProfile;
+    content?: string;
+  }) => v1Call<V1CliConfig>("POST", `/acp-workers/${encodeURIComponent(workerId)}/config`, input, { timeout: 35000 }),
   desktopStatus: (signal?: AbortSignal) =>
     v1Call<Pick<V1AcpWorkersResponse, "items" | "detected">>("GET", "/acp-workers/desktop-status", undefined, { signal, timeout: 8000 }),
   cliSessions: (workerId: string, signal?: AbortSignal) =>
@@ -441,6 +451,12 @@ export const workApi = {
       "/acp-workers/probe-all",
       {},
       { timeout: 45_000 }
+    ),
+  reconnectCodex: (taskId: string, expectedRunId: string | null, continuation: string) =>
+    v1Call<{ ok: boolean; run_id: string; task_id: string }>(
+      "POST",
+      `/acp-workers/sessions/${encodeURIComponent(taskId)}`,
+      { expected_run_id: expectedRunId, continuation }
     ),
   resetAcpSession: (taskId: string) =>
     v1Call<{ ok: boolean; deleted: boolean; task_id: string }>(

@@ -2,7 +2,7 @@
 //! never a pathname, process argument, endpoint or authentication secret.
 mod antigravity;
 mod claude;
-mod codex;
+pub(crate) mod codex;
 mod transport;
 
 use crate::acp::CliTurnOptions;

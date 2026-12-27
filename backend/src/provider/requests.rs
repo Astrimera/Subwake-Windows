@@ -235,6 +235,11 @@ pub fn request(
                             .collect::<Vec<_>>()
                     );
                 }
+                if model.wire == Wire::Gemini
+                    && let Some(raw) = super::gemini_replay(provider_items, binding)
+                {
+                    message["_subwake_gemini"] = raw.clone();
+                }
                 if let Some(value) = super::chat_reasoning(provider_items, binding) {
                     message["reasoning_content"] = json!(value);
                 }
