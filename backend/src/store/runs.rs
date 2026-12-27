@@ -361,6 +361,23 @@ impl Store {
         Ok(true)
     }
 
+    // A CLI progress message belongs to this turn, but must not advance
+    // steps, charge usage or mark the final answer ready.
+    pub(crate) async fn append_cli_progress(&self, run: &Run, text: String, at: i64) -> Result<()> {
+        let mut tx = self.write().await?;
+        let current = require_run(&mut tx, &run.id).await?;
+        if current.state != "running" || current.cancel_requested || current.steps != run.steps {
+            return Ok(());
+        }
+        let item = Item::Assistant {
+            text,
+            calls: Vec::new(),
+            provider_items: Vec::new(),
+        };
+        super::events::append_at(&mut tx, &run.chat_id, Some(run), &item, at).await?;
+        self.commit(tx).await
+    }
+
     pub async fn record_reply(
         &self,
         run: &Run,

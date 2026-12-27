@@ -9,6 +9,8 @@ use serde_json::Value;
 
 #[derive(Default, Debug)]
 pub struct ParsedLine {
+    // Codex item updates carry the entire message, not a token delta.
+    message_snapshot: Option<(String, bool)>,
     pub agent_active: bool,
     terminal_error: bool,
     pending_error: bool,
@@ -23,6 +25,8 @@ pub struct ParsedLine {
 
 #[derive(Default, Debug)]
 pub struct StreamFeed {
+    pub previous_message: Option<String>,
+    pub replace_text: bool,
     /// Antigravity's root agent has resumed or returned a terminal event.
     pub agent_active: bool,
     pub text_delta: Option<String>,
@@ -42,6 +46,7 @@ pub struct StreamAccumulator {
     pub last_activity: Option<String>,
     pub step_count: u64,
     plain_lines: Vec<String>,
+    last_snapshot: Option<(String, bool)>,
 }
 
 impl StreamAccumulator {
@@ -57,6 +62,7 @@ impl StreamAccumulator {
             last_activity: None,
             step_count: 0,
             plain_lines: Vec::new(),
+            last_snapshot: None,
         }
     }
 
@@ -99,12 +105,36 @@ impl StreamAccumulator {
                     self.error_message = Some(err);
                 }
                 self.terminal_error |= parsed.terminal_error;
+                let mut previous_message = None;
+                let mut replace_text = false;
+                let mut text_delta = parsed.text_delta.filter(|s| !s.is_empty());
+                if let Some(snapshot) = parsed.message_snapshot
+                    && let Some(delta) = text_delta.as_deref()
+                    && let Some((id, completed)) = self.last_snapshot.replace(snapshot.clone())
+                    && let Some(prev) = self.final_result.as_deref()
+                {
+                    // Without IDs an update belongs to the open item. A completed
+                    // item followed by another completion is a new message.
+                    if id == snapshot.0 && (!id.is_empty() || !completed) {
+                        if delta == prev {
+                            text_delta = None;
+                        } else {
+                            replace_text = true;
+                            if self.streamed_text.ends_with(prev) {
+                                self.streamed_text.truncate(self.streamed_text.len() - prev.len());
+                            }
+                        }
+                    } else {
+                        previous_message = self.final_result.take();
+                        replace_text = true;
+                        self.streamed_text.push_str("\n\n");
+                    }
+                }
                 if let Some(res) = parsed.final_result
                     && !res.is_empty()
                 {
                     self.final_result = Some(res);
                 }
-                let text_delta = parsed.text_delta.filter(|s| !s.is_empty());
                 if let Some(ref delta) = text_delta {
                     self.streamed_text.push_str(delta);
                 }
@@ -117,6 +147,8 @@ impl StreamAccumulator {
                     }
                 }
                 return StreamFeed {
+                    previous_message,
+                    replace_text,
                     agent_active: parsed.agent_active,
                     text_delta,
                     reasoning_delta,
@@ -143,6 +175,8 @@ impl StreamAccumulator {
                 self.last_activity = Some(preview.clone());
                 self.step_count += 1;
                 return StreamFeed {
+                    previous_message: None,
+                    replace_text: false,
                     agent_active: false,
                     text_delta: Some(chunk),
                     reasoning_delta: None,
@@ -512,6 +546,10 @@ fn parse_json_event(v: &Value) -> ParsedLine {
             let started = ev_type == "item.started";
             if matches!(itype, "agent_message" | "assistant_message" | "message") {
                 if !started {
+                    out.message_snapshot = Some((
+                        item["id"].as_str().unwrap_or_default().to_owned(),
+                        ev_type == "item.completed",
+                    ));
                     if let Some(t) = item["text"].as_str() {
                         out.final_result = Some(t.to_owned());
                         out.text_delta = Some(t.to_owned());
@@ -671,6 +709,41 @@ fn parse_json_event(v: &Value) -> ParsedLine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_progress_is_distinct_from_snapshots_and_the_final_reply() {
+        let mut acc = StreamAccumulator::new(CliOutputMode::StreamJson);
+        let mut send = |event: &str, id: &str, text: &str| {
+            acc.feed_line_rich(&serde_json::json!({
+                "type":event,"item":{"type":"agent_message","id":id,"text":text}
+            }).to_string())
+        };
+        assert!(!send("item.updated", "a", "初").replace_text);
+        let updated = send("item.updated", "a", "初步检查");
+        assert!(updated.replace_text && updated.previous_message.is_none());
+        assert!(send("item.completed", "a", "初步检查").text_delta.is_none());
+        let next = send("item.completed", "b", "继续\n\n第二段");
+        assert_eq!(next.previous_message.as_deref(), Some("初步检查"));
+        assert!(next.replace_text);
+        let last = send("item.completed", "c", "完成");
+        assert_eq!(last.previous_message.as_deref(), Some("继续\n\n第二段"));
+        assert_eq!(acc.streamed_text, "初步检查\n\n继续\n\n第二段\n\n完成");
+        assert_eq!(acc.into_final_text(), "完成");
+    }
+
+    #[test]
+    fn codex_without_ids_preserves_completed_messages_but_tokens_still_stream() {
+        let mut acc = StreamAccumulator::new(CliOutputMode::StreamJson);
+        let msg = r#"{"type":"item.completed","item":{"type":"agent_message","text":"same"}}"#;
+        acc.feed_line_rich(msg);
+        assert_eq!(acc.feed_line_rich(msg).previous_message.as_deref(), Some("same"));
+        let mut tokens = StreamAccumulator::new(CliOutputMode::StreamJson);
+        for t in ["a", "b"] {
+            let f = tokens.feed_line_rich(&serde_json::json!({"type":"text","text":t}).to_string());
+            assert!(!f.replace_text && f.previous_message.is_none());
+        }
+        assert_eq!(tokens.streamed_text, "ab");
+    }
 
     #[test]
     fn terminal_error_overrides_zero_exit_but_recovered_steps_do_not() {

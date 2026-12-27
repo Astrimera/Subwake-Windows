@@ -822,6 +822,7 @@ impl Store {
         let mut stderr_captured = Vec::new();
         let mut acc = StreamAccumulator::new(invocation.output_mode);
         let mut last_mirrored_activity: Option<String> = None;
+        let mut message_started_at = None;
         let is_agy = worker.kind == "antigravity";
         let mut waiting_for_background = false;
 
@@ -893,6 +894,27 @@ impl Store {
                             }
 
                             if let Some(r) = run {
+                                // Keep the newest Codex item live. The normal turn
+                                // completion path will persist it exactly once.
+                                if r.model_id.starts_with("cli:") && r.task_id.is_none()
+                                    && r.wakeup_cause.is_none() && feed.text_delta.is_some()
+                                {
+                                    if let Some(text) = feed.previous_message {
+                                        let at = message_started_at.take().unwrap_or_else(now);
+                                        if !text.trim().is_empty()
+                                            && let Err(err) = self.append_cli_progress(r, text, at).await
+                                        {
+                                            break LoopStop::ReadError(err);
+                                        }
+                                    }
+                                    message_started_at.get_or_insert_with(now);
+                                    if feed.replace_text {
+                                        self.emit_ephemeral(
+                                            r, "model.delta",
+                                            json!({"step": r.steps + 1, "reset": true}),
+                                        );
+                                    }
+                                }
                                 if let Some(ref act) = feed.activity
                                     && should_mirror_activity_to_reasoning(act)
                                     && last_mirrored_activity.as_deref() != Some(act.as_str())

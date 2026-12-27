@@ -179,8 +179,18 @@ pub(crate) async fn append(
     run: Option<&Run>,
     item: &Item,
 ) -> Result<i64> {
+    append_at(db, chat, run, item, now()).await
+}
+
+pub(crate) async fn append_at(
+    db: &mut SqliteConnection,
+    chat: &str,
+    run: Option<&Run>,
+    item: &Item,
+    created_at: i64,
+) -> Result<i64> {
     let run_id = run.map(|r| r.id.as_str());
-    let seq = insert_message(db, chat, run_id, item, now()).await?;
+    let seq = insert_message(db, chat, run_id, item, created_at).await?;
     sqlx::query("UPDATE chats SET updated_at=? WHERE id=?")
         .bind(now())
         .bind(chat)
