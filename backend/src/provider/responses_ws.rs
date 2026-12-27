@@ -30,7 +30,7 @@ const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
 const POOL_IDLE_TTL: Duration = Duration::from_secs(90);
 const PLAN_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
 const POOL_MAX_CONNS: usize = 16;
-const UNSUPPORTED_COOLDOWN: Duration = Duration::from_secs(5 * 60);
+const WS_COOLDOWN_DURATION: Duration = Duration::from_secs(5 * 60);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(12);
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -169,10 +169,10 @@ pub(super) fn should_use(selected: &RegistryReply, endpoint: &Url) -> bool {
             return false;
         }
         if matches!(norm.as_str(), "1" | "true" | "on" | "yes") {
-            return !is_in_cooldown(endpoint);
+            return !is_in_cooldown(&endpoint_key(endpoint));
         }
     }
-    selected.is_chatgpt() && !is_in_cooldown(endpoint)
+    selected.is_chatgpt() && !is_in_cooldown(&endpoint_key(endpoint))
 }
 
 fn endpoint_key(endpoint: &Url) -> String {
@@ -184,26 +184,33 @@ fn endpoint_key(endpoint: &Url) -> String {
     )
 }
 
-fn is_in_cooldown(endpoint: &Url) -> bool {
+fn is_in_cooldown(key: &str) -> bool {
     let map = WS_COOLDOWN.get_or_init(Default::default);
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    let key = endpoint_key(endpoint);
-    if let Some(until) = guard.get(&key) {
+    if let Some(until) = guard.get(key) {
         if *until > Instant::now() {
             return true;
         }
-        guard.remove(&key);
+        guard.remove(key);
     }
     false
 }
 
-fn mark_cooldown(endpoint: &Url) {
+// The original failure may predate this process (including an app update).
+// Scope an explicit retry to the run, even if its previous socket is gone.
+pub(crate) fn prepare_plan_retry(run_id: &str, error: Option<&str>) {
+    if error.is_some_and(|e| e.starts_with("ChatGPT WebSocket ")) {
+        mark_cooldown(format!("retry:{run_id}"));
+    }
+}
+
+fn mark_cooldown(key: String) {
     let map = WS_COOLDOWN.get_or_init(Default::default);
     let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
     if guard.len() >= 128 {
         guard.clear();
     }
-    guard.insert(endpoint_key(endpoint), Instant::now() + UNSUPPORTED_COOLDOWN);
+    guard.insert(key, Instant::now() + WS_COOLDOWN_DURATION);
 }
 
 pub(super) fn reset_all_for_proxy_change() {
@@ -455,6 +462,25 @@ where
 {
     let plan = selected.is_chatgpt();
     check_selection(selected).await?;
+    // Never resubmit a possibly charged turn. Route only later calls (including
+    // a user-approved retry) over SSE for this account, registration and model.
+    let plan_key = selected.chatgpt.as_ref().filter(|_| plan).map(|access| {
+        format!("plan:{}:{}:{binding}", access.row_id, access.generation)
+    });
+    if plan_key.as_deref().is_some_and(is_in_cooldown)
+        || (plan && prompt.turn_id.is_some_and(|id| is_in_cooldown(&format!("retry:{id}"))))
+    {
+        return Ok(WsAttempt::FallbackToHttp {
+            reason: "ChatGPT WebSocket temporarily unavailable".into(),
+            transient_failure: false,
+        });
+    }
+    let interrupted = |error: Fault| {
+        if let Some(key) = &plan_key {
+            mark_cooldown(key.clone());
+        }
+        error
+    };
     let routed_id = routing.map(|session| session.id());
     let pool_key = routed_id.as_deref().or(prompt.cache_key).filter(|s| !s.is_empty()).map(|sid| {
         pool_key_for(selected, binding, sid, prompt.turn_id)
@@ -478,7 +504,7 @@ where
             Err(Rejected(err)) => return Err(err),
             Err(Unavailable(reason, unsupported)) => {
                 if unsupported {
-                    mark_cooldown(endpoint);
+                    mark_cooldown(endpoint_key(endpoint));
                 }
                 tracing::debug!(endpoint = %endpoint, reason = %reason, "Responses WebSocket unavailable; falling back to HTTP SSE");
                 return Ok(WsAttempt::FallbackToHttp {
@@ -494,7 +520,7 @@ where
     let mut retried_stale_socket = false;
     if let Err(err) = write_request(&mut stream, payload, plan).await {
         if !err.is_transient_transport() {
-            return Err(err);
+            return Err(interrupted(err));
         }
         if reused_connection {
             // Stale pooled socket: reconnect once cleanly before falling back to HTTP.
@@ -509,7 +535,7 @@ where
                 Err(Rejected(err)) => return Err(err),
                 Err(Unavailable(reason2, unsupported)) => {
                     if unsupported {
-                        mark_cooldown(endpoint);
+                        mark_cooldown(endpoint_key(endpoint));
                     }
                     return Ok(WsAttempt::FallbackToHttp {
                         reason: reason2,
@@ -563,7 +589,7 @@ where
                             });
                         }
                         if plan {
-                            return Err(uncertain_response("ChatGPT WebSocket stopped responding"));
+                            return Err(interrupted(uncertain_response("ChatGPT WebSocket stopped responding")));
                         }
                         return Err(Fault::upstream_transport(
                             "upstream WebSocket made no semantic progress before its idle deadline",
@@ -592,7 +618,15 @@ where
             // A lost acknowledgement cannot tell us whether the plan was
             // already charged. Only explicit reference rejections can replay.
             Ok(None) | Err(_) if plan => {
-                return Err(uncertain_response("ChatGPT WebSocket ended before response.completed"));
+                // Keep diagnostics free of payloads, credentials and server close reasons.
+                tracing::warn!(
+                    failure = ?msg.as_ref().err().map(std::io::Error::kind),
+                    reused_connection, saw_any_frame, plan_started, emitted_any_text,
+                    "ChatGPT WebSocket interrupted; subsequent requests will use HTTP SSE"
+                );
+                return Err(interrupted(uncertain_response(
+                    "ChatGPT WebSocket ended before response.completed",
+                )));
             }
             Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
                 return Err(uncertain_response("WebSocket timed out before response.completed"));
@@ -689,7 +723,7 @@ where
                     let (full, _) = request.create(None)?;
                     retried_stale_socket = true;
                     wire_bytes += full.len();
-                    write_request(&mut stream, full, plan).await?;
+                    write_request(&mut stream, full, plan).await.map_err(interrupted)?;
                     events = responses::ResponseEvents::default();
                     last_progress = tokio::time::Instant::now();
                     continue;
@@ -787,7 +821,7 @@ where
     }
 
     if plan && !plan_completed {
-        return Err(Fault::upstream("ChatGPT WebSocket did not complete"));
+        return Err(interrupted(uncertain_response("ChatGPT WebSocket did not complete")));
     }
     let mut reply = match events.result(binding) {
         Ok(reply) => reply,

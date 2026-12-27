@@ -206,6 +206,10 @@ impl Store {
         )
         .await?;
         let resumed = runs::require_run(&mut tx, id).await?;
+        // Set the transport preference before the scheduler can claim this retry.
+        if model.spec.auth == ModelAuth::Chatgpt && model.id == run.model_id {
+            crate::provider::prepare_plan_retry(id, run.error.as_deref());
+        }
         self.commit(tx).await?;
         Ok(resumed)
     }

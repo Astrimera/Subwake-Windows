@@ -1147,11 +1147,17 @@ async fn plan_routing_follows_installer_without_changing_login_or_history() -> R
 // bearer, per-chat pool and error handling through separate UI runs.
 #[tokio::test]
 async fn plan_ws_reuses_across_runs_rebuilds_rejected_prefix_and_stops_on_limit() -> Result<()> {
-    exercise_plan_ws(false).await?;
-    exercise_plan_ws(true).await
+    exercise_plan_ws(false, false).await?;
+    exercise_plan_ws(true, false).await
 }
 
-async fn exercise_plan_ws(enabled: bool) -> Result<()> {
+#[tokio::test]
+async fn plan_ws_disconnect_waits_for_manual_retry_and_uses_full_http_history() -> Result<()> {
+    exercise_plan_ws(false, true).await?;
+    exercise_plan_ws(true, true).await
+}
+
+async fn exercise_plan_ws(enabled: bool, disconnect: bool) -> Result<()> {
     use base64::engine::general_purpose::STANDARD;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
@@ -1194,8 +1200,8 @@ async fn exercise_plan_ws(enabled: bool) -> Result<()> {
     let server = start(&state).await?;
     let api = TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}/v1", api.local_addr()?);
-    let ws = tokio::spawn(async move {
-        let (mut conn, handshake) = loop {
+    async fn inference(api: &TcpListener) -> Result<(TcpStream, String)> {
+        loop {
             let (mut socket, _) = api.accept().await?;
             let mut header = vec![];
             while !header.ends_with(b"\r\n\r\n") {
@@ -1211,23 +1217,29 @@ async fn exercise_plan_ws(enabled: bool) -> Result<()> {
                 socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",body.len()).as_bytes()).await?;
                 continue;
             }
-            ensure!(h.starts_with("get /v1/responses ") && h.contains("upgrade: websocket"));
-            ensure!(!h.contains("openai-beta:"));
-            let key = raw
-                .lines()
-                .filter_map(|l| l.split_once(':'))
-                .find(|(k, _)| k.eq_ignore_ascii_case("sec-websocket-key"))
-                .unwrap()
-                .1
-                .trim();
-            let challenge = format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
-            let accept = STANDARD.encode(ring::digest::digest(
-                &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
-                challenge.as_bytes(),
-            ));
-            socket.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").as_bytes()).await?;
-            break (socket, h);
-        };
+            return Ok((socket, raw));
+        }
+    }
+    let (allow_retry, mut retry_requested) = tokio::sync::oneshot::channel::<()>();
+    let ws = tokio::spawn(async move {
+        let (mut socket, raw) = inference(&api).await?;
+        let h = raw.to_ascii_lowercase();
+        ensure!(h.starts_with("get /v1/responses ") && h.contains("upgrade: websocket"));
+        ensure!(!h.contains("openai-beta:"));
+        let key = raw
+            .lines()
+            .filter_map(|l| l.split_once(':'))
+            .find(|(k, _)| k.eq_ignore_ascii_case("sec-websocket-key"))
+            .unwrap()
+            .1
+            .trim();
+        let challenge = format!("{key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+        let accept = STANDARD.encode(ring::digest::digest(
+            &ring::digest::SHA1_FOR_LEGACY_USE_ONLY,
+            challenge.as_bytes(),
+        ));
+        socket.write_all(format!("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n").as_bytes()).await?;
+        let (mut conn, handshake) = (socket, h);
         let ok = |id: &str| {
             json!({"type":"response.completed","response":{"id":id,"status":"completed","service_tier":"default",
             "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"OK"}]}],
@@ -1249,6 +1261,31 @@ async fn exercise_plan_ws(enabled: bool) -> Result<()> {
         let next = receive(&mut conn).await?;
         assert_eq!(next["previous_response_id"], "resp_first");
         assert_eq!(next["input"].as_array().unwrap().len(), 1);
+        if disconnect {
+            if enabled {
+                deliver(&mut conn, json!({"type":"response.created","response":{"id":"resp_lost"}})).await?;
+            }
+            drop(conn);
+            let (mut http, raw) = inference(&api).await?;
+            ensure!(retry_requested.try_recv().is_ok(), "unexpected automatic replay");
+            let headers = raw.to_ascii_lowercase();
+            ensure!(headers.starts_with("post /v1/responses "));
+            ensure!(headers.contains("accept: text/event-stream"));
+            ensure!(headers.contains("authorization: bearer access-app-a\r\n"));
+            let length: usize = headers.lines()
+                .find_map(|h| h.strip_prefix("content-length: "))
+                .ok_or_else(|| anyhow::anyhow!("expected content length"))?.parse()?;
+            ensure!(length < 1024 * 1024);
+            let mut data = vec![0; length];
+            http.read_exact(&mut data).await?;
+            let body: Value = serde_json::from_slice(&data)?;
+            assert!(body.get("previous_response_id").is_none());
+            assert_eq!(body["prompt_cache_key"], session);
+            assert_eq!(body["input"].as_array().unwrap().len(), count + 2);
+            let sse = format!("data: {}\n\n", ok("resp_recovered"));
+            http.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{sse}", sse.len()).as_bytes()).await?;
+            return Ok(());
+        }
         deliver(&mut conn,json!({"type":"error","status":400,"error":{"type":"invalid_request_error","code":"previous_response_not_found","message":"Mock reference expired"}})).await?;
         let replay = receive(&mut conn).await?;
         assert!(replay.get("previous_response_id").is_none());
@@ -1269,18 +1306,13 @@ async fn exercise_plan_ws(enabled: bool) -> Result<()> {
     let home = temp.path().join("external");
     std::fs::create_dir_all(&home)?;
     let exe = installed_fixture(temp.path(), enabled)?;
-    let b = Backend::start_binary(
-        &exe,
-        &temp.path().join("data"),
-        &home,
-        &[
-            ("SUBWAKE_TEST_CHATGPT_ISSUER", &server.url),
-            ("SUBWAKE_TEST_CHATGPT_API_BASE", &url),
-            ("SUBWAKE_RESPONSES_WS", "true"),
-        ],
-        3,
-    )
-    .await?;
+    let data = temp.path().join("data");
+    let env = [
+        ("SUBWAKE_TEST_CHATGPT_ISSUER", server.url.as_str()),
+        ("SUBWAKE_TEST_CHATGPT_API_BASE", url.as_str()),
+        ("SUBWAKE_RESPONSES_WS", "true"),
+    ];
+    let mut b = Backend::start_binary(&exe, &data, &home, &env, 3).await?;
     b.put("/summary-settings", json!({"automatic":false}))
         .await?;
     let p = begin(&b, &state, json!({})).await?;
@@ -1306,11 +1338,29 @@ async fn exercise_plan_ws(enabled: bool) -> Result<()> {
                 )
             })
             .await?;
+        if disconnect && i == 1 {
+            assert_eq!(finished["state"], "failed", "{finished}");
+            assert!(finished["error"].as_str().unwrap_or_default().contains("before retrying"));
+            let path = format!("/runs/{}", run["id"].as_str().unwrap());
+            let retry = format!("{path}/retry");
+            // A restart removes all in-memory socket and cooldown state.
+            if enabled {
+                b.stop().await?;
+                b = Backend::start_binary(&exe, &data, &home, &env, 3).await?;
+            }
+            let ticket = b.get(&retry).await?;
+            assert!(ticket["failure_seq"].is_i64(), "{ticket}");
+            allow_retry.send(()).unwrap();
+            b.post(&retry, json!({"failure_seq":ticket["failure_seq"], "model_id":id})).await?;
+            let done = b.poll(&path, |r| r["state"] == "succeeded").await?;
+            assert_eq!(done["state"], "succeeded");
+            break;
+        }
         assert_eq!(finished["state"] == "succeeded", i < 2, "{finished}");
     }
     tokio::time::timeout(std::time::Duration::from_secs(5), ws).await???;
     let info = b.get("/auth/chatgpt").await?;
-    assert_eq!(info["accounts"][0]["limited"], true);
+    assert_eq!(info["accounts"][0]["limited"], !disconnect);
     assert_eq!(state.lock().unwrap().refreshes, 0);
     b.stop().await
 }

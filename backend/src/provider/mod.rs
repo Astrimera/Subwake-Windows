@@ -13,6 +13,7 @@ mod requests;
 pub(crate) use requests::chat_options;
 mod responses;
 mod responses_ws;
+pub(crate) use responses_ws::prepare_plan_retry;
 pub(crate) mod diagnostics;
 pub mod secret;
 pub mod services;
