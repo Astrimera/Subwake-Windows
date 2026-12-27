@@ -822,6 +822,32 @@ pub fn resolve_acp_command_and_args(
     (command.to_owned(), args)
 }
 
+// Codex accepts profiles on "exec", but not on its "resume" subcommand.
+// Keep all other flags and anything after the option terminator in place.
+fn codex_resume_args(exec: &mut Vec<String>, extra: &[String]) -> Result<Vec<String>> {
+    let mut rest = Vec::new();
+    let mut it = extra.iter();
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--" => {
+                rest.push(arg.clone());
+                rest.extend(it.cloned());
+                break;
+            }
+            "-p" | "--profile" => {
+                let value = it.next().filter(|s| !s.trim().is_empty() && !s.starts_with('-'))
+                    .ok_or_else(|| Fault::invalid("Codex --profile requires a profile name"))?;
+                exec.extend([arg.clone(), value.clone()]);
+            }
+            flag if flag.starts_with("--profile=") || flag.starts_with("-p") => {
+                exec.push(arg.clone());
+            }
+            _ => rest.push(arg.clone()),
+        }
+    }
+    Ok(rest)
+}
+
 /// Build the exact, verified headless command invocation for any supported CLI.
 pub fn build_cli_invocation(p: CliRunParams<'_>) -> Result<CliInvocation> {
     if desktop::is_kind(p.kind) {
@@ -879,10 +905,14 @@ pub fn build_cli_invocation(p: CliRunParams<'_>) -> Result<CliInvocation> {
                 // --sandbox belongs to exec, including when followed by resume.
                 args.extend(["-s".into(), "read-only".into()]);
             }
-            if let Some(sid) = p.existing_session_id {
+            let extra = if let Some(sid) = p.existing_session_id {
+                let rest = codex_resume_args(&mut args, p.user_args)?;
                 args.push("resume".into());
                 args.push(sid.into());
-            }
+                rest
+            } else {
+                p.user_args.to_vec()
+            };
             args.push("--json".into());
             args.push("--skip-git-repo-check".into());
             if let Some(m) = model {
@@ -901,7 +931,7 @@ pub fn build_cli_invocation(p: CliRunParams<'_>) -> Result<CliInvocation> {
                     args.push("workspace-write".into());
                 }
             }
-            args.extend(p.user_args.iter().cloned());
+            args.extend(extra);
             args.push("-".into()); // read prompt cleanly from stdin
             stdin_prompt = Some(p.prompt.to_owned());
         }
@@ -1608,6 +1638,38 @@ mod tests {
         let invocation = build_cli_invocation(params(None)).unwrap();
         assert_eq!(&invocation.args[0..3], &["threads", "continue", "session"]);
         assert_eq!(invocation.stdin_prompt.as_deref(), Some("test"));
+    }
+
+    #[test]
+    fn codex_profiles_belong_to_exec_when_resuming() {
+        for profile in [
+            vec!["-p", "work"], vec!["--profile", "work"],
+            vec!["--profile=work"], vec!["-pwork"], vec!["-p=work"],
+        ] {
+            let extra: Vec<String> = ["-c", "model_reasoning_effort=high"].into_iter()
+                .chain(profile.iter().copied()).chain(["--ephemeral"]).map(str::to_owned).collect();
+            let invocation = build_cli_invocation(CliRunParams {
+                kind: "codex", command: "offline", user_args: &extra, model: Some("test-model"),
+                cwd: Path::new("."), task_id: "fixture", prompt: "continue",
+                existing_session_id: Some("session"), read_only: true, full_access: false,
+            }).unwrap();
+            let mut expected = vec!["exec", "-s", "read-only"];
+            expected.extend(profile);
+            expected.extend(["resume", "session", "--json", "--skip-git-repo-check", "-m",
+                "test-model", "-c", "model_reasoning_effort=high", "--ephemeral", "-"]);
+            assert_eq!(invocation.args, expected);
+            assert_eq!(invocation.stdin_prompt.as_deref(), Some("continue"));
+        }
+    }
+
+    #[test]
+    fn codex_resume_rejects_missing_profile_and_preserves_literal_arguments() {
+        let mut exec = vec![];
+        assert!(codex_resume_args(&mut exec, &["-p".into()]).is_err());
+        assert!(codex_resume_args(&mut exec, &["--profile".into(), "--json".into()]).is_err());
+        let literal = vec!["--".into(), "-p".into(), "word".into()];
+        assert_eq!(codex_resume_args(&mut exec, &literal).unwrap(), literal);
+        assert!(exec.is_empty());
     }
 
     #[test]
