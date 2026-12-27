@@ -61,8 +61,11 @@ function setInput(field, value) {
   Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(field, value);
   field.dispatchEvent(new Event("input", { bubbles: true }));
 }
+// Match the application lifecycle. A recorded request precedes the async
+// catalog reload and close, so its controls may still belong to the old form.
+let closed = 0;
 const show = props => render(<ModelsModal open v1Capabilities={capabilities} v1Models={models}
-  onRefreshConnections={async () => {}} onToast={() => {}} onClose={() => {}} {...props} />);
+  onRefreshConnections={async () => {}} onToast={() => {}} onClose={() => { render(null); closed++; }} {...props} />);
 const form = () => find(".is-focused-form");
 const submit = () => form().dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
 const servicesReady = () => all(".cy-discover-wire-select").length === 2;
@@ -73,7 +76,7 @@ window.result = (async () => {
   await wait(() => form()?.textContent.includes("Anthropic Messages"), "Saved wire not restored");
   if (find(".cy-effort-fieldset") || all(".cy-model-modalities input").length !== 1) throw Error("Unsupported options");
   submit();
-  await wait(() => actions.length === 1, "Edit model");
+  await wait(() => actions.length === 1 && closed === 1, "Edit model");
 
   show({ initialAdding: true });
   const provider = () => form()?.querySelector("[role=combobox]");
@@ -89,7 +92,7 @@ window.result = (async () => {
   setInput(form().querySelector("input[type=text]"), "example");
   await tick();
   submit();
-  await wait(() => actions.length === 2, "Create model");
+  await wait(() => actions.length === 2 && closed === 2, "Create model");
 
   show({});
   await wait(servicesReady, "Modal services");
