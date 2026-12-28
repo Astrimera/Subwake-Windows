@@ -51,16 +51,14 @@ export function canSmoothMotion() {
   return !root.hasAttribute("data-smooth-keyboard");
 }
 
-// Fast navigation must not pile full-size, translucent pages on top of
-// each other. Only the immediately previous destination may finish fading.
-export function finishOlderPages(leaving: string) {
+// Only the immediately previous page can fade away. Layout-effect cleanup
+// revokes that permission before the next click, even within the same frame.
+export function allowPageExit(leaving: string) {
   if (!canSmoothMotion()) return;
-  for (const pane of document.querySelectorAll<HTMLElement>(".cy-keepalive-pane.is-hidden")) {
-    if (pane.dataset.roomScreen === leaving) continue;
-    for (const animation of pane.getAnimations()) {
-      if (animation instanceof CSSTransition) animation.finish();
-    }
-  }
+  const pane = document.querySelector<HTMLElement>(`.cy-keepalive-pane[data-room-screen="${leaving}"]`);
+  if (!pane) return;
+  pane.dataset.smoothExit = "";
+  return () => { delete pane.dataset.smoothExit; };
 }
 
 // Only an explicit change of palette warrants a document-wide snapshot.

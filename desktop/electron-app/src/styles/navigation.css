@@ -278,6 +278,40 @@
   -webkit-app-region: drag;
   z-index: 41;
 }
+/* Electron collects native drag regions in layout order. Page headers come
+   after the floating title bar, so exclude its measured controls last.
+   Preserve the 4px strip above them and leave DOM hit testing unchanged. */
+.cy-app-root::after {
+  content: "";
+  position: fixed;
+  inset: 4px 0 auto auto;
+  width: var(--window-tools-w);
+  height: calc(var(--window-row) - 4px);
+  pointer-events: none;
+  -webkit-app-region: no-drag;
+}
+/* The sliding chat heading can briefly cover the sidebar. Keep its controls
+   and the 52px rail clickable even if Electron samples a mid-slide frame. */
+:root[data-super-smooth] .cy-app-root:not([data-room-mode]):is([data-workspace-page="subwake"], [data-workspace-page="quick"]) .cy-workspace-shell::after {
+  content: "";
+  position: absolute;
+  inset: 4px auto auto 0;
+  width: calc(52px + var(--side-controls-w, var(--sidebar-w)));
+  height: calc(var(--window-row) - 4px);
+  pointer-events: none;
+  -webkit-app-region: no-drag;
+}
+.cy-app-root[data-workspace-page="quick"] .cy-workspace-shell {
+  --side-controls-w: clamp(240px, var(--sidebar-w), 340px);
+}
+.cy-app-root[data-sidebar-visible="no"] .cy-workspace-shell {
+  --side-controls-w: 50px; /* Reopen button and its padding. */
+}
+/* Clear both drag and no-drag rectangles when a page starts fading out.
+   Inert and pointer-events only affect DOM input during the crossfade. */
+.cy-keepalive-pane.is-hidden * {
+  -webkit-app-region: initial !important;
+}
 .cy-chat-header :is(button,input,a,[role=button],.cy-chat-header-actions,.cy-chat-title) { -webkit-app-region: no-drag; }
 
 /* Anchor navigation to the window, with one hairline at the content edge. */

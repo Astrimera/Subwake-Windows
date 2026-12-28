@@ -30,6 +30,7 @@ export interface NavRailProps {
   quickSupported: boolean;
   coordinatorName?: string | null;
   onSelectPage: (page: AppPageId) => void;
+  onPageIntent?: (page: AppPageId) => void;
   nativeStatus: NativeBackendStatus;
   onReconnectNative: () => void;
   activeAgentsCount?: number;
@@ -143,6 +144,7 @@ export const NavRail = React.memo(function NavRail({
   quickSupported,
   coordinatorName = null,
   onSelectPage,
+  onPageIntent,
   nativeStatus,
   onReconnectNative,
   activeAgentsCount = 0,
@@ -157,12 +159,20 @@ export const NavRail = React.memo(function NavRail({
   const activeButton = React.useRef<HTMLButtonElement>(null);
   const previousButton = React.useRef<HTMLButtonElement | null>(null);
 
+  // Read the two marker positions before changing the workspace. Measuring
+  // them in a layout effect would also lay out the entire incoming page.
+  const select = (page: AppPageId, button: HTMLButtonElement) => {
+    moveRailMarker(activeButton.current, button);
+    previousButton.current = button;
+    onSelectPage(page);
+  };
+
   React.useLayoutEffect(() => {
-    // At high zoom a shortcut can select a destination outside the visible rail.
     const button = activeButton.current;
-    const list = button?.parentElement;
-    if (list && list.scrollHeight > list.clientHeight) {
-      button?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    // Only the compact rail can scroll. Keyboard and programmatic navigation
+    // still need to reveal the selected button and move the marker.
+    if (button && window.innerHeight <= 500) {
+      button.scrollIntoView({ block: "nearest", inline: "nearest" });
     }
     moveRailMarker(previousButton.current, button);
     previousButton.current = button;
@@ -232,7 +242,9 @@ export const NavRail = React.memo(function NavRail({
               aria-label={countLabel ? `${label} (${countLabel})` : label}
               aria-keyshortcuts={`Control+${item.shortcutKey}`}
               aria-current={isActive ? "page" : undefined}
-              onClick={() => onSelectPage(item.id)}
+              onPointerEnter={() => onPageIntent?.(item.id)}
+              onFocus={() => onPageIntent?.(item.id)}
+              onClick={event => select(item.id, event.currentTarget)}
             >
               <span className="cy-navrail-active-bar" aria-hidden="true" />
               <span className="cy-navrail-icon" aria-hidden="true">
@@ -434,7 +446,9 @@ export const NavRail = React.memo(function NavRail({
           aria-label={t("nav.settings")}
           aria-keyshortcuts="Control+,"
           aria-current={activePage === "settings" ? "page" : undefined}
-          onClick={() => onSelectPage("settings")}
+          onPointerEnter={() => onPageIntent?.("settings")}
+          onFocus={() => onPageIntent?.("settings")}
+          onClick={event => select("settings", event.currentTarget)}
         >
           <span className="cy-navrail-active-bar" aria-hidden="true" />
           <span className="cy-navrail-icon" aria-hidden="true">

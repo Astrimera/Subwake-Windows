@@ -43,6 +43,10 @@
     opacity: 0;
     transition-duration: var(--smooth-exit);
   }
+  /* Immediately retire older panes without reading their computed animations. */
+  :root[data-super-smooth] .cy-room-bay:not([data-studio]) .cy-keepalive-pane.is-hidden:not([data-smooth-exit]) {
+    transition: none;
+  }
   @starting-style {
     :root[data-super-smooth] .cy-room-bay:not([data-studio]) .cy-keepalive-pane:not(.is-hidden) {
       opacity: 0;

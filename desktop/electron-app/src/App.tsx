@@ -13,7 +13,7 @@ import { moveDraftEfforts } from "./lib/persistentMode";
 import { trackWindowMotion } from "./lib/windowMotion";
 import {
   applyThemeChange, canSmoothMotion, enableSmoothMotion, EXIT_HOLD_MS,
-  finishOlderPages, followChatCenter, SMOOTH_MOTION_KEY,
+  allowPageExit, followChatCenter, SMOOTH_MOTION_KEY,
 } from "./lib/smoothMotion";
 import { chatModelDefault, inheritedModelEffort, withModelProviders } from "./lib/modelSelection";
 import { recordContextEvent, resetContextActivity } from "./lib/contextActivity";
@@ -202,24 +202,44 @@ import {
 import { ErrorBoundary, ToastStack, type ToastItem, type ToastTone } from "./components/ErrorBoundary";
 import { SubwakeMarkLarge, IconAlert, IconEdit, IconRefresh, IconUsers } from "./components/Icons";
 
-const SkillsPage = React.lazy(() =>
-  import("./components/pages/SkillsPage").then((m) => ({ default: m.SkillsPage }))
-);
-const PluginsPage = React.lazy(() =>
-  import("./components/pages/PluginsPage").then((m) => ({ default: m.PluginsPage }))
-);
-const McpPage = React.lazy(() =>
-  import("./components/pages/McpPage").then((m) => ({ default: m.McpPage }))
-);
-const AgentsHooksPage = React.lazy(() =>
-  import("./components/pages/AgentsHooksPage").then((m) => ({ default: m.AgentsHooksPage }))
-);
-const MonitorPage = React.lazy(() =>
-  import("./components/pages/MonitorPage").then((m) => ({ default: m.MonitorPage }))
-);
-const SettingsPage = React.lazy(() =>
-  import("./components/pages/SettingsPage").then((m) => ({ default: m.SettingsPage }))
-);
+// Warm the local chunk without mounting the page or starting subscriptions.
+// React.lazy alone would still suspend on first render after a successful preload.
+function lazyPage<T extends React.ComponentType<any>>(load: () => Promise<T>) {
+  let ready: T | undefined;
+  let pending: Promise<{ default: T }> | undefined;
+  const request = () => pending ??= load().then(component => {
+    ready = component;
+    return { default: component };
+  }, error => {
+    pending = undefined;
+    throw error;
+  });
+  const Lazy = React.lazy(request);
+  function Page(props: React.ComponentPropsWithRef<T>) {
+    // Keep the component type stable for the lifetime of this cached page.
+    const [Component] = useState(() => ready ?? Lazy);
+    return React.createElement(Component, props);
+  }
+  return Object.assign(Page, {
+    preload() {
+      if (!pending) void request().catch(() => {}); // The actual visit can retry.
+    },
+  });
+}
+const SkillsPage = lazyPage(() => import("./components/pages/SkillsPage").then(m => m.SkillsPage));
+const PluginsPage = lazyPage(() => import("./components/pages/PluginsPage").then(m => m.PluginsPage));
+const McpPage = lazyPage(() => import("./components/pages/McpPage").then(m => m.McpPage));
+const AgentsHooksPage = lazyPage(() => import("./components/pages/AgentsHooksPage").then(m => m.AgentsHooksPage));
+const MonitorPage = lazyPage(() => import("./components/pages/MonitorPage").then(m => m.MonitorPage));
+const SettingsPage = lazyPage(() => import("./components/pages/SettingsPage").then(m => m.SettingsPage));
+
+const lazyPages: Partial<Record<AppPageId, { preload(): void }>> = {
+  skills: SkillsPage, plugins: PluginsPage, mcp: McpPage,
+  agents: AgentsHooksPage, monitor: MonitorPage, settings: SettingsPage,
+};
+function preloadPage(page: AppPageId) {
+  lazyPages[page]?.preload();
+}
 
 type AsideMode = "collapsed" | "normal" | "expanded";
 
@@ -609,10 +629,11 @@ export function App() {
   }, []);
 
   // Layout & Navigation state
-  const [activePage, storeActivePage] = useState<AppPageId>(() => {
+  const [{ activePage, mountedPages }, setNavigation] = useState(() => {
     const raw = readStringStorage(LS_PAGE, "subwake");
     const migrated = (raw === "codex" ? "quick" : raw) as AppPageId;
-    return VALID_PAGES.has(migrated) ? migrated : "subwake";
+    const activePage: AppPageId = VALID_PAGES.has(migrated) ? migrated : "subwake";
+    return { activePage, mountedPages: new Set<AppPageId>(["subwake", activePage]) };
   });
   const [externalDraft, setExternalDraft] = useState<(ExternalDraft & { origin: AppPageId }) | null>(null);
   const navigationVersion = useRef(0);
@@ -625,24 +646,30 @@ export function App() {
       setRoomFocus(next);
       setRoomNavOpen(false);
     }
-    storeActivePage(next);
+    // Select and mount in one commit, including the first visit to Quick Chat.
+    setNavigation(prev => {
+      const page = typeof next === "function" ? next(prev.activePage) : next;
+      if (prev.activePage === page) return prev;
+      const mountedPages = prev.mountedPages.has(page)
+        ? prev.mountedPages : new Set(prev.mountedPages).add(page);
+      return { activePage: page, mountedPages };
+    });
   }, []);
   React.useLayoutEffect(() => {
     if (activePage !== "subwake" && externalDraft) setExternalDraft(null);
   }, [activePage, externalDraft]);
   const previousRoomPage = useRef(activePage);
   React.useLayoutEffect(() => {
-    if (roomEnabled.current && previousRoomPage.current !== activePage) {
+    const leaving = previousRoomPage.current;
+    previousRoomPage.current = activePage;
+    if (leaving === activePage) return;
+    if (roomEnabled.current) {
       setRoomFocus(activePage);
       setRoomNavOpen(false);
-    } else if (previousRoomPage.current !== activePage) {
-      finishOlderPages(previousRoomPage.current);
+    } else {
+      return allowPageExit(leaving);
     }
-    previousRoomPage.current = activePage;
   }, [activePage]);
-  const [mountedPages, setMountedPages] = useState<Set<AppPageId>>(
-    () => new Set<AppPageId>(["subwake", activePage])
-  );
   const [sidebarWidth, setSidebarWidth] = useState<number>(() => {
     const n = Number(readStringStorage(LS_SIDEBAR_W, String(DEFAULT_SIDEBAR_W)));
     return Number.isFinite(n) && n >= 210 && n <= 420 ? n : DEFAULT_SIDEBAR_W;
@@ -1103,14 +1130,8 @@ export function App() {
     };
   }, []);
 
-  // Persist active page & Keep-Alive mount
+  // Persist the page that actually became active.
   useEffect(() => {
-    setMountedPages((prev) => {
-      if (prev.has(activePage)) return prev;
-      const next = new Set(prev);
-      next.add(activePage);
-      return next;
-    });
     try {
       localStorage.setItem(LS_PAGE, activePage);
     } catch {
@@ -5138,6 +5159,7 @@ export function App() {
             coordinatorName={coordinatorName}
             activePage={activePage}
             onSelectPage={selectRailPage}
+            onPageIntent={preloadPage}
             nativeStatus={{
               state: backendStatus === "running"
                 ? "ready"

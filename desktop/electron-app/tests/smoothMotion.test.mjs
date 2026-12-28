@@ -33,10 +33,6 @@ function motionDriver() {
     observe() {}
     disconnect() { resize = undefined; }
   }
-  class CSSTransition {
-    finished = false;
-    finish() { this.finished = true; }
-  }
   function part(name, top = 0) {
     return {
       classList: new ClassList([name]), clientHeight: 18, clientWidth: 100, translate: "none",
@@ -48,8 +44,8 @@ function motionDriver() {
     };
   }
   const getComputedStyle = node => ({ translate: node.translate, getPropertyValue: () => "ease" });
-  const api = load("smoothMotion", { window, document, ResizeObserver, CSSTransition, getComputedStyle });
-  return { api, root, document, window, preference, part, CSSTransition, resize: width => resize?.(width) };
+  const api = load("smoothMotion", { window, document, ResizeObserver, getComputedStyle });
+  return { api, root, document, window, preference, part, resize: width => resize?.(width) };
 }
 
 it("makes the option discoverable in Motion in both languages", () => {
@@ -151,17 +147,23 @@ it("moves only the reading column when the inspector reserves space inside the c
   dispose();
 });
 
-it("limits rapid page switches to the active and immediately previous surfaces", () => {
-  const { api, document, CSSTransition } = motionDriver();
+it("only allows the most recent outgoing page to fade, even before the next frame", () => {
+  const { api, document, preference } = motionDriver();
   const dispose = api.enableSmoothMotion();
-  const old = new CSSTransition(), previous = new CSSTransition();
-  document.querySelectorAll = () => [
-    { dataset: { roomScreen: "quick" }, getAnimations: () => [old] },
-    { dataset: { roomScreen: "skills" }, getAnimations: () => [previous] },
-  ];
-  api.finishOlderPages("skills");
-  assert.ok(old.finished);
-  assert.ok(!previous.finished);
+  const pages = { quick: { dataset: {} }, skills: { dataset: {} } };
+  document.querySelector = selector => pages[selector.match(/data-room-screen="(\w+)"/)[1]];
+  const first = api.allowPageExit("quick");
+  assert.equal(pages.quick.dataset.smoothExit, "");
+  first();
+  const second = api.allowPageExit("skills");
+  assert.equal(pages.quick.dataset.smoothExit, undefined);
+  assert.equal(pages.skills.dataset.smoothExit, "");
+  second();
+  assert.equal(pages.skills.dataset.smoothExit, undefined);
+  assert.equal(api.allowPageExit("browser"), undefined);
+  preference.matches = true;
+  assert.equal(api.allowPageExit("quick"), undefined);
+  assert.equal(pages.quick.dataset.smoothExit, undefined);
   dispose();
 });
 

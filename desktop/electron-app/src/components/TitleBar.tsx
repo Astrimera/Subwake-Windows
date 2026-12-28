@@ -173,27 +173,44 @@ export function TitleBar({
   const toolsButtonRef = useRef<HTMLButtonElement>(null);
   const controlsRef = useRef<HTMLDivElement>(null);
 
-  // The host discovery control can appear after startup. Reserve only the width
-  // actually used by the floating controls, including at non-default zoom.
+  // Electron can hit-test the window before the next ResizeObserver delivery.
+  // Restore each arrangement's measured width synchronously on portal changes.
+  const placement = chatOptionsHost ? "split" : workspaceHost ? "inspector" : "window";
+  const toolWidths = useRef(new Map<string, number>());
   React.useLayoutEffect(() => {
     const controls = controlsRef.current;
     const root = controls?.closest<HTMLElement>(".cy-app-root");
     if (!controls || !root) return;
-    const measure = () => root.style.setProperty("--window-tools-w", Math.ceil(controls.offsetWidth + 18) + "px");
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(controls);
-    // Discovery mounts asynchronously between the search and browser controls.
-    // Re-measure before painting, even when the window was in the background.
-    const discovery = new MutationObserver(measure);
+    const widths = toolWidths.current;
+    const reserve = (width: number) => {
+      if (!width) return;
+      widths.set(placement, width);
+      const value = Math.round(width) + 18 + "px";
+      if (root.style.getPropertyValue("--window-tools-w") !== value) {
+        root.style.setProperty("--window-tools-w", value);
+      }
+    };
+    reserve(widths.get(placement) ?? controls.offsetWidth);
+    const observer = new ResizeObserver(([entry]) => reserve(entry.borderBoxSize[0].inlineSize));
+    observer.observe(controls, { box: "border-box" });
+    // A discovery action can be inserted asynchronously, even in the background.
+    const discovery = new MutationObserver(() => reserve(controls.offsetWidth));
     const tools = controls.querySelector(".cy-tb-actions");
     if (tools) discovery.observe(tools, { childList: true });
     return () => {
       discovery.disconnect();
       observer.disconnect();
-      root.style.removeProperty("--window-tools-w");
     };
-  }, [workspaceHost, chatOptionsHost]);
+  }, [placement]);
+  React.useLayoutEffect(() => {
+    const root = controlsRef.current?.closest<HTMLElement>(".cy-app-root");
+    const forgetWidths = () => toolWidths.current.clear();
+    window.addEventListener("resize", forgetWidths);
+    return () => {
+      window.removeEventListener("resize", forgetWidths);
+      root?.style.removeProperty("--window-tools-w");
+    };
+  }, []);
   const colorInputActivatedAtRef = useRef<number>(0);
 
   useEffect(() => {
