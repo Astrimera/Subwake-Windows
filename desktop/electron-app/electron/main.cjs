@@ -1896,6 +1896,13 @@ function getDesktopPluginHost() {
   return desktopPluginHost;
 }
 
+function refreshDesktopPlugin(id) {
+  if (!desktopPluginHost || typeof id !== "string") return;
+  void desktopPluginHost.extensionChanged(id).catch((err) => {
+    appendUiLogLine(`[WARN] Failed to refresh desktop plugins: ${err.message}`);
+  });
+}
+
 async function restoreDesktopPlugins() {
   // The backend may still be starting; enabled components start once it answers.
   for (let attempt = 0; attempt < 60 && !isQuitting; attempt += 1) {
@@ -1918,10 +1925,12 @@ function registerIpcHandlers() {
     return getDesktopPluginHost().list();
   });
 
-  ipcMain.handle("subwake:desktop-plugins-set-enabled", (event, id, enabled) => {
+  ipcMain.handle("subwake:desktop-plugins-set-enabled", (event, id, enabled, snapshot) => {
     assertTrustedSender(event);
-    if (typeof id !== "string" || typeof enabled !== "boolean") throw new Error("Invalid desktop plugin request");
-    return getDesktopPluginHost().setEnabled(id, enabled);
+    if (typeof id !== "string" || typeof enabled !== "boolean" || typeof snapshot !== "string") {
+      throw new Error("Invalid desktop plugin request");
+    }
+    return getDesktopPluginHost().setEnabled(id, enabled, snapshot);
   });
 
   ipcMain.handle("subwake:desktop-plugins-run-action", (event, id, action) => {
@@ -2552,7 +2561,14 @@ function registerIpcHandlers() {
           ? opts.timeout
           : undefined,
     };
-    return v1Request(req.method, req.path, req.body, cleanOptions);
+    const response = await v1Request(req.method, req.path, req.body, cleanOptions);
+    // A local install or removal can commit while the event stream reconnects.
+    if (req.method === "DELETE" && req.path.startsWith("/extensions/plugins/")) {
+      refreshDesktopPlugin(req.path.slice("/extensions/plugins/".length));
+    } else if (req.method === "POST" && req.path === "/extensions/plugins" && response?.snapshot) {
+      refreshDesktopPlugin(response.id);
+    }
+    return response;
   });
 
   ipcMain.handle("subwake:v1-capabilities", async (event) => {
@@ -2589,6 +2605,7 @@ function registerIpcHandlers() {
     return startEventStream({
       afterSeq: cursor,
       onEvent: (ev) => {
+        if (ev.kind === "extensions.changed") refreshDesktopPlugin(ev.data?.id);
         if (!mainWindow || mainWindow.isDestroyed()) return;
         mainWindow.webContents.send("subwake:v1-event", ev);
       },

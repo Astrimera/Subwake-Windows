@@ -19,6 +19,7 @@
 const fs = require("node:fs");
 const path = require("node:path");
 const { randomUUID } = require("node:crypto");
+const { setTimeout: delay } = require("node:timers/promises");
 
 const EXTENSION_NAMESPACE = "subwake";
 const MANIFEST_PATHS = [".codex-plugin/plugin.json", "plugin.json"];
@@ -26,8 +27,9 @@ const SNAPSHOT_DIR = "installed-plugins";
 const SNAPSHOT_RE = /^package-[A-Za-z0-9_-]{1,64}$/;
 const MAX_MANIFEST_BYTES = 256 * 1024;
 const ENTRY_EXTENSIONS = new Set([".cjs", ".js"]);
-const ACTIVE_RUN_STATES = new Set(["queued", "running", "waiting_approval", "waiting_workers"]);
-const MAX_TURN_WAIT_MS = 10 * 60 * 1000;
+const ACTIVE_RUN_STATES = new Set(["queued", "running", "waiting_approval", "waiting_workers", "needs_recovery"]);
+const SLOW_POLL_AFTER_MS = 10 * 60 * 1000;
+const SLOW_POLL_MS = 5000;
 const MAX_INPUT_FILES = 8;
 
 /** Codex app-server v2 methods available to desktop components. */
@@ -145,23 +147,20 @@ function turnStatus(state) {
   return "failed";
 }
 
-function turnFromRun(run, items = []) {
+function turnError(message) {
+  return { message, codexErrorInfo: null, additionalDetails: null, misalignment: null };
+}
+
+function turnFromRun(run, items = [], itemsView = "full") {
   const status = turnStatus(run.state);
   const failed = status === "failed" || (status === "interrupted" && run.error);
   return {
     id: run.id,
     rootTurnId: run.id,
     items,
-    itemsView: "full",
+    itemsView,
     status,
-    error: failed
-      ? {
-          message: run.error || `run ended in state ${run.state}`,
-          codexErrorInfo: null,
-          additionalDetails: null,
-          misalignment: null,
-        }
-      : null,
+    error: failed ? turnError(run.error || `run ended in state ${run.state}`) : null,
     startedAt: typeof run.started_at === "number" ? Math.floor(run.started_at / 1000) : null,
     completedAt: status === "inProgress" ? null : nowSeconds(),
   };
@@ -200,7 +199,8 @@ class AppServerBridge {
     this.uploadLocalFile = uploadLocalFile;
     this.title = title || "Desktop plugin";
     this.pollIntervalMs = pollIntervalMs;
-    this.sleep = sleep || ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
+    this.stopPolling = new AbortController();
+    this.sleep = sleep || ((ms) => delay(ms, undefined, { signal: this.stopPolling.signal }));
     this.listeners = new Set();
     this.threadModels = new Map();
     this.closed = false;
@@ -225,6 +225,7 @@ class AppServerBridge {
 
   close() {
     this.closed = true;
+    this.stopPolling.abort();
     this.listeners.clear();
   }
 
@@ -326,13 +327,18 @@ class AppServerBridge {
     const threadId = params.threadId;
     const { text, files } = textFromInput(params.input);
     if (!text.trim() && files.length === 0) throw new AppServerError(INVALID_PARAMS, "input is empty");
-    if (typeof params.model === "string" && params.model) this.threadModels.set(threadId, params.model);
+    // An overlapping turn can change the thread default while files upload.
+    const modelId = typeof params.model === "string" && params.model
+      ? params.model
+      : this.threadModels.get(threadId) || null;
+    if (modelId) this.threadModels.set(threadId, modelId);
     const fileIds = [];
     for (const file of files) {
       if (typeof this.uploadLocalFile !== "function") {
         throw new AppServerError(INVALID_PARAMS, "file input is unavailable");
       }
       const uploaded = await this.uploadLocalFile(threadId, file);
+      if (this.closed) throw new AppServerError(INTERNAL_ERROR, "plugin connection is closed");
       fileIds.push(uploaded.id);
     }
     const run = await this.v1Request("POST", `/chats/${encodeURIComponent(threadId)}/runs`, {
@@ -340,72 +346,104 @@ class AppServerBridge {
         ? params.clientUserMessageId
         : randomUUID(),
       input: { text, files: fileIds },
-      model_id: this.threadModels.get(threadId) || null,
+      model_id: modelId,
       effort: typeof params.effort === "string" ? params.effort : null,
     });
     const turn = turnFromRun(run);
     this.notify("turn/started", { threadId, turn });
-    void this.followTurn(threadId, run);
+    void this.followTurn(threadId, run).catch(err => {
+      if (!this.closed) {
+        this.notify("error", { threadId, turnId: run.id, error: turnError(errorText(err)), willRetry: false });
+      }
+    });
     return { turn };
+  }
+
+  // Read failures belong to the bridge. Only the backend can finish a run.
+  async readTurnData(route, threadId, turnId, maxAttempts) {
+    for (let attempt = 1; !this.closed; attempt++) {
+      try {
+        return await this.v1Request("GET", route);
+      } catch (err) {
+        const status = err?.statusCode;
+        const permanent = status >= 400 && status < 500 && status !== 408 && status !== 429;
+        const willRetry = !permanent && attempt < maxAttempts;
+        if (!willRetry || attempt === 3) {
+          this.notify("error", { threadId, turnId, error: turnError(errorText(err)), willRetry });
+        }
+        if (!willRetry || this.closed) return;
+        await this.sleep(Math.min(30000, 500 * 2 ** (attempt - 1)));
+      }
+    }
   }
 
   async followTurn(threadId, run) {
     let state = run;
     const startedAt = Date.now();
-    try {
-      while (!this.closed && ACTIVE_RUN_STATES.has(state.state)) {
-        if (Date.now() - startedAt > MAX_TURN_WAIT_MS) {
-          state = { ...state, state: "failed", error: "the turn did not finish in time" };
-          break;
-        }
-        await this.sleep(this.pollIntervalMs);
-        state = await this.v1Request("GET", `/runs/${encodeURIComponent(run.id)}`);
-      }
-      if (this.closed) return;
-      const { messages = [] } = await this.v1Request(
-        "GET",
-        `/chats/${encodeURIComponent(threadId)}/messages?limit=200`
-      );
-      const items = [];
-      for (const message of messages) {
-        if (message.run_id !== run.id || message.item?.type !== "assistant") continue;
-        const text = typeof message.item.text === "string" ? message.item.text : "";
-        if (!text) continue;
-        const item = { type: "agentMessage", id: `${run.id}:${message.seq}`, text, phase: null, memoryCitation: null };
-        items.push(item);
-        this.notify("item/completed", { item, threadId, turnId: run.id, completedAtMs: Date.now() });
-      }
-      this.notify("turn/completed", { threadId, turn: turnFromRun(state, items) });
-    } catch (err) {
-      this.notify("turn/completed", {
-        threadId,
-        turn: turnFromRun({ ...state, state: "failed", error: errorText(err) }),
-      });
+    while (!this.closed && ACTIVE_RUN_STATES.has(state.state)) {
+      const slow = state.state === "needs_recovery" || Date.now() - startedAt >= SLOW_POLL_AFTER_MS;
+      await this.sleep(slow ? Math.max(SLOW_POLL_MS, this.pollIntervalMs) : this.pollIntervalMs);
+      state = await this.readTurnData(`/runs/${encodeURIComponent(run.id)}`, threadId, run.id, Infinity);
+      if (!state) return;
     }
+    if (this.closed) return;
+    const result = await this.readTurnData(
+      `/chats/${encodeURIComponent(threadId)}/messages?limit=200`, threadId, run.id, 3
+    );
+    if (this.closed) return;
+    const messages = Array.isArray(result?.messages) ? result.messages : null;
+    const items = [];
+    for (const message of messages || []) {
+      if (message?.run_id !== run.id || message.item?.type !== "assistant") continue;
+      const text = typeof message.item.text === "string" ? message.item.text : "";
+      if (!text) continue;
+      const item = { type: "agentMessage", id: `${run.id}:${message.seq}`, text, phase: null, memoryCitation: null };
+      items.push(item);
+      this.notify("item/completed", { item, threadId, turnId: run.id, completedAtMs: Date.now() });
+    }
+    this.notify("turn/completed", { threadId, turn: turnFromRun(state, items, messages ? "full" : "notLoaded") });
   }
 
   async interruptTurn(params) {
+    if (typeof params.threadId !== "string" || !params.threadId) {
+      throw new AppServerError(INVALID_PARAMS, "threadId is required");
+    }
     if (typeof params.turnId !== "string" || !params.turnId) {
       throw new AppServerError(INVALID_PARAMS, "turnId is required");
     }
-    await this.v1Request("POST", `/runs/${encodeURIComponent(params.turnId)}/cancel`);
+    const route = `/runs/${encodeURIComponent(params.turnId)}`;
+    const run = await this.v1Request("GET", route);
+    if (run?.id !== params.turnId || run.chat_id !== params.threadId) {
+      throw new AppServerError(INVALID_PARAMS, "turn does not belong to this thread");
+    }
+    if (this.closed) throw new AppServerError(INTERNAL_ERROR, "plugin connection is closed");
+    await this.v1Request("POST", `${route}/cancel`);
     return {};
   }
 }
 
 function readEnabledState(file) {
+  const enabled = new Map();
   try {
     const value = JSON.parse(fs.readFileSync(file, "utf8"));
-    return new Set(Array.isArray(value?.enabled) ? value.enabled.filter((id) => typeof id === "string") : []);
+    for (const record of Array.isArray(value?.enabled) ? value.enabled : []) {
+      // Legacy id-only records cannot identify which installation was approved.
+      if (typeof record === "string") enabled.set(record, null);
+      else if (typeof record?.id === "string" && typeof record.snapshot === "string" && SNAPSHOT_RE.test(record.snapshot)) {
+        enabled.set(record.id, record.snapshot);
+      }
+    }
   } catch {
-    return new Set();
+    // No saved approvals.
   }
+  return enabled;
 }
 
 function writeEnabledState(file, enabled) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const temp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(temp, JSON.stringify({ enabled: Array.from(enabled).sort() }, null, 2));
+  const records = Array.from(enabled, ([id, snapshot]) => ({ id, snapshot }));
+  fs.writeFileSync(temp, JSON.stringify({ enabled: records }, null, 2));
   fs.renameSync(temp, file);
 }
 
@@ -448,26 +486,47 @@ class DesktopPluginHost {
   }
 
   async discover() {
-    const { plugins = [] } = await this.v1Request("GET", "/extensions");
+    const { plugins } = await this.v1Request("GET", "/extensions");
+    if (!Array.isArray(plugins)) throw new Error("Invalid plugin catalog");
     const dataDir = this.getDataDir();
     const catalog = new Map();
     for (const plugin of plugins) {
       if (!isPlainObject(plugin) || typeof plugin.id !== "string") continue;
       if (typeof plugin.snapshot !== "string" || !SNAPSHOT_RE.test(plugin.snapshot)) continue;
       const root = path.join(dataDir, SNAPSHOT_DIR, plugin.snapshot);
+      const entry = { id: plugin.id, pluginName: plugin.name, snapshot: plugin.snapshot, root };
       try {
         const component = readDesktopComponent(root);
-        if (component) catalog.set(plugin.id, { id: plugin.id, pluginName: plugin.name, ...component });
+        if (component) catalog.set(plugin.id, { ...entry, ...component });
       } catch (err) {
-        catalog.set(plugin.id, { id: plugin.id, pluginName: plugin.name, root, invalid: errorText(err) });
+        catalog.set(plugin.id, { ...entry, invalid: errorText(err) });
       }
     }
     this.catalog = catalog;
-    for (const [id, instance] of this.active) {
+    // Reimports keep their id, but get a fresh snapshot. Never transfer an
+    // approval to another installation, even if the app missed the removal.
+    let changed = false;
+    for (const [id, snapshot] of this.enabled) {
       const entry = catalog.get(id);
-      if (!entry || entry.invalid || entry.main !== instance.main) await this.deactivate(id);
+      const instance = this.active.get(id);
+      if (!entry || entry.invalid || entry.snapshot !== snapshot || (instance && entry.main !== instance.main)) {
+        this.enabled.delete(id);
+        this.errors.delete(id);
+        changed = true;
+        await this.deactivate(id);
+      }
     }
+    if (changed) writeEnabledState(this.statePath, this.enabled);
     return catalog;
+  }
+
+  // The plugin details panel can be closed when a plugin is replaced or removed.
+  extensionChanged(id) {
+    return this.serialized(async () => {
+      if (!this.enabled.has(id)) return;
+      await this.discover();
+      this.onChange();
+    });
   }
 
   describe(entry) {
@@ -507,25 +566,30 @@ class DesktopPluginHost {
   restore() {
     return this.serialized(async () => {
       await this.discover();
-      for (const id of this.enabled) {
+      for (const id of this.enabled.keys()) {
         if (this.catalog.has(id) && !this.active.has(id)) await this.activate(id);
       }
       this.onChange();
     });
   }
 
-  setEnabled(id, enabled) {
+  setEnabled(id, enabled, expectedSnapshot) {
     return this.serialized(async () => {
       await this.discover();
       const entry = this.catalog.get(id);
       if (!entry) throw new Error("This plugin has no desktop component");
+      if (enabled && entry.invalid) throw new Error(entry.invalid);
+      if (enabled && expectedSnapshot !== undefined && expectedSnapshot !== entry.snapshot) {
+        throw new Error("This plugin was replaced. Review the new installation before enabling it.");
+      }
+      const next = new Map(this.enabled);
+      if (enabled) next.set(id, entry.snapshot);
+      else next.delete(id);
+      writeEnabledState(this.statePath, next);
+      this.enabled = next;
       if (enabled) {
-        this.enabled.add(id);
-        writeEnabledState(this.statePath, this.enabled);
         await this.activate(id);
       } else {
-        this.enabled.delete(id);
-        writeEnabledState(this.statePath, this.enabled);
         await this.deactivate(id);
         this.errors.delete(id);
       }
@@ -536,6 +600,7 @@ class DesktopPluginHost {
 
   runAction(id, actionId) {
     return this.serialized(async () => {
+      await this.discover();
       const instance = this.active.get(id);
       if (!instance || typeof instance.api.runAction !== "function") {
         throw new Error("This desktop component is not running");

@@ -2849,7 +2849,7 @@ export interface SubwakeDesktopBridge {
   v1OpenFile?(opts: { fileId: string; reveal?: boolean; workspaceRoot?: string | null }): Promise<{ ok: boolean; revealed?: boolean; opened?: boolean; path?: string }>;
   v1UploadLocalFile?(chatId: string, filePath: string): Promise<V1File>;
   listDesktopPlugins?(): Promise<DesktopPluginComponent[]>;
-  setDesktopPluginEnabled?(id: string, enabled: boolean): Promise<DesktopPluginComponent>;
+  setDesktopPluginEnabled?(id: string, enabled: boolean, snapshot: string): Promise<DesktopPluginComponent>;
   runDesktopPluginAction?(id: string, action: string): Promise<DesktopPluginComponent>;
   onDesktopPluginsChanged?(listener: () => void): () => void;
   v1StreamStart?(afterSeq?: number): Promise<{ ok: boolean; cursor: number }>;

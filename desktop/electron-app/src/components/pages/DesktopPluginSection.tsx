@@ -9,7 +9,7 @@ function errorMessage(err: unknown): string {
 }
 
 /** Enable switch, status and actions for a plugin's desktop component. */
-export function DesktopPluginSection({ pluginId }: { pluginId: string }) {
+export function DesktopPluginSection({ pluginId, snapshot }: { pluginId: string; snapshot: string }) {
   const { t } = useI18n();
   const [component, setComponent] = useState<DesktopPluginComponent | null>(null);
   const [busy, setBusy] = useState(false);
@@ -68,7 +68,7 @@ export function DesktopPluginSection({ pluginId }: { pluginId: string }) {
               type="button"
               className="cy-btn cy-btn-sm"
               disabled={busy}
-              onClick={() => void run(() => desktopBridge.setDesktopPluginEnabled(pluginId, !component.enabled))}
+              onClick={() => void run(() => desktopBridge.setDesktopPluginEnabled(pluginId, !component.enabled, snapshot))}
             >
               {component.enabled ? t("plugins.desktopDisable") : t("plugins.desktopEnable")}
             </button>

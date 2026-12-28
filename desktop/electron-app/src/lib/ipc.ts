@@ -424,10 +424,10 @@ export const desktopBridge = {
   },
   listDesktopPlugins: (): Promise<DesktopPluginComponent[]> =>
     getBridge().listDesktopPlugins ? getBridge().listDesktopPlugins!() : Promise.resolve([]),
-  setDesktopPluginEnabled: (id: string, enabled: boolean): Promise<DesktopPluginComponent> => {
+  setDesktopPluginEnabled: (id: string, enabled: boolean, snapshot: string): Promise<DesktopPluginComponent> => {
     const fn = getBridge().setDesktopPluginEnabled;
     if (!fn) return Promise.reject(new Error("Desktop plugins are unavailable"));
-    return fn(id, enabled);
+    return fn(id, enabled, snapshot);
   },
   runDesktopPluginAction: (id: string, action: string): Promise<DesktopPluginComponent> => {
     const fn = getBridge().runDesktopPluginAction;

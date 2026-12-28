@@ -805,8 +805,8 @@ const subwakeBridge = Object.freeze({
     return ipcRenderer.invoke("subwake:desktop-plugins-list");
   },
 
-  setDesktopPluginEnabled(id, enabled) {
-    return ipcRenderer.invoke("subwake:desktop-plugins-set-enabled", id, enabled);
+  setDesktopPluginEnabled(id, enabled, snapshot) {
+    return ipcRenderer.invoke("subwake:desktop-plugins-set-enabled", id, enabled, snapshot);
   },
 
   runDesktopPluginAction(id, action) {

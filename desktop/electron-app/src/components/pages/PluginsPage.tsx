@@ -922,7 +922,9 @@ export function PluginsPage({
                 <p className="cy-plugin-detail-desc">{selectedPlugin.description}</p>
               ) : null}
 
-              {selectedPlugin.snapshot ? <DesktopPluginSection pluginId={selectedPlugin.id} /> : null}
+              {selectedPlugin.snapshot ? (
+                <DesktopPluginSection key={selectedPlugin.snapshot} pluginId={selectedPlugin.id} snapshot={selectedPlugin.snapshot} />
+              ) : null}
 
               {/* Linked Skills */}
               <div className="cy-plugin-detail-section">

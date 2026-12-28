@@ -169,6 +169,128 @@ test("lists models and interrupts turns", async () => {
   assert.equal(models.data[0].displayName, "Model A");
   assert.equal(models.data[0].isDefault, true);
   assert.deepEqual(await bridge.request("turn/interrupt", { threadId: "chat-1", turnId: "run-1" }), {});
+  assert.equal(backend.calls.filter(c => c.route.endsWith("/cancel")).length, 1);
+});
+
+test("rejects missing or mismatched threads before sending a cancellation", async () => {
+  const backend = fakeBackend();
+  const bridge = new AppServerBridge(backend);
+  for (const threadId of [undefined, "", "other-chat"]) {
+    await assert.rejects(
+      bridge.request("turn/interrupt", { threadId, turnId: "run-1" }),
+      { code: -32602 }
+    );
+  }
+  assert.deepEqual(backend.calls.map(c => c.route), ["/runs/run-1"]);
+});
+
+test("overlapping turns keep the model selected before uploading attachments", async () => {
+  const backend = fakeBackend({ runStates: ["succeeded"] });
+  const upload = Promise.withResolvers();
+  const bridge = new AppServerBridge({
+    v1Request: backend.v1Request,
+    uploadLocalFile: () => upload.promise,
+    sleep: async () => {},
+  });
+  const first = bridge.request("turn/start", {
+    threadId: "chat-1", model: "model-a",
+    input: [{ type: "localImage", path: path.resolve("image.png") }],
+  });
+  await bridge.request("turn/start", {
+    threadId: "chat-1", model: "model-b", input: [{ type: "text", text: "next" }],
+  });
+  upload.resolve({ id: "image" });
+  await first;
+  bridge.close();
+  const runs = backend.calls.filter(c => c.method === "POST" && c.route.endsWith("/runs"));
+  assert.deepEqual(runs.map(c => [c.body.input.files, c.body.model_id]), [
+    [[], "model-b"], [["image"], "model-a"],
+  ]);
+});
+
+async function followRun({ runStates, read, sleep = async () => {} }) {
+  const backend = fakeBackend({ runStates });
+  const bridge = new AppServerBridge({
+    v1Request: (method, route) => {
+      read?.(route);
+      return backend.v1Request(method, route);
+    },
+    sleep,
+  });
+  const events = [];
+  bridge.onNotification(event => events.push(event));
+  await bridge.followTurn("chat-1", { id: "run-1", state: "queued" });
+  return events;
+}
+
+test("keeps watching a recoverable turn until the backend completes it", async () => {
+  const events = await followRun({ runStates: ["needs_recovery", "queued", "running", "succeeded"] });
+  assert.deepEqual(events.map(e => e.method), ["item/completed", "turn/completed"]);
+  assert.equal(events.at(-1).params.turn.status, "completed");
+});
+
+test("a long-running turn slows polling without inventing a terminal state", async t => {
+  let now = 0;
+  t.mock.method(Date, "now", () => now);
+  const delays = [];
+  const events = await followRun({
+    runStates: ["waiting_approval", "running", "succeeded"],
+    sleep: async ms => { delays.push(ms); now += 601000; },
+  });
+  assert.equal(events.at(-1).params.turn.status, "completed");
+  assert.ok(delays[1] > delays[0]);
+});
+
+test("retries transient run and message reads without repeating notifications", async () => {
+  const seen = new Set();
+  const events = await followRun({
+    runStates: ["succeeded"],
+    read(route) {
+      if (seen.has(route)) return;
+      seen.add(route);
+      throw new Error("temporarily unavailable");
+    },
+  });
+  assert.equal(seen.size, 2);
+  assert.deepEqual(events.map(e => e.method), ["item/completed", "turn/completed"]);
+  assert.equal(events.at(-1).params.turn.items[0].text, "Hello");
+  assert.equal(events.at(-1).params.turn.status, "completed");
+});
+
+test("exhausted message reads preserve the backend status and original error", async () => {
+  for (const [state, status] of [["succeeded", "completed"], ["failed", "failed"], ["cancelled", "interrupted"]]) {
+    let reads = 0;
+    const events = await followRun({
+      runStates: [state],
+      read(route) {
+        if (route.includes("/messages")) {
+          reads++;
+          throw new Error("message read failed");
+        }
+      },
+    });
+    assert.equal(reads, 3);
+    assert.deepEqual(events.map(e => e.method), ["error", "turn/completed"]);
+    assert.equal(events[0].params.willRetry, false);
+    const { turn } = events[1].params;
+    assert.equal(turn.status, status);
+    assert.equal(turn.itemsView, "notLoaded");
+    assert.deepEqual(turn.items, []);
+    assert.equal(turn.error?.message, state === "failed" ? "provider failed" : undefined);
+  }
+});
+
+test("closing a bridge during backoff stops reads and notifications", async () => {
+  let reads = 0;
+  const bridge = new AppServerBridge({
+    v1Request: async () => { reads++; throw new Error("offline"); },
+    sleep: async () => { if (reads > 0) bridge.close(); },
+  });
+  const events = [];
+  bridge.onNotification(event => events.push(event));
+  await bridge.followTurn("chat-1", { id: "run-1", state: "running" });
+  assert.equal(reads, 1);
+  assert.deepEqual(events, []);
 });
 
 test("rejects methods outside the desktop plugin subset", async () => {
@@ -228,7 +350,7 @@ test("runs enabled desktop components from plugin snapshots", async () => {
   assert.ok(fs.existsSync(context.plugin.storageDir));
   assert.ok(context.appServer.methods.includes("turn/start"));
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(userData, "desktop-plugins.json"), "utf8")), {
-    enabled: ["overlay-id"],
+    enabled: [{ id: "overlay-id", snapshot: "package-abc123" }],
   });
 
   await host.runAction("overlay-id", "show");
@@ -251,4 +373,89 @@ test("records start failures without enabling a broken component twice", async (
   assert.equal(result.enabled, true);
   assert.equal(result.active, false);
   assert.match(result.error, /activate/);
+});
+
+function installation(t) {
+  const dataDir = tempDir();
+  t.after(() => fs.rmSync(dataDir, { recursive: true, force: true }));
+  const events = [];
+  let plugins = [];
+  const install = snapshot => {
+    writePlugin(path.join(dataDir, "installed-plugins", snapshot), { main: "./desktop/main.cjs" });
+    plugins = [{ id: "same-id", name: "overlay", snapshot }];
+  };
+  const host = () => new DesktopPluginHost({
+    v1Request: async () => ({ plugins }),
+    getDataDir: () => dataDir,
+    userDataDir: dataDir,
+    requireModule: () => ({
+      activate(ctx) {
+        events.push("start:" + path.basename(ctx.plugin.root));
+        return { deactivate: () => events.push("stop") };
+      },
+    }),
+  });
+  install("package-first");
+  return {
+    host, install, events,
+    uninstall: () => { plugins = []; },
+    state: path.join(dataDir, "desktop-plugins.json"),
+  };
+}
+
+test("restores the approved snapshot across restarts but rejects a replacement while offline", async t => {
+  const f = installation(t);
+  const first = f.host();
+  await first.setEnabled("same-id", true, "package-first");
+  await first.shutdown();
+  const second = f.host();
+  await second.restore();
+  assert.equal((await second.list())[0].active, true);
+  await second.shutdown();
+  f.install("package-next");
+  const third = f.host();
+  await third.restore();
+  assert.equal((await third.list())[0].enabled, false);
+  assert.deepEqual(f.events, ["start:package-first", "stop", "start:package-first", "stop"]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.state, "utf8")).enabled, []);
+});
+
+test("uninstall stops the running plugin without opening its details and clears saved approval", async t => {
+  const f = installation(t);
+  const host = f.host();
+  await host.setEnabled("same-id", true, "package-first");
+  f.uninstall();
+  await host.extensionChanged("same-id");
+  assert.deepEqual(f.events, ["start:package-first", "stop"]);
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.state, "utf8")).enabled, []);
+  f.install("package-next");
+  const restarted = f.host();
+  await restarted.restore();
+  const [row] = await restarted.list();
+  assert.equal(row.enabled, false);
+  assert.equal(row.active, false);
+});
+
+test("a live update stops the old plugin and requires approval for the displayed snapshot", async t => {
+  const f = installation(t);
+  const host = f.host();
+  await host.setEnabled("same-id", true, "package-first");
+  f.install("package-next");
+  const [row] = await host.list();
+  assert.equal(row.enabled, false);
+  assert.equal(row.active, false);
+  await assert.rejects(host.setEnabled("same-id", true, "package-first"), /replaced/);
+  assert.equal((await host.setEnabled("same-id", true, "package-next")).active, true);
+  assert.deepEqual(f.events, ["start:package-first", "stop", "start:package-next"]);
+  await host.shutdown();
+});
+
+test("legacy id-only settings cannot enable an unverified installation", async t => {
+  const f = installation(t);
+  fs.writeFileSync(f.state, JSON.stringify({ enabled: ["same-id"] }));
+  const host = f.host();
+  await host.restore();
+  assert.equal((await host.list())[0].enabled, false);
+  assert.deepEqual(f.events, []);
+  assert.deepEqual(JSON.parse(fs.readFileSync(f.state, "utf8")).enabled, []);
 });
