@@ -2967,27 +2967,36 @@ async fn fetch_incoming_media(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| item.file.clone());
 
+    let native = client.native.selected();
     if !item.file.is_empty() {
-        if item.kind == "image" {
-            if let Ok((local, url)) = client
+        let lookup = if item.kind == "image" {
+            client
                 .get_image_file(&cfg.onebot_url, &cfg.onebot_token, &item.file)
                 .await
-            {
+                .map(|(local, url)| (local, url, None))
+        } else {
+            client
+                .get_file_path(&cfg.onebot_url, &cfg.onebot_token, &item.file)
+                .await
+        };
+        match lookup {
+            Ok((local, url, name)) => {
                 local_path = local;
-                if url.is_some() {
-                    fallback_url = url;
+                fallback_url = url.or(fallback_url);
+                if let Some(name) = name {
+                    resolved_name = name;
                 }
             }
-        } else if let Ok((local, url, name)) = client
-            .get_file_path(&cfg.onebot_url, &cfg.onebot_token, &item.file)
-            .await
-        {
-            local_path = local;
-            if url.is_some() {
-                fallback_url = url;
-            }
-            if let Some(n) = name {
-                resolved_name = n;
+            Err(_) if fallback_url.is_some() => {}
+            // These messages enter the chat. Never forward raw SDK/OneBot
+            // errors, which may include paths, URLs or credentials.
+            Err(error) => {
+                return Err(Fault::upstream(match (native, error.code) {
+                    (false, _) => "OneBot 获取附件失败",
+                    (true, "conflict") => "原生 QQ 连接或附件访问权限已变化",
+                    (true, "invalid_request") => "原生 QQ 附件记录无效或已过期",
+                    (true, _) => "原生 QQ 附件下载或校验失败",
+                }));
             }
         }
     }
@@ -2995,8 +3004,8 @@ async fn fetch_incoming_media(
     if let Some(local) = local_path {
         let path = Path::new(&local);
         let mut roots = vec![store.root.join("qq-bridge/onebot/downloads")];
-        if client.native.selected() {
-            roots = vec![store.root.join("qq-bridge/native/account/downloads")];
+        if native {
+            roots = vec![super::native::downloads_dir(&store.root)];
         } else {
             if let Some(dir) = effective_napcat_dir(store, cfg) {
                 roots.push(dir.join("napcat/cache"));
@@ -3028,6 +3037,9 @@ async fn fetch_incoming_media(
             }
             return Ok(resolved_name);
         }
+        if fallback_url.is_none() {
+            return Err(Fault::upstream("QQ 本地附件无法读取或不在允许的下载目录内"));
+        }
     }
 
     if let Some(url) = fallback_url {
@@ -3035,7 +3047,7 @@ async fn fetch_incoming_media(
         return Ok(resolved_name);
     }
 
-    Err(Fault::missing("OneBot 未返回可用本地路径或下载链接"))
+    Err(Fault::upstream("QQ 未返回可用本地路径或下载链接"))
 }
 
 fn open_incoming_local_file(root: &Path, path: &Path) -> Result<std::fs::File> {

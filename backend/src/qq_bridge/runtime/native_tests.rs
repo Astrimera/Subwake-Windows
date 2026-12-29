@@ -109,11 +109,45 @@ async fn large_attachments_survive_spooling_and_receipt_without_inlining() -> an
     assert!(saved.inline.is_none());
     check_copy(&saved.disk_path)?;
     std::fs::remove_file(&source)?;
-    assert!(receive_attachment(
+    let failure = receive_attachment(
         &store, &client, &cfg, &item, &inbox, "test_1", ATTACH_STORE_BUDGET,
-    ).await.is_err());
+    ).await.err().expect("missing file must not be accepted");
+    assert!(failure.message.contains("本地附件无法读取"));
     mock.abort();
     assert_eq!(std::fs::read_dir(&inbox)?.count(), 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn attachment_lookup_does_not_expose_raw_provider_errors() -> anyhow::Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = Store::open(tmp.path().into()).await?;
+    let inbox = store.root.join("inbox");
+    let client = OneBotClient::new()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let cfg = QqBridgeConfig {
+        onebot_url: format!("http://{}", listener.local_addr()?),
+        ..Default::default()
+    };
+    let app = Router::new().route("/get_image", post(|| async {
+        Json(json!({"status":"failed","retcode":1,"message":"private-test-url"}))
+    }));
+    let mock = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let item = crate::qq_bridge::media::IncomingSegmentMedia {
+        kind: "image".into(), file: "fixture".into(), name: None, url: None,
+    };
+    for source in ["OneBot", "原生 QQ"] {
+        if source == "原生 QQ" {
+            client.native.select();
+        }
+        let error = receive_attachment(
+            &store, &client, &cfg, &item, &inbox, "test", ATTACH_STORE_BUDGET,
+        ).await.err().expect("failed lookup must not be accepted");
+        assert!(error.message.starts_with(source));
+        assert!(!error.message.contains("private-test-url"));
+    }
+    mock.abort();
+    assert_eq!(std::fs::read_dir(&inbox)?.count(), 0);
     Ok(())
 }
 

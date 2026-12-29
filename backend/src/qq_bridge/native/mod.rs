@@ -25,6 +25,10 @@ use tokio::{
 
 type Pending = Arc<SyncMutex<HashMap<u64, oneshot::Sender<std::result::Result<Value, String>>>>>;
 
+pub(super) fn downloads_dir(root: &std::path::Path) -> std::path::PathBuf {
+    root.join("qq-bridge").join("native").join("account").join("downloads")
+}
+
 #[derive(Clone, Default)]
 pub(crate) struct NativeClient {
     inner: Arc<Inner>,

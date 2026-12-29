@@ -2,7 +2,18 @@ use super::NativeClient;
 use crate::error::{Fault, Result};
 use crate::qq_bridge::{config, media::safe_filename, onebot::HistoryPage, runtime::json_id};
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+fn verified_download(mut response: Value, target: &Path, name: String) -> Result<Value> {
+    // Node's path.resolve normalizes Windows separators. Compare components,
+    // then use only our own destination for the subsequent scoped open.
+    if response["file"].as_str().map(Path::new) != Some(target) {
+        return Err(Fault::upstream("QQ 下载目标不匹配"));
+    }
+    response["file"] = json!(target);
+    response["file_name"] = name.into();
+    Ok(response)
+}
 
 impl NativeClient {
     pub(in crate::qq_bridge) async fn send_group_text(
@@ -125,19 +136,13 @@ impl NativeClient {
                     reference["name"].as_str().unwrap_or("attachment.bin"),
                     "attachment.bin",
                 );
-                let path = store
-                    .root
-                    .join("qq-bridge/native/account/downloads")
+                let path = super::downloads_dir(&store.root)
                     .join(format!("{}_{}", &id[7..], name));
-                let mut response = self.call("download", json!({
+                let response = self.call("download", json!({
                     "msg_id":reference["msg_id"],"element_id":reference["element_id"],"peer_uid":reference["peer_uid"],
                     "path":path,"expected_bytes":reference["bytes"],"online":reference["online"],
                 })).await?;
-                if response["file"].as_str() != path.to_str() {
-                    return Err(Fault::upstream("QQ 下载目标不匹配"));
-                }
-                response["file_name"] = name.into();
-                Ok(response)
+                verified_download(response, &path, name)
             }
             _ => Err(Fault::invalid("原生 QQ 不支持该接口")),
         }
@@ -190,5 +195,42 @@ impl NativeClient {
         self.call(if image {"send_image"} else {"send_file"}, json!({
             "uin":uin,"path":path,"name":name,"expected_bytes":bytes,
         })).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn node_resolved_download_matches_windows_target_with_mixed_separators() {
+        let root = Path::new(r"C:\Subwake Data");
+        let old_dir = root.join("qq-bridge/native/account/downloads");
+        let dir = super::super::downloads_dir(root);
+        for name in ["测试 文档.docx", "图片.png"] {
+            let leaf = format!("abc_{name}");
+            let target = old_dir.join(&leaf);
+            let reported = dir.join(&leaf);
+            assert_ne!(target.as_os_str(), reported.as_os_str());
+            let result = verified_download(json!({"file":reported}), &target, name.into()).unwrap();
+            assert_eq!(result["file"], json!(target));
+            assert_eq!(result["file_name"], name);
+        }
+    }
+
+    #[test]
+    fn download_requires_the_exact_assigned_file() {
+        let dir = std::env::temp_dir().join("downloads");
+        let target = dir.join("abc_report.docx");
+        for other in [
+            json!(dir.join("def_report.docx")),
+            json!(dir.join("../elsewhere/abc_report.docx")),
+            json!(dir.join("sub/../abc_report.docx")),
+            json!("abc_report.docx"),
+            Value::Null,
+        ] {
+            assert!(verified_download(json!({"file":other}), &target, "report.docx".into()).is_err());
+        }
     }
 }
