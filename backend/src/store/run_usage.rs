@@ -238,7 +238,16 @@ pub(super) async fn record(
         && !calls.is_empty()
     {
         let rate = super::usage_budget::cache_window(db, &root).await?;
-        window.paused = rate.low();
+        let mode = super::usage_budget::read_cache_guard_settings(&mut *db)
+            .await?
+            .mode;
+        if rate.low() && mode == super::usage_budget::CacheGuardMode::DailyReport {
+            super::usage_budget::record_low_cache_incident(db, run, &root, "cache_hit_rate", &rate)
+                .await?;
+            window.paused = false;
+        } else {
+            window.paused = rate.low();
+        }
         Some(rate)
     } else {
         None

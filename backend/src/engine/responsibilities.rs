@@ -67,6 +67,11 @@ impl Service {
             }
         }
 
+        // 3. Dispatch daily cache-hit-rate report to the Global Coordinator if enabled and due.
+        if let Err(err) = self.store.poll_cache_guard_daily_report(ts).await {
+            tracing::warn!(%err, "could not dispatch daily cache guard report");
+        }
+
         Ok(())
     }
 

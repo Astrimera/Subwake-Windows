@@ -19,6 +19,7 @@ export function settingsShortcuts(t: ReturnType<typeof useI18n>["t"], developerM
   }
   return [
     item("permissions", t("v1.supervision"), "自动监督 审核 监督模型 审批 审查 命令 记录 auto supervision supervisor reviewer command approval", "supervision"),
+    item("permissions", t("v1.cacheGuardTitle"), "缓存 命中率 监测 实时打断 定时汇报 总控 用量保护 cache hit rate guard interrupt daily report", "cache-guard"),
     item("permissions", t("settings.navPermissions"), "权限 沙箱 文件写入 只读 完全访问 规则 审批 sandbox shell permission full access read only policy"),
     item("architecture", t("settings.architecture.title"), "架构 上下文 压缩 账本 阈值 原生 模式 codex subwake beta v0.1 mode architecture context compaction threshold"),
     item("orchestration", t("settings.navOrchestration"), "多模型协同 任务分配 子代理 编排 分工 路由 orchestration multi model routing subagent"),

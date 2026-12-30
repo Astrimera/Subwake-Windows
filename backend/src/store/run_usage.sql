@@ -49,3 +49,22 @@ CREATE TABLE IF NOT EXISTS archived_context_windows (
     history_revision INTEGER NOT NULL,
     measurement TEXT NOT NULL CHECK (json_valid(measurement))
 );
+
+-- Unreported low-cache incidents recorded in daily_report mode.
+-- Aggregated per (chat_id, trigger) while reported_at IS NULL.
+CREATE TABLE IF NOT EXISTS cache_guard_incidents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id TEXT NOT NULL REFERENCES chats(id) ON DELETE CASCADE,
+    trigger TEXT NOT NULL,
+    occurrences INTEGER NOT NULL DEFAULT 1,
+    samples INTEGER NOT NULL,
+    avg_input INTEGER NOT NULL,
+    measured_input INTEGER NOT NULL,
+    cached INTEGER NOT NULL,
+    min_hit_percent INTEGER NOT NULL,
+    first_seen_at INTEGER NOT NULL,
+    last_seen_at INTEGER NOT NULL,
+    reported_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS cache_guard_incidents_unreported
+    ON cache_guard_incidents(reported_at, chat_id, trigger);

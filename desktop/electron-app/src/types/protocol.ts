@@ -2343,6 +2343,12 @@ export interface V1AgentArchitectureSettings {
   retain_recent_tokens: number;
 }
 
+export type V1CacheGuardMode = "interrupt" | "daily_report";
+
+export interface V1CacheGuardSettings {
+  mode: V1CacheGuardMode;
+}
+
 export interface V1SummarySettings {
   model_id: string | null;
   automatic: boolean;

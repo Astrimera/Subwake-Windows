@@ -2,6 +2,7 @@ import { desktopBridge, makeRequestId } from "./ipc";
 import type {
   V1AgentArchitectureSettings,
   V1Approval,
+  V1CacheGuardSettings,
   V1Capabilities,
   V1Chat,
   V1ChatgptAuthStatus,
@@ -163,6 +164,10 @@ export const v1Api = {
     v1Call<V1AgentArchitectureSettings>("GET", "/agent-architecture", undefined, { signal }),
   setAgentArchitecture: (settings: V1AgentArchitectureSettings) =>
     v1Call<V1AgentArchitectureSettings>("PUT", "/agent-architecture", settings),
+  getCacheGuardSettings: (signal?: AbortSignal) =>
+    v1Call<V1CacheGuardSettings>("GET", "/cache-guard-settings", undefined, { signal }),
+  setCacheGuardSettings: (settings: V1CacheGuardSettings) =>
+    v1Call<V1CacheGuardSettings>("PUT", "/cache-guard-settings", settings),
   getPromptInjection: (signal?: AbortSignal) =>
     v1Call<V1PromptInjectionView>("GET", "/prompt-injection", undefined, { signal }),
   updatePromptInjection: (settings: V1PromptInjectionSettings) =>

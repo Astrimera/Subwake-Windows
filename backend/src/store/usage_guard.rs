@@ -276,6 +276,11 @@ mod tests {
     #[tokio::test]
     async fn pause_survives_recovery_and_resumes_once_without_granting_a_tool() -> Result<()> {
         let (_dir, store) = fresh().await?;
+        store
+            .set_cache_guard_settings(crate::store::CacheGuardSettings {
+                mode: crate::store::CacheGuardMode::Interrupt,
+            })
+            .await?;
         store.submit("top", prompt("usage", "inspect")).await?;
         let run = claim(&store).await?;
         store.apply_inputs(&run).await?;
@@ -382,6 +387,11 @@ mod tests {
     }
 
     async fn paused_worker(store: &Store) -> Result<(Run, Run)> {
+        store
+            .set_cache_guard_settings(crate::store::CacheGuardSettings {
+                mode: crate::store::CacheGuardMode::Interrupt,
+            })
+            .await?;
         store.submit("top", prompt("parent", "inspect")).await?;
         let parent = claim(store).await?;
         store.apply_inputs(&parent).await?;

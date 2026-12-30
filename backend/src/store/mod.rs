@@ -91,6 +91,7 @@ pub use summaries::{Summary, SummarySettings};
 pub use task_followup::ChatFollowUp;
 pub use tasks::{Task, TaskCheck, TaskSpec};
 pub(crate) use tasks::validate_check_id;
+pub(crate) use usage_budget::{CacheGuardMode, CacheGuardSettings};
 
 pub(crate) async fn emit(
     db: &mut SqliteConnection,

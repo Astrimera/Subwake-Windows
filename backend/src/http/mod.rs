@@ -74,6 +74,10 @@ fn api_routes() -> Router<Arc<Service>> {
             get(global_permissions).patch(update_permissions),
         )
         .route(
+            "/cache-guard-settings",
+            get(cache_guard_settings).put(update_cache_guard_settings),
+        )
+        .route(
             "/intensity-settings",
             get(intensity_settings).put(update_intensity_settings).layer(DefaultBodyLimit::disable()),
         )
@@ -234,6 +238,7 @@ async fn capabilities() -> Json<Value> {
         "codex_agent_mode",
         "manual_prompt_injection",
         "subwake_browser",
+        "cache_guard_settings",
     ];
     if !crate::store::commitments::accepting_new() {
         features.push("followups_readonly");
@@ -332,6 +337,19 @@ async fn update_permissions(
         tracing::warn!(%error, "Could not refresh suspended tool sessions after a permission change");
     }
     Ok(Json(updated))
+}
+
+async fn cache_guard_settings(
+    State(service): State<Arc<Service>>,
+) -> Result<Json<crate::store::CacheGuardSettings>> {
+    Ok(Json(service.store.cache_guard_settings().await?))
+}
+
+async fn update_cache_guard_settings(
+    State(service): State<Arc<Service>>,
+    Body(settings): Body<crate::store::CacheGuardSettings>,
+) -> Result<Json<crate::store::CacheGuardSettings>> {
+    Ok(Json(service.store.set_cache_guard_settings(settings).await?))
 }
 
 async fn intensity_settings(

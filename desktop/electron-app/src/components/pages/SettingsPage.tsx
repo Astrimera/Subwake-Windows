@@ -51,6 +51,7 @@ import { apiProviderName, modelLabel } from "../../lib/modelSelection";
 import { WIRE_OPTIONS, discoveryEfforts, discoveryKey, isNativeWire, suggestServiceWire, wireLabel } from "../../lib/modelWire";
 import { useModelFilter } from "../ModelFilter";
 import { ModelProbeStatus } from "../ModelProbeStatus";
+import { CacheGuardSettingsCard } from "./CacheGuardSettingsCard";
 import { UpdateSettings } from "./UpdateSettings";
 import {
   apiRequest,
@@ -5554,6 +5555,7 @@ export function SettingsPage({
             </div>
           </section>
         )}
+        <CacheGuardSettingsCard disabled={!backendReady} />
       </>
     );
   };
