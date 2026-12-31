@@ -41,7 +41,23 @@ pub async fn choose(
 ) -> Result<Model> {
     validate_requirements(required)?;
     if required.is_empty() || explicit.is_some() {
-        let model = select_model(db, explicit.or(preferred), effort).await?;
+        let model = if let Some(explicit_id) = explicit {
+            let m = select_model(db, Some(explicit_id), effort).await?;
+            if m.spec.paused {
+                return Err(Fault::conflict(format!(
+                    "model '{}' is paused; resume it in Models & API or select another model",
+                    m.spec.name
+                )));
+            }
+            m
+        } else if let Some(preferred_id) = preferred {
+            match select_model(db, Some(preferred_id), effort).await {
+                Ok(m) if !m.spec.paused => m,
+                _ => select_model(db, None, effort).await?,
+            }
+        } else {
+            select_model(db, None, effort).await?
+        };
         if effort.is_some() || !required.is_empty() {
             let profile = read(db, &model).await?;
             if effort.is_some_and(|level| !profile.permits_effort(model.spec.canonical_effort(level))) {
@@ -66,7 +82,11 @@ pub async fn choose(
 }
 
 async fn ranked_models(db: &mut SqliteConnection) -> Result<Vec<Model>> {
-    let mut models = select_models(db).await?;
+    let mut models: Vec<Model> = select_models(db)
+        .await?
+        .into_iter()
+        .filter(|m| !m.spec.paused)
+        .collect();
     let order = ModelPreferences::read(db).await?;
     models.sort_by_key(|model| {
         order
@@ -84,6 +104,9 @@ async fn eligible(
     required: &[String],
     effort: Option<&str>,
 ) -> Result<bool> {
+    if model.spec.paused {
+        return Ok(false);
+    }
     if effort.is_some_and(|level| !model.spec.efforts.iter().any(|value| value == model.spec.canonical_effort(level))) {
         return Ok(false);
     }
@@ -100,7 +123,11 @@ pub(crate) async fn preferred_task_model(
     required: &[String],
     effort: Option<&str>,
 ) -> Result<Option<String>> {
-    let models = select_models(db).await?;
+    let models: Vec<Model> = select_models(db)
+        .await?
+        .into_iter()
+        .filter(|m| !m.spec.paused)
+        .collect();
     for id in ModelPreferences::read(db)
         .await?
         .preferences

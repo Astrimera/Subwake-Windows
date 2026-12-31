@@ -191,7 +191,13 @@ impl Service {
                 }
             }
         }
-        let models = self.store.models().await?;
+        let models: Vec<_> = self
+            .store
+            .models()
+            .await?
+            .into_iter()
+            .filter(|m| !m.spec.paused)
+            .collect();
         if models.is_empty() {
             return Err(Fault::invalid("configure a model for summaries"));
         }

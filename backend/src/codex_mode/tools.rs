@@ -1268,7 +1268,13 @@ pub async fn execute_codex_multi_agent(
                 settings.acp_worker_id = None;
             }
             let model = if let Some(selected) = args["model"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                let configured = service.store.models().await?;
+                let configured: Vec<_> = service
+                    .store
+                    .models()
+                    .await?
+                    .into_iter()
+                    .filter(|m| !m.spec.paused)
+                    .collect();
                 if configured.iter().any(|m| m.id == selected) {
                     selected.to_owned()
                 } else {

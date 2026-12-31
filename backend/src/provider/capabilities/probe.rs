@@ -26,7 +26,7 @@ impl Store {
         id: &str,
         input: ProbeInput,
     ) -> Result<Capabilities> {
-        let selected = self.resolve_model(client, id).await?;
+        let selected = self.resolve_model_for_probe(client, id).await?;
         let requested = known_checks(&selected, input)?;
         let results = stream::iter(requested.into_iter().map(|key| {
             let selected = &selected;

@@ -231,6 +231,9 @@ pub struct ModelSpec {
     /// Optional server-delivered default collaboration mode text (`model_messages.collaboration_modes.default`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub collaboration_mode_default: Option<String>,
+    /// When true, the model stays registered in Settings/Models but is excluded from invocation and routing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub paused: bool,
 }
 
 pub fn normalize_chatgpt_service_tier(raw: Option<&str>, model: &ModelSpec) -> Option<String> {

@@ -87,7 +87,7 @@ impl Request {
         let mut model_name = String::new();
         let mut model_binding = String::new();
         match select_model(db, Some(&model_id), None).await {
-            Ok(model) => {
+            Ok(model) if !model.spec.paused => {
                 model_name = model.spec.name.clone();
                 model_binding = binding(&model)?;
                 let executor = select_model(db, Some(&run.model_id), None).await;
@@ -105,7 +105,7 @@ impl Request {
                     fallback = Some("unavailable");
                 }
             }
-            Err(_) => fallback = Some("unavailable"),
+            Ok(_) | Err(_) => fallback = Some("unavailable"),
         }
         let intent: Option<String> = sqlx::query_scalar(
             "SELECT json_extract(item,'$.text') FROM inputs

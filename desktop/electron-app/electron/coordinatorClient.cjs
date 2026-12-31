@@ -107,6 +107,7 @@ const V1_ROUTE_RULES = [
 
   { pattern: /^\/models$/, methods: new Set(["GET", "POST"]) },
   { pattern: /^\/models\/[^/]+$/, methods: new Set(["PUT", "DELETE"]) },
+  { pattern: /^\/models\/[^/]+\/paused$/, methods: new Set(["PUT"]) },
   { pattern: /^\/models\/[^/]+\/probe$/, methods: new Set(["POST"]) },
   {
     pattern: /^\/models\/[^/]+\/capabilities$/,

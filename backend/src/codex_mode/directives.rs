@@ -43,7 +43,11 @@ pub(super) async fn append(
                     .any(|role| settings.roles.get(*role).model_id.is_some()))
         {
             let mut db = store.pool.acquire().await?;
-            let models = crate::provider::registry::select_models(&mut db).await?;
+            let models: Vec<_> = crate::provider::registry::select_models(&mut db)
+                .await?
+                .into_iter()
+                .filter(|m| !m.spec.paused)
+                .collect();
             let mut lines = Vec::new();
             for entry in &models {
                 let rank = prefs

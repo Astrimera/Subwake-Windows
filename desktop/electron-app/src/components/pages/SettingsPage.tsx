@@ -937,6 +937,9 @@ export function SettingsPage({
   const [v1ProbingModelIds, setV1ProbingModelIds] = useState<Set<string>>(
     () => new Set()
   );
+  const [v1PausingModelIds, setV1PausingModelIds] = useState<Set<string>>(
+    () => new Set()
+  );
   const [v1BatchProbeRunning, setV1BatchProbeRunning] = useState(false);
   const [v1BatchProbeProgress, setV1BatchProbeProgress] =
     useState<BatchModelProbeProgress | null>(null);
@@ -1764,8 +1767,43 @@ export function SettingsPage({
     v1BatchProbeAbortRef.current?.abort();
   }, []);
 
+  const handleTogglePauseV1Model = useCallback(
+    async (model: V1Model) => {
+      const nextPaused = !model.spec.paused;
+      setV1PausingModelIds((prev) => {
+        const next = new Set(prev);
+        next.add(model.id);
+        return next;
+      });
+      try {
+        const updated = await v1Api.setModelPaused(model.id, nextPaused);
+        setV1ModelsList((prev) =>
+          prev.map((item) => (item.id === model.id ? { ...item, spec: updated.spec } : item))
+        );
+        await loadV1ModelsSection();
+        await onV1RefreshRef.current?.();
+        connectionsUpdatedRef.current();
+        notifyRef.current?.(
+          t(nextPaused ? "v1.modelPausedToast" : "v1.modelResumedToast", {
+            name: model.spec.name,
+          }),
+          "success"
+        );
+      } catch (err) {
+        notifyRef.current?.(errorMessage(err), "error");
+      } finally {
+        setV1PausingModelIds((prev) => {
+          const next = new Set(prev);
+          next.delete(model.id);
+          return next;
+        });
+      }
+    },
+    [loadV1ModelsSection, t]
+  );
+
   const handleProbeAllV1Models = useCallback(async () => {
-    const ids = modelFilter.visible.map((m) => m.id);
+    const ids = modelFilter.visible.filter((m) => !m.spec.paused).map((m) => m.id);
     if (ids.length === 0 || v1BatchProbeRunning) return;
 
     v1BatchProbeAbortRef.current?.abort();
@@ -4102,15 +4140,22 @@ export function SettingsPage({
                 const isLoadingCaps = v1LoadingCapsId === model.id;
                 const isProbingCaps = v1ProbingCapsId === model.id;
                 const features = v1ModelFeatureKeys(model);
+                const isPaused = Boolean(model.spec.paused);
+                const isTogglingPause = v1PausingModelIds.has(model.id);
 
                 return (
-                  <div key={model.id} className="cy-custom-model-item">
+                  <div key={model.id} className={cn("cy-custom-model-item", isPaused && "is-paused")}>
                     <div className="cy-custom-model-top">
                       <div className="cy-custom-model-info">
                         <div className="cy-custom-model-name-row">
                           <span className="cy-custom-model-name">
                             {model.spec.name}
                           </span>
+                          {isPaused && (
+                            <span className="cy-pill" data-tone="warn">
+                              {t("v1.modelPausedBadge")}
+                            </span>
+                          )}
                           <span className="cy-pill cy-protocol-pill">
                             {protocolLabel}
                           </span>
@@ -4207,6 +4252,18 @@ export function SettingsPage({
                           </>
                         ) : (
                           <>
+                            <button
+                              type="button"
+                              role="switch"
+                              aria-checked={!isPaused}
+                              aria-label={`${isPaused ? t("v1.resumeModelToggle") : t("v1.pauseModelToggle")} ${model.spec.name}`}
+                              title={isPaused ? t("v1.resumeModelToggle") : t("v1.pauseModelToggle")}
+                              className="cy-switch cy-switch-sm cy-model-pause-switch"
+                              disabled={modelsBusy || isTogglingPause}
+                              onClick={() => void handleTogglePauseV1Model(model)}
+                            >
+                              <span className="cy-switch-thumb" />
+                            </button>
                             <button
                               type="button"
                               className="cy-btn cy-btn-sm"

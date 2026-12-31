@@ -688,6 +688,7 @@ fn parse_chatgpt_models_catalog(body: &Value, base_url: &str) -> Vec<ModelSpec> 
             base_instructions,
             persistent_instructions,
             collaboration_mode_default,
+            paused: false,
         };
         // Persistent is a Subwake scheduling mode. Never advertise a hosted
         // clock or a special reasoning level merely because Astra is listed.
@@ -763,6 +764,13 @@ impl Store {
                 {
                     spec.name = alias;
                 }
+                let saved_paused: i64 = sqlx::query_scalar(
+                    "SELECT COALESCE(json_extract(spec,'$.paused'), 0) FROM models WHERE id=?",
+                )
+                .bind(existing_id)
+                .fetch_one(&mut *tx)
+                .await?;
+                spec.paused = saved_paused != 0;
                 let spec_json = serde_json::to_string(&spec)?;
                 let change = sqlx::query("UPDATE models SET spec=? WHERE id=? AND spec<>?")
                     .bind(&spec_json)

@@ -431,7 +431,11 @@ impl Store {
         let mut db = self.pool.acquire().await?;
         let global = read_global(&mut db).await?;
         let effective = global.resolve(task_model, task_precision, chat);
-        let mut models = select_models(&mut db).await?;
+        let mut models: Vec<Model> = select_models(&mut db)
+            .await?
+            .into_iter()
+            .filter(|m| !m.spec.paused)
+            .collect();
         for model in &mut models {
             if !model.spec.efforts.is_empty() {
                 let profile = crate::provider::capabilities::read(&mut db, model).await?;
@@ -747,6 +751,7 @@ mod tests {
                 base_instructions: None,
                 persistent_instructions: None,
                 collaboration_mode_default: None,
+                paused: false,
             },
             encrypted_key: false,
             service_id: None,

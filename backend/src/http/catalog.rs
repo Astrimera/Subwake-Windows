@@ -18,6 +18,7 @@ pub fn routes() -> Router<Arc<Service>> {
     Router::new()
         .route("/models", get(models).post(create_model))
         .route("/models/{id}", put(update_model).delete(remove_model))
+        .route("/models/{id}/paused", put(set_model_paused))
         .route("/models/{id}/probe", post(probe))
         .route("/model-preferences/default", put(set_default_model))
         .route(
@@ -115,6 +116,18 @@ async fn update_model(
 ) -> Result<Json<Value>> {
     Ok(Json(json!(s.store.save_model_with_policy(Some(&id), body, agent.is_some()).await?)))
 }
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelPausedInput {
+    paused: bool,
+}
+async fn set_model_paused(
+    State(s): State<Arc<Service>>,
+    Path(id): Path<String>,
+    Body(body): Body<ModelPausedInput>,
+) -> Result<Json<Value>> {
+    Ok(Json(json!(s.store.set_model_paused(&id, body.paused).await?)))
+}
 async fn remove_model(
     State(s): State<Arc<Service>>,
     Path(id): Path<String>,
@@ -124,7 +137,7 @@ async fn remove_model(
 async fn probe(State(s): State<Arc<Service>>, Path(id): Path<String>) -> Result<Json<Value>> {
     let ticket = s.store.begin_connection_probe(&id).await?;
     let outcome = tokio::time::timeout(Duration::from_secs(25), async {
-        let selected = s.store.resolve_model(&s.client, &id).await?;
+        let selected = s.store.resolve_model_for_probe(&s.client, &id).await?;
         ticket.check_model(&selected.model)?;
         test_connection(&s, &selected).await
     })

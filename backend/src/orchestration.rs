@@ -656,7 +656,11 @@ impl Store {
         if !settings.enabled {
             return Ok(String::new());
         }
-        let models = select_models(&mut db).await?;
+        let models: Vec<Model> = select_models(&mut db)
+            .await?
+            .into_iter()
+            .filter(|m| !m.spec.paused)
+            .collect();
         Ok(format_orchestration_prompt(
             tier, task_kind, &settings, &models,
         ))
@@ -883,6 +887,7 @@ mod tests {
                 base_instructions: None,
                 persistent_instructions: None,
                 collaboration_mode_default: None,
+                paused: false,
             },
             encrypted_key: false,
             service_id: None,

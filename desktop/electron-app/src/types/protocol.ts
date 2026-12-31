@@ -2247,6 +2247,7 @@ export interface V1ModelSpec {
   output_price?: number | null;
   api_key_env?: string | null;
   stream: boolean;
+  paused?: boolean;
 }
 
 export interface V1ChatgptAccount {

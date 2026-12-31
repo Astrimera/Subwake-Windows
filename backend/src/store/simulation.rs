@@ -178,6 +178,7 @@ async fn run_seed(seed: u64) -> anyhow::Result<()> {
                     base_instructions: None,
                     persistent_instructions: None,
                     collaboration_mode_default: None,
+                    paused: false,
                 },
                 api_key: None,
                 clear_secret: false,

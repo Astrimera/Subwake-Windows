@@ -81,45 +81,75 @@ pub async fn select_model(
     id: Option<&str>,
     effort: Option<&str>,
 ) -> Result<Model> {
-    let default_id = if id.is_none() {
-        super::preferences::default_model_id(db).await?
-    } else {
-        None
-    };
-    let id = id.or(default_id.as_deref());
-    let row = match id {
+    let chosen = match id {
         Some(id) => {
-            sqlx::query_as(
+            let row = sqlx::query_as(
                 "SELECT id,spec,secret IS NOT NULL,key_epoch,service_id,approved_url FROM model_registry
              LEFT JOIN model_service_http_consents USING(service_id) WHERE id=? AND id NOT IN (SELECT model_id FROM unavailable_subscription_models)",
             )
             .bind(id)
             .fetch_optional(&mut *db)
-            .await?
+            .await?;
+            let Some(row) = row else {
+                // Never silently charge a different provider when a saved subscription
+                // model is waiting for authorization or missing from this account.
+                let pending: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM unavailable_subscription_models WHERE model_id=?1)",
+                )
+                .bind(id)
+                .fetch_one(db)
+                .await?;
+                return Err(Fault::invalid(if pending {
+                    "This ChatGPT model is unavailable. In Models & API, sign in with ChatGPT again or sync the selected account’s models."
+                } else {
+                    "choose a configured Subwake model"
+                }));
+            };
+            model(row)?
         }
         None => {
-            sqlx::query_as(AVAILABLE_MODELS)
-                .bind(1)
+            let default_id = super::preferences::default_model_id(db).await?;
+            let mut chosen: Option<Model> = None;
+            if let Some(def_id) = default_id.as_deref() {
+                if let Some(row) = sqlx::query_as(
+                    "SELECT id,spec,secret IS NOT NULL,key_epoch,service_id,approved_url FROM model_registry
+                 LEFT JOIN model_service_http_consents USING(service_id) WHERE id=? AND id NOT IN (SELECT model_id FROM unavailable_subscription_models)",
+                )
+                .bind(def_id)
                 .fetch_optional(&mut *db)
                 .await?
+                {
+                    let candidate = model(row)?;
+                    if !candidate.spec.paused {
+                        chosen = Some(candidate);
+                    }
+                }
+            }
+            if chosen.is_none() {
+                let all = select_models(&mut *db).await?;
+                if let Some(active) = all.iter().find(|m| !m.spec.paused) {
+                    chosen = Some(active.clone());
+                } else if !all.is_empty() {
+                    return Err(Fault::conflict(
+                        "All configured Subwake models are paused. Resume a model in Models & API.",
+                    ));
+                }
+            }
+            let Some(chosen) = chosen else {
+                let pending: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM unavailable_subscription_models)",
+                )
+                .fetch_one(db)
+                .await?;
+                return Err(Fault::invalid(if pending {
+                    "This ChatGPT model is unavailable. In Models & API, sign in with ChatGPT again or sync the selected account’s models."
+                } else {
+                    "choose a configured Subwake model"
+                }));
+            };
+            chosen
         }
     };
-    let Some(row) = row else {
-        // Never silently charge a different provider when a saved subscription
-        // model is waiting for authorization or missing from this account.
-        let pending: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM unavailable_subscription_models WHERE ?1 IS NULL OR model_id=?1)",
-        )
-        .bind(id)
-        .fetch_one(db)
-        .await?;
-        return Err(Fault::invalid(if pending {
-            "This ChatGPT model is unavailable. In Models & API, sign in with ChatGPT again or sync the selected account’s models."
-        } else {
-            "choose a configured Subwake model"
-        }));
-    };
-    let chosen = model(row)?;
     if let Some(level) = effort
         && !chosen.spec.efforts.iter().any(|allowed| allowed == chosen.spec.canonical_effort(level))
     {
@@ -172,7 +202,15 @@ impl Store {
         client: &reqwest::Client,
         id: &str,
     ) -> Result<super::RegistryReply> {
-        self.resolve_model_for(client, id, None).await
+        self.resolve_model_for(client, id, None, false).await
+    }
+
+    pub async fn resolve_model_for_probe(
+        &self,
+        client: &reqwest::Client,
+        id: &str,
+    ) -> Result<super::RegistryReply> {
+        self.resolve_model_for(client, id, None, true).await
     }
 
     pub(crate) async fn resolve_run_model(
@@ -180,7 +218,7 @@ impl Store {
         client: &reqwest::Client,
         run: &crate::types::Run,
     ) -> Result<super::RegistryReply> {
-        self.resolve_model_for(client, &run.model_id, Some(&run.id)).await
+        self.resolve_model_for(client, &run.model_id, Some(&run.id), false).await
     }
 
     async fn resolve_model_for(
@@ -188,8 +226,15 @@ impl Store {
         client: &reqwest::Client,
         id: &str,
         run_id: Option<&str>,
+        allow_paused: bool,
     ) -> Result<super::RegistryReply> {
         let (model, secret) = self.model_credentials(id).await?;
+        if !allow_paused && model.spec.paused {
+            return Err(Fault::conflict(format!(
+                "model '{}' is paused; resume it in Models & API or select another model",
+                model.spec.name
+            )));
+        }
         if model.spec.auth == ModelAuth::Chatgpt {
             let chatgpt = self.plan_model_access(client, run_id).await?;
             self.check_plan_selection(&chatgpt, &model).await?;
@@ -205,6 +250,35 @@ impl Store {
                 chatgpt: None,
             })
         }
+    }
+
+    pub async fn set_model_paused(&self, id: &str, paused: bool) -> Result<Model> {
+        let mut tx = self.write().await?;
+        let mut current = select_model(&mut tx, Some(id), None).await?;
+        if current.spec.paused != paused {
+            current.spec.paused = paused;
+            let spec_json = serde_json::to_string(&current.spec)?;
+            sqlx::query("UPDATE models SET spec=? WHERE id=?")
+                .bind(&spec_json)
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+            super::super::store::emit(
+                &mut tx,
+                "model.saved",
+                json!({"id": id, "paused": paused}),
+            )
+            .await?;
+        }
+        let row = sqlx::query_as(
+            "SELECT id,spec,secret IS NOT NULL,key_epoch,service_id,approved_url FROM model_registry
+             LEFT JOIN model_service_http_consents USING(service_id) WHERE id=?",
+        )
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await?;
+        self.commit(tx).await?;
+        model(row)
     }
 
     pub async fn save_model(&self, id_param: Option<&str>, input: ModelInput) -> Result<Model> {

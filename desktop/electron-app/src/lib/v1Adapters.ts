@@ -506,20 +506,23 @@ export function mapV1ModelsToConnections(
 }
 
 export function countModelProbes(models: readonly V1Model[]) {
+  const activeModels = models.filter((m) => !m.spec.paused);
   let verified = 0;
   let failed = 0;
-  for (const model of models) {
+  for (const model of activeModels) {
     if (model.last_probe?.ok === true) verified++;
     if (model.last_probe?.ok === false) failed++;
   }
-  return { configured: models.length, verified, failed, untested: models.length - verified - failed };
+  return { configured: activeModels.length, verified, failed, untested: activeModels.length - verified - failed };
 }
 
 export function mapV1ModelsToNativeList(
   models: V1Model[],
   capabilitiesByModel?: Record<string, V1ModelCapabilities>
 ): NativeModel[] {
-  return models.map((m) => {
+  return models
+    .filter((m) => !m.spec.paused)
+    .map((m) => {
     const efforts = filterModelEffortsByCapabilities(m, capabilitiesByModel?.[m.id]);
     return {
       id: m.id,

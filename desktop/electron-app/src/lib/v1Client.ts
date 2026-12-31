@@ -418,6 +418,8 @@ export const v1Api = {
   createModel: (input: V1ModelInput) => v1Call<V1Model>("POST", "/models", input),
   updateModel: (modelId: string, input: V1ModelInput) =>
     v1Call<V1Model>("PUT", `/models/${enc(modelId)}`, input),
+  setModelPaused: (modelId: string, paused: boolean) =>
+    v1Call<V1Model>("PUT", `/models/${enc(modelId)}/paused`, { paused }),
   deleteModel: (modelId: string) =>
     v1Call<{ ok: boolean }>("DELETE", `/models/${enc(modelId)}`),
   probeModel: (modelId: string) =>

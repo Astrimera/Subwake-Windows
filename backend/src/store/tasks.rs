@@ -639,7 +639,11 @@ impl Store {
         };
         // Consult specialist orchestration role bindings when task_kind is set and caller
         // did not pin an explicit model or role.
-        let models = crate::provider::registry::select_models(&mut tx).await?;
+        let models: Vec<_> = crate::provider::registry::select_models(&mut tx)
+            .await?
+            .into_iter()
+            .filter(|m| !m.spec.paused)
+            .collect();
         let routed = spec.task_kind.map(|kind| {
             crate::orchestration::resolve_task_route(
                 &orchestration,

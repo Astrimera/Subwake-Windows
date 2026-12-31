@@ -271,6 +271,9 @@ export function ModelsModal({
   const [probingModelIds, setProbingModelIds] = useState<Set<string>>(
     () => new Set()
   );
+  const [pausingModelIds, setPausingModelIds] = useState<Set<string>>(
+    () => new Set()
+  );
   const [batchProbeRunning, setBatchProbeRunning] = useState(false);
   const [batchProbeProgress, setBatchProbeProgress] =
     useState<BatchModelProbeProgress | null>(null);
@@ -690,7 +693,7 @@ export function ModelsModal({
   }, []);
 
   const handleProbeAllModels = useCallback(async () => {
-    const ids = modelFilter.visible.map((m) => m.id);
+    const ids = modelFilter.visible.filter((m) => !m.spec.paused).map((m) => m.id);
     if (ids.length === 0 || batchProbeRunning) return;
 
     batchProbeAbortRef.current?.abort();
@@ -828,6 +831,7 @@ export function ModelsModal({
           output_price: parsePrice(draft.output_price),
           api_key_env: linkedSvc ? null : draft.api_key_env.trim() || null,
           stream: sameModel ? original.stream : true,
+          paused: original?.paused || undefined,
         },
         api_key: linkedSvc ? null : draft.api_key.trim() || null,
         clear_secret: linkedSvc ? false : draft.clear_secret,
@@ -857,6 +861,43 @@ export function ModelsModal({
       }
     },
     [draft, editingId, adding, busy, models, servicesById, fetchCatalog, notifyParentRefresh, onToast, closeForm, t]
+  );
+
+  const handleTogglePauseModel = useCallback(
+    async (model: V1Model) => {
+      const nextPaused = !model.spec.paused;
+      setPausingModelIds((prev) => {
+        const next = new Set(prev);
+        next.add(model.id);
+        return next;
+      });
+      setError("");
+      try {
+        const updated = await v1Api.setModelPaused(model.id, nextPaused);
+        setModels((prev) =>
+          prev.map((item) => (item.id === model.id ? { ...item, spec: updated.spec } : item))
+        );
+        await fetchCatalog();
+        await notifyParentRefresh();
+        onToast(
+          t(nextPaused ? "v1.modelPausedToast" : "v1.modelResumedToast", {
+            name: model.spec.name,
+          }),
+          "done"
+        );
+      } catch (err) {
+        const msg = errorMessage(err);
+        setError(msg);
+        onToast(msg, "error");
+      } finally {
+        setPausingModelIds((prev) => {
+          const next = new Set(prev);
+          next.delete(model.id);
+          return next;
+        });
+      }
+    },
+    [fetchCatalog, notifyParentRefresh, onToast, t]
   );
 
   const handleDeleteModel = useCallback(
@@ -2571,6 +2612,8 @@ export function ModelsModal({
                       const isLoadingCaps = loadingCapsId === model.id;
                       const isProbingCaps = probingCapsId === model.id;
                       const features = modelFeatureKeys(model);
+                      const isPaused = Boolean(model.spec.paused);
+                      const isTogglingPause = pausingModelIds.has(model.id);
 
                       return (
                         <div
@@ -2578,7 +2621,8 @@ export function ModelsModal({
                           ref={isCardEditing ? editItemRef : undefined}
                           className={cn(
                             "cy-custom-model-item",
-                            isCardEditing && "is-editing"
+                            isCardEditing && "is-editing",
+                            isPaused && "is-paused"
                           )}
                         >
                           <div className="cy-custom-model-top">
@@ -2587,6 +2631,11 @@ export function ModelsModal({
                                 <span className="cy-custom-model-name">
                                   {model.spec.name}
                                 </span>
+                                {isPaused && (
+                                  <span className="cy-pill" data-tone="warn">
+                                    {t("v1.modelPausedBadge")}
+                                  </span>
+                                )}
                                 <span className="cy-pill cy-protocol-pill">
                                   {protocolLabel}
                                 </span>
@@ -2707,6 +2756,18 @@ export function ModelsModal({
                                 </>
                               ) : (
                                 <>
+                                  <button
+                                    type="button"
+                                    role="switch"
+                                    aria-checked={!isPaused}
+                                    aria-label={`${isPaused ? t("v1.resumeModelToggle") : t("v1.pauseModelToggle")} ${model.spec.name}`}
+                                    title={isPaused ? t("v1.resumeModelToggle") : t("v1.pauseModelToggle")}
+                                    className="cy-switch cy-switch-sm cy-model-pause-switch"
+                                    disabled={busy || isTogglingPause}
+                                    onClick={() => void handleTogglePauseModel(model)}
+                                  >
+                                    <span className="cy-switch-thumb" />
+                                  </button>
                                   <button
                                     type="button"
                                     className="cy-btn cy-btn-sm"

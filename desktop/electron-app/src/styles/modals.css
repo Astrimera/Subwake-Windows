@@ -924,6 +924,14 @@
   background: var(--tone-error-soft);
 }
 
+.cy-custom-model-item.is-paused .cy-custom-model-info {
+  opacity: 0.62;
+}
+
+.cy-custom-model-actions .cy-model-pause-switch {
+  margin-inline-end: 2px;
+}
+
 /* Batch Model Probe Progress & Per-Model Inline Error */
 .cy-probe-batch-bar {
   display: flex;
