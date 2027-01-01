@@ -30,6 +30,7 @@ import { App } from "./App";
 import { migrateRendererPreferences } from "./lib/migrateRendererPreferences";
 
 migrateRendererPreferences();
+if (window.subwake?.developmentBuild) document.title = "Subwake · 开发版";
 const rootEl = document.getElementById("root");
 if (rootEl) {
   ReactDOM.createRoot(rootEl).render(

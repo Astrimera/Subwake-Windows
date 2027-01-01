@@ -47,9 +47,24 @@ internal static class Launcher
         string packagedElectron = Path.Combine(electronAppDir, "dist-electron", "Subwake.exe");
         string localElectron = Path.Combine(electronAppDir, "node_modules", "electron", "dist", "electron.exe");
         string electronDistIndex = Path.Combine(electronAppDir, "dist", "index.html");
+        bool useLocalElectron = !isInstalledLayout && File.Exists(localElectron) && File.Exists(electronDistIndex);
         bool hasElectronBundle = isInstalledLayout
             || File.Exists(packagedElectron)
-            || (File.Exists(localElectron) && File.Exists(electronDistIndex));
+            || useLocalElectron;
+
+        // This launcher starts the backend before Electron. Match prepareDevelopmentDesktop
+        // even when Explorer inherited an installed profile or a build shell set a data dir.
+        if (!isInstalledLayout)
+        {
+            string devRoot = new DirectoryInfo(root).FullName.TrimEnd(Path.DirectorySeparatorChar) + "-Dev-Data";
+            Environment.SetEnvironmentVariable("SUBWAKE_DATA_DIR", Path.Combine(devRoot, "backend-v1"));
+            Environment.SetEnvironmentVariable("SUBWAKE_DESKTOP_PROFILE", Path.Combine(devRoot, "profile"));
+            Environment.SetEnvironmentVariable("SUBWAKE_HOME", Directory.CreateDirectory(Path.Combine(devRoot, "home")).FullName);
+            Environment.SetEnvironmentVariable("CODEX_HOME", Directory.CreateDirectory(Path.Combine(devRoot, "codex")).FullName);
+            Environment.SetEnvironmentVariable("CODEX_SQLITE_HOME", null);
+            string debug = Path.Combine(root, "backend", "target", "debug", "subwake-backend.exe");
+            Environment.SetEnvironmentVariable("SUBWAKE_BACKEND_EXE", File.Exists(debug) ? debug : null);
+        }
 
         string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
         string profile = isInstalledLayout
@@ -69,7 +84,7 @@ internal static class Launcher
 
         string desktopExe = isInstalledLayout
             ? installedElectron
-            : (File.Exists(packagedElectron) ? packagedElectron : localElectron);
+            : (useLocalElectron ? localElectron : packagedElectron);
 
         Directory.CreateDirectory(profile);
         Directory.CreateDirectory(logs);
@@ -96,7 +111,7 @@ internal static class Launcher
         start.UseShellExecute = false;
         start.CreateNoWindow = true;
         start.WorkingDirectory = isInstalledLayout ? installedAppDir : electronAppDir;
-        if (!isInstalledLayout && !File.Exists(packagedElectron))
+        if (useLocalElectron)
         {
             start.Arguments = "\"" + electronAppDir + "\" --user-data-dir=\"" + profile + "\"";
         }

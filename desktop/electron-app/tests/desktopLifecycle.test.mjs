@@ -22,7 +22,8 @@ async function desktop({ closeToTray = false, argv = [], failQuit = false, befor
   const ipcMain = Object.assign(new EventEmitter(), { handle: noop });
   const app = Object.assign(new EventEmitter(), {
     commandLine: { getSwitchValue: noop, appendSwitch: noop },
-    setAppUserModelId: noop, setName: noop, requestSingleInstanceLock: () => true,
+    isPackaged: false, setAppUserModelId: noop, setName: noop,
+    requestSingleInstanceLock() { assert.equal(this.developmentPrepared, true); return true; },
     getAppPath: () => ".", getPath: () => ".", getLocale: () => "en-US",
     whenReady: async () => {},
     quit() {
@@ -82,7 +83,11 @@ async function desktop({ closeToTray = false, argv = [], failQuit = false, befor
     },
     "./desktopLocale.cjs": locale,
     "./windowState.cjs": { loadWindowState: () => ({}), trackWindowState: noop },
-    "./windowsAppIdentity.cjs": { registerWindowsIdentity: noop, updateTaskbarProgress: noop },
+    "./windowsAppIdentity.cjs": {
+      DEV_APP_NAME: "Subwake 开发版",
+      prepareDevelopmentDesktop(app) { app.developmentPrepared = true; },
+      registerWindowsIdentity: noop, updateTaskbarProgress: noop,
+    },
     "./desktopUpdater.cjs": { DesktopUpdater: class { start() {} stop() {} status() {} } },
     "./updateReleases.cjs": { installationInfo: noop },
     "./builtinBrowser.cjs": { createBuiltinBrowserManager: () => browser },
@@ -106,7 +111,8 @@ async function desktop({ closeToTray = false, argv = [], failQuit = false, befor
     Buffer, URL, setTimeout, clearTimeout,
     require: name => modules[name] ?? (name.startsWith("node:") ? require(name) : {}),
   });
-  const click = label => tray.items.find(item => item.label === locale.desktopStrings("en-US")[label]).click();
+  const click = label => tray.items.find(item => item.label ===
+    locale.desktopStrings("en-US")[label].replace("Subwake", "Subwake 开发版")).click();
   const notifyClick = payload => {
     assert.equal(notify(payload).ok, true);
     notification.emit("click");

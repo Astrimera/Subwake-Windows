@@ -121,6 +121,20 @@
   .cy-titlebar .cy-tb-cmd-pill .cy-tb-cmd-label { display: block; flex: none; font-size: 13px; }
 }
 .cy-tb-right .cy-tb-win-btn { width: 35px; height: 32px; border-radius: 7px; }
+.cy-titlebar .cy-tb-dev-badge {
+  flex: none;
+  padding: 0 8px;
+  border: 1px solid #d99122;
+  border-radius: 6px;
+  background: #ffcf70;
+  color: #482705;
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 20px;
+  letter-spacing: .05em;
+  white-space: nowrap;
+  pointer-events: none;
+}
 .cy-titlebar .cy-tb-win-controls { margin: 0; padding: 0 0 0 7px; border-left: 1px solid var(--nav-line); }
 /* Row actions live in a portal, so menu colors belong on the theme root. */
 [data-theme="light"] {

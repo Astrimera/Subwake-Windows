@@ -2748,6 +2748,7 @@ export interface PresentedChatFilesPayload {
 }
 
 export interface SubwakeDesktopBridge {
+  readonly developmentBuild?: boolean;
   request<T = unknown>(
     path: string,
     body?: unknown,

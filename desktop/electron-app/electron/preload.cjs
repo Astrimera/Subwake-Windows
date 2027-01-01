@@ -26,6 +26,7 @@ function subscribeNavigation(channel, handler) {
 }
 
 const subwakeBridge = Object.freeze({
+  developmentBuild: typeof process !== "undefined" && process.argv.includes("--subwake-development-build"),
   request(routePath, body, options) {
     const cleanOptions =
       options && typeof options === "object"

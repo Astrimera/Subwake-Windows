@@ -882,6 +882,9 @@ export function TitleBar({
         </div>
         </ControlHost>
 
+        {window.subwake?.developmentBuild && (
+          <span className="cy-tb-dev-badge">开发版</span>
+        )}
         <div className="cy-tb-win-controls">
           <button
             type="button"

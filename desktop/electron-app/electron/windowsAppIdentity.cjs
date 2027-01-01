@@ -8,6 +8,29 @@ const { desktopStrings } = require("./desktopLocale.cjs");
 
 const APP_ID = "Subwake.Desktop";
 const APP_NAME = "Subwake";
+const DEV_APP_ID = "Subwake.Desktop.Dev";
+const DEV_APP_NAME = "Subwake 开发版";
+
+// Source launches can inherit the installed profile from the Windows environment.
+// Set both sides of the connection before locking the profile or finding a backend.
+function prepareDevelopmentDesktop(app, sourceDir, env = process.env) {
+  const checkout = path.resolve(sourceDir, "../..");
+  const root = checkout + "-Dev-Data";
+  const profile = path.join(root, "profile");
+  env.SUBWAKE_DATA_DIR = path.join(root, "backend-v1");
+  env.SUBWAKE_DESKTOP_PROFILE = profile;
+  env.SUBWAKE_HOME = path.join(root, "home");
+  env.CODEX_HOME = path.join(root, "codex");
+  delete env.CODEX_SQLITE_HOME;
+  const debug = path.join(checkout, "backend", "target", "debug", "subwake-backend.exe");
+  if (fs.existsSync(debug)) env.SUBWAKE_BACKEND_EXE = debug;
+  else delete env.SUBWAKE_BACKEND_EXE;
+  for (const dir of [profile, env.SUBWAKE_HOME, env.CODEX_HOME]) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+  app.setPath("userData", profile);
+  app.setPath("sessionData", profile);
+}
 
 // A pinned shortcut can start app/SubwakeApp.exe without going through Launcher.cs.
 // Electron scopes the Windows single-instance lock to userData. Resolve it before
@@ -89,16 +112,16 @@ async function configureInstalledWindow(win, {
   const launcher = resolveLauncher(execPath, sourceDir);
   if (!launcher) return;
 
+  const installed = path.basename(execPath).toLowerCase() === "subwakeapp.exe";
   win.setAppDetails({
-    appId: APP_ID,
+    appId: installed ? APP_ID : DEV_APP_ID,
     appIconPath: iconPath || launcher,
     relaunchCommand: `"${launcher}"`,
-    relaunchDisplayName: APP_NAME,
+    relaunchDisplayName: installed ? APP_NAME : DEV_APP_NAME,
   });
 
-  // Only repair older installations, once per launch. Development windows
-  // share the taskbar identity but must never edit installed shortcuts.
-  if (!repair || path.basename(execPath).toLowerCase() !== "subwakeapp.exe") return;
+  // Never edit installed shortcuts from a development window.
+  if (!repair || !installed) return;
   // Windows may not resolve a redirected Desktop or roaming profile. Look
   // them up independently, after the window can continue loading.
   await new Promise((resolve) => setImmediate(resolve));
@@ -156,4 +179,7 @@ function updateTaskbarProgress(win, state) {
   win.setProgressBar(downloading ? Math.max(0, Math.min(1, (state.progress || 0) / 100)) : -1);
 }
 
-module.exports = { APP_ID, APP_NAME, prepareInstalledDesktop, configureInstalledWindow, registerWindowsIdentity, updateTaskbarProgress };
+module.exports = {
+  APP_ID, APP_NAME, DEV_APP_ID, DEV_APP_NAME, prepareDevelopmentDesktop, prepareInstalledDesktop,
+  configureInstalledWindow, registerWindowsIdentity, updateTaskbarProgress,
+};

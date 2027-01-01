@@ -72,7 +72,12 @@ const {
 const { AutomationsManager } = require("./automationsManager.cjs");
 const { AccountsManager } = require("./accountsManager.cjs");
 const { createBuiltinBrowserManager } = require("./builtinBrowser.cjs");
-const { APP_ID, APP_NAME, prepareInstalledDesktop, registerWindowsIdentity, updateTaskbarProgress } = require("./windowsAppIdentity.cjs");
+const {
+  APP_ID, APP_NAME, DEV_APP_ID, DEV_APP_NAME, prepareDevelopmentDesktop, prepareInstalledDesktop,
+  registerWindowsIdentity, updateTaskbarProgress,
+} = require("./windowsAppIdentity.cjs");
+const developmentWindows = process.platform === "win32" && !app.isPackaged;
+const desktopName = developmentWindows ? DEV_APP_NAME : APP_NAME;
 
 const DEV_ORIGIN = "http://127.0.0.1:5178";
 const DIST_DIR = path.resolve(__dirname, "..", "dist");
@@ -125,7 +130,7 @@ function computeUuidV5(namespaceUuid, name) {
 // uuid.uuid5(uuid.NAMESPACE_DNS, "subwake.desktop.tray.rainbow")
 const WINDOWS_TRAY_GUID = computeUuidV5(
   UUID_NAMESPACE_DNS,
-  "subwake.desktop.tray.rainbow"
+  developmentWindows ? "subwake.desktop.tray.dev" : "subwake.desktop.tray.rainbow"
 );
 
 const ALLOWED_ROUTES = new Set([
@@ -1681,7 +1686,7 @@ function updateTrayMenu(locale, scheduled) {
   const labels = desktopStrings(locale);
   const { schedules } = labels;
   const menu = Menu.buildFromTemplate([
-    { label: labels.show, click: showMainWindow },
+    { label: labels.show.replace("Subwake", desktopName), click: showMainWindow },
     {
       label: scheduled ? `${schedules} (${scheduled})` : schedules,
       click: () => open("open-automations"),
@@ -1714,7 +1719,7 @@ function updateTrayStatus(info) {
     const locale = desktopLocale(info?.locale || app.getLocale());
     if (locale !== currentLocale) installApplicationMenu(locale);
     if (!tray || tray.isDestroyed()) return { ok: false };
-    tray.setToolTip(formatTrayTooltip(info, locale));
+    tray.setToolTip(formatTrayTooltip(info, locale).replace(/^Subwake/, desktopName));
     updateTrayMenu(locale, trayCount(info?.scheduled));
     return { ok: true };
   } catch {
@@ -1740,7 +1745,7 @@ function installSystemTray() {
     } else {
       tray = new Tray(iconPath);
     }
-    tray.setToolTip("Subwake");
+    tray.setToolTip(desktopName);
     currentTrayMenuKey = "";
     updateTrayMenu(currentLocale || desktopLocale(app.getLocale()), 0);
     tray.on("click", () => showMainWindow());
@@ -2985,6 +2990,7 @@ function createMainWindow() {
     icon: iconPath,
     webPreferences: {
       preload: path.join(__dirname, "preload.cjs"),
+      additionalArguments: app.isPackaged ? [] : ["--subwake-development-build"],
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
@@ -3209,8 +3215,9 @@ function createMainWindow() {
   }
 }
 
-app.setAppUserModelId(APP_ID);
-app.setName(APP_NAME);
+app.setAppUserModelId(developmentWindows ? DEV_APP_ID : APP_ID);
+app.setName(desktopName);
+if (developmentWindows) prepareDevelopmentDesktop(app, app.getAppPath());
 
 // Keep built-in browser tabs natively visible (`document.visibilityState === "visible"`)
 // even when covered by other windows or parked in the invisible host window.

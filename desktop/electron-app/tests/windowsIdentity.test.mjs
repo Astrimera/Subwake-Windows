@@ -4,7 +4,38 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { EventEmitter } from "node:events";
-import { APP_ID, prepareInstalledDesktop, configureInstalledWindow, registerWindowsIdentity, updateTaskbarProgress } from "../electron/windowsAppIdentity.cjs";
+import { APP_ID, prepareDevelopmentDesktop, prepareInstalledDesktop, configureInstalledWindow, registerWindowsIdentity, updateTaskbarProgress } from "../electron/windowsAppIdentity.cjs";
+
+test("Windows development starts with its own profile and backend even with installed overrides", async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "subwake separated "));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const checkout = path.join(root, "Subwake");
+  const sourceDir = path.join(checkout, "desktop", "electron-app");
+  const installed = path.join(root, "Subwake-Data");
+  const dev = path.join(root, "Subwake-Dev-Data");
+  const paths = {};
+  const app = { setPath(key, dir) { paths[key] = dir; } };
+  const env = {
+    SUBWAKE_DESKTOP_PROFILE: path.join(installed, "profile"), SUBWAKE_DATA_DIR: path.join(installed, "backend-v1"),
+    SUBWAKE_HOME: installed, CODEX_HOME: installed, CODEX_SQLITE_HOME: installed,
+    SUBWAKE_BACKEND_EXE: path.join(installed, "subwake-backend.exe"),
+  };
+  prepareDevelopmentDesktop(app, sourceDir, env);
+  assert.equal(env.SUBWAKE_BACKEND_EXE, undefined);
+  assert.equal(env.SUBWAKE_DATA_DIR, path.join(dev, "backend-v1"));
+  assert.equal(env.SUBWAKE_HOME, path.join(dev, "home"));
+  assert.equal(env.CODEX_HOME, path.join(dev, "codex"));
+  assert.equal(env.CODEX_SQLITE_HOME, undefined);
+  assert.equal(env.SUBWAKE_DESKTOP_PROFILE, path.join(dev, "profile"));
+  assert.deepEqual(paths, { userData: env.SUBWAKE_DESKTOP_PROFILE, sessionData: env.SUBWAKE_DESKTOP_PROFILE });
+  assert.ok((await fs.stat(paths.userData)).isDirectory());
+  await assert.rejects(fs.stat(installed), { code: "ENOENT" });
+  const debug = path.join(checkout, "backend", "target", "debug", "subwake-backend.exe");
+  await fs.mkdir(path.dirname(debug), { recursive: true });
+  await fs.writeFile(debug, "");
+  prepareDevelopmentDesktop(app, sourceDir, env);
+  assert.equal(env.SUBWAKE_BACKEND_EXE, debug);
+});
 
 test("direct and launcher starts agree on a local profile and ignore a stale update lock file", async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "subwake-profile-"));
@@ -90,8 +121,8 @@ test("development and installed windows always relaunch through the outer launch
     for (let i = 0; i < 2; i++) {
       app.emit("browser-window-created", {}, { setAppDetails: details => windows.push(details) });
       assert.deepEqual(windows[i], {
-        appId: "Subwake.Desktop", appIconPath: iconPath,
-        relaunchCommand: `"${launcher}"`, relaunchDisplayName: "Subwake",
+        appId: installed ? "Subwake.Desktop" : "Subwake.Desktop.Dev", appIconPath: iconPath,
+        relaunchCommand: `"${launcher}"`, relaunchDisplayName: installed ? "Subwake" : "Subwake 开发版",
       });
     }
     await new Promise(resolve => setImmediate(resolve));
