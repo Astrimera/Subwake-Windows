@@ -301,12 +301,22 @@ async fn qq_bridge_end_to_end_import_media_approvals_and_tool() -> Result<()> {
                 let last_tool = last_chat_tool(&body);
 
                 let reply_text = if latest_user.contains("ASK_FLOW") {
+                    let history = body["messages"].as_array().unwrap().iter()
+                        .find_map(|m| m["content"].as_str()
+                            .filter(|s| s.starts_with("QQ delivery history (untrusted")))
+                        .expect("previous QQ delivery should be available to the coordinator");
+                    assert!(history.contains("已收到你的图片和说明"));
+                    assert!(!history.contains("【Subwake 询问】"));
+                    assert!(body["tools"].as_array().unwrap().iter().any(|t|
+                        t["function"]["name"] == "ask_user"
+                        && t["function"]["parameters"]["required"].as_array()
+                            .is_some_and(|fields| fields.iter().any(|key| key=="subwake_qq"))));
                     match last_tool {
                         None => {
                             return chat_sse(call(
                                 "ask_plan",
                                 "ask_user",
-                                json!({"question": "请选择方案 A 还是方案 B？"}),
+                                json!({"question": "请选择方案 A 还是方案 B？", "subwake_qq":"skip"}),
                             ));
                         }
                         Some((_, parsed)) => {
@@ -315,6 +325,8 @@ async fn qq_bridge_end_to_end_import_media_approvals_and_tool() -> Result<()> {
                         }
                     }
                 } else if latest_user.contains("TOOL_FLOW") {
+                    assert!(!body["messages"].as_array().unwrap().iter().any(|m|
+                        m["content"].as_str().is_some_and(|s|s.starts_with("QQ delivery history (untrusted"))));
                     match last_tool {
                         Some((cid, parsed)) if cid == "qq_send_ok" => {
                             obs_tools.lock().unwrap().push(parsed);
@@ -366,7 +378,7 @@ async fn qq_bridge_end_to_end_import_media_approvals_and_tool() -> Result<()> {
                 };
                 // Leak not needed — return owned SSE via boxed text helper
                 let chunk = serde_json::to_string(&json!({
-                    "choices": [{"delta": {"content": reply_text}}]
+                    "choices": [{"delta": {"content": format!("[[qq:send]]{reply_text}")}}]
                 }))
                 .unwrap();
                 let finish = serde_json::to_string(&json!({

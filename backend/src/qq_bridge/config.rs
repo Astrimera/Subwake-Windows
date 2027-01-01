@@ -45,7 +45,7 @@ impl Default for QqBridgeConfig {
             auto_start: true,
             auto_launch_napcat: false,
             forward_approvals: true,
-            sync_all_replies: true,
+            sync_all_replies: false,
             qq_account: String::new(),
             allowed_users: Vec::new(),
             onebot_url: DEFAULT_ONEBOT_URL.into(),
@@ -67,7 +67,9 @@ impl QqBridgeConfig {
             auto_start: self.auto_start,
             auto_launch_napcat: self.auto_launch_napcat,
             forward_approvals: self.forward_approvals,
-            sync_all_replies: self.sync_all_replies,
+            // Kept in the wire format for older desktop clients. Only
+            // per-project bindings still offer full transcript forwarding.
+            sync_all_replies: false,
             qq_account: self.qq_account.clone(),
             allowed_users: self.allowed_users.clone(),
             onebot_url: self.onebot_url.clone(),
@@ -409,6 +411,13 @@ async fn write_config(store: &Store, cfg: &QqBridgeConfig) -> Result<QqBridgeCon
     .await?;
     if !cfg.enabled || route_changed {
         super::groups::cancel(&mut tx, None).await?;
+    }
+    // A different bot may have the same contact. Never inherit its transcript.
+    if route_changed {
+        sqlx::query("INSERT INTO qq_bridge_state(key,value,updated_at)
+                     VALUES('delivery_context_since',?1,?1)
+                     ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at")
+            .bind(ts).execute(&mut *tx).await?;
     }
     for user in &allowed_users {
         let conflict: Option<String> = sqlx::query_scalar(

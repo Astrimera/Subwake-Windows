@@ -407,6 +407,18 @@ impl Store {
         usage: Value,
         needs_follow_up: bool,
     ) -> Result<Option<i64>> {
+        self.record_classified_reply(run, item, calls, usage, needs_follow_up, None).await
+    }
+
+    pub(crate) async fn record_classified_reply(
+        &self,
+        run: &Run,
+        item: &Item,
+        calls: &[Call],
+        usage: Value,
+        needs_follow_up: bool,
+        notice: Option<&'static str>,
+    ) -> Result<Option<i64>> {
         let mut tx = self.write().await?;
         let current = require_run(&mut tx, &run.id).await?;
         if current.state != "running" || current.cancel_requested {
@@ -467,6 +479,15 @@ impl Store {
             return Ok(None);
         }
         let seq = append(&mut tx, &run.chat_id, Some(run), item).await?;
+        // Store the private hint atomically with its source. Item ignores the
+        // extra JSON property, so no new public message field or schema migration.
+        if run.chat_id == "top" && let Some(kind) = notice {
+            sqlx::query("UPDATE messages SET item=json_set(item,'$.qq_notice',?) WHERE seq=?")
+                .bind(kind)
+                .bind(seq)
+                .execute(&mut *tx)
+                .await?;
+        }
         for call in calls {
             let (public, protected) = super::secret_history::pending_call(call)?;
             sqlx::query("INSERT INTO calls(id,run_id,call,protected_arguments,state) VALUES(?,?,?,?,'pending')")

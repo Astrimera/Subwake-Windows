@@ -472,6 +472,28 @@ where
     R: FnMut(String) -> RFut + Send,
     RFut: Future<Output = Result<()>> + Send,
 {
+    generate_raw_stream_with_reset(client, store, selected, cache_key, turn_id, request, text, reasoning, || {}).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn generate_raw_stream_with_reset<F, Fut, R, RFut, OnReset>(
+    client: &reqwest::Client,
+    store: Option<&Store>,
+    selected: &RegistryReply,
+    cache_key: Option<&str>,
+    turn_id: Option<&str>,
+    request: Value,
+    text: F,
+    reasoning: R,
+    on_reset: OnReset,
+) -> Result<Reply>
+where
+    F: FnMut(String) -> Fut + Send,
+    Fut: Future<Output = Result<()>> + Send,
+    R: FnMut(String) -> RFut + Send,
+    RFut: Future<Output = Result<()>> + Send,
+    OnReset: FnMut() + Send,
+{
     let empty_files = HashMap::new();
     let prompt = Prompt {
         effort: None,
@@ -484,7 +506,7 @@ where
         tools: &[],
     };
     let client = effective_client(client, &selected.model.spec.endpoint()?)?;
-    execute_stream_request(&client, store, selected, &prompt, request, text, reasoning, || {}).await
+    execute_stream_request(&client, store, selected, &prompt, request, text, reasoning, on_reset).await
 }
 
 pub async fn generate_stream<F, Fut, R, RFut>(
@@ -501,7 +523,7 @@ where
     R: FnMut(String) -> RFut + Send,
     RFut: Future<Output = Result<()>> + Send,
 {
-    generate_stream_with_reset(client, store, selected, prompt, text, reasoning, || {}).await
+    generate_stream_with_reset(client, store, selected, prompt, |_| {}, text, reasoning, || {}).await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -510,6 +532,7 @@ pub async fn generate_stream_with_reset<F, Fut, R, RFut, OnReset>(
     store: Option<&Store>,
     selected: &RegistryReply,
     prompt: Prompt<'_>,
+    configure: impl FnOnce(&mut Value) + Send,
     text: F,
     reasoning: R,
     on_reset: OnReset,
@@ -522,7 +545,7 @@ where
     OnReset: FnMut() + Send,
 {
     let binding = model_binding(selected)?;
-    let request = requests::request(
+    let mut request = requests::request(
         selected,
         &binding,
         prompt.effort,
@@ -533,6 +556,7 @@ where
         prompt.files,
         prompt.tools,
     );
+    configure(&mut request);
     let client = effective_client(client, &selected.model.spec.endpoint()?)?;
     execute_stream_request(
         &client,

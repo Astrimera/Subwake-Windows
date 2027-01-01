@@ -161,7 +161,6 @@ interface DraftForm {
   auto_start: boolean;
   auto_launch_napcat: boolean;
   forward_approvals: boolean;
-  sync_all_replies: boolean;
 }
 
 function formFromConfig(cfg: QqBridgeConfigView): DraftForm {
@@ -177,7 +176,6 @@ function formFromConfig(cfg: QqBridgeConfigView): DraftForm {
     auto_start: Boolean(cfg.auto_start),
     auto_launch_napcat: Boolean(cfg.auto_launch_napcat),
     forward_approvals: Boolean(cfg.forward_approvals),
-    sync_all_replies: Boolean(cfg.sync_all_replies),
   };
 }
 
@@ -457,7 +455,6 @@ export function QqBridgePanel({ active = true, developerMode = false, onNotify }
       payload.auto_start = form.auto_start;
       payload.auto_launch_napcat = form.auto_launch_napcat;
       payload.forward_approvals = form.forward_approvals;
-      payload.sync_all_replies = form.sync_all_replies;
 
       if (regenerateSecrets) {
         payload.regenerate_secrets = true;
@@ -1775,21 +1772,14 @@ export function QqBridgePanel({ active = true, developerMode = false, onNotify }
                 </span>
               </label>
 
-              <label className="cy-cu-policy-toggle">
-                <input
-                  type="checkbox"
-                  checked={form.sync_all_replies}
-                  onChange={(e) => updateField("sync_all_replies", e.target.checked)}
-                />
-                <span className="cy-cu-policy-copy">
-                  <strong>{zh ? "同步顶层总控全部回复到 QQ" : "Mirror all Coordinator replies"}</strong>
+              <div className="cy-cu-policy-copy">
+                  <strong>{zh ? "总控回复" : "Coordinator replies"}</strong>
                   <span>
                     {zh
-                      ? "关闭后仅转发由 QQ 发起的对话与后台定时/派工汇报。"
-                      : "When off, only QQ-initiated runs and async wakeups are sent."}
+                      ? "QQ 发起的对话由总控在回复时决定是否推送，优先发送首次回应、具体方案、重要变化和结论。未标记推送的普通回复和桌面发起的对话只留在桌面。需要你回答的问询和主动提醒仍可发到 QQ。"
+                      : "For QQ requests, the Coordinator decides what to send as it replies, prioritizing acknowledgments, plans, key changes and results. Unmarked replies and ordinary replies to desktop requests stay on desktop. Questions and proactive alerts can still reach you on QQ."}
                   </span>
-                </span>
-              </label>
+              </div>
             </div>
 
             <div className="cy-qq-form-footer">

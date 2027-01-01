@@ -244,7 +244,7 @@ async fn local_commitments_never_enter_notice_approval_or_qq_queues() -> anyhow:
     .await?;
     let cfg = load_config(&store).await?;
 
-    // Both routes mirror all replies. The collector must advance past local
+    // A QQ request must get its reply. The collector must advance past local
     // messages even while a scheduled run is waiting for desktop approval.
     for (id, chat, wakeup) in [
         (
@@ -275,6 +275,11 @@ async fn local_commitments_never_enter_notice_approval_or_qq_queues() -> anyhow:
             .execute(&store.pool)
             .await?;
     }
+    sqlx::query("UPDATE runs SET request_key='qq:ordinary' WHERE id='ordinary'")
+        .execute(&store.pool).await?;
+    sqlx::query("UPDATE messages SET item=json_set(item,'$.qq_notice','send') WHERE run_id IN ('ordinary','local','child')")
+        .execute(&store.pool).await?;
+    state_set(&store, "run_target:ordinary", owner).await?;
     // An obsolete dispatch remains local even after its owner has closed.
     sqlx::query("INSERT INTO commitments(id,kind,origin_input_seq,origin_message_seq,part_key,title,state,created_at,updated_at)
                  VALUES('task','work',1,1,'part','Delivery','closed',1,1)")
@@ -509,7 +514,7 @@ async fn collect_top_replies_forwards_scheduled_followup_in_waiting_workers_with
         provider_items: Vec::new(),
     })
     .unwrap();
-    sqlx::query("INSERT INTO messages(chat_id,run_id,item,created_at) VALUES('top',?,?,?)")
+    sqlx::query("INSERT INTO messages(chat_id,run_id,item,created_at) VALUES('top',?,json_set(?,'$.qq_notice','send'),?)")
         .bind(run_id)
         .bind(&msg_item)
         .bind(ts)

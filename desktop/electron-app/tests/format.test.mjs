@@ -114,7 +114,7 @@ it("groups manager and worker tasks by assignment, retaining independent direct 
   assert.deepEqual(tree[1].children[0].dependencyTitles, ["Direct"]);
 });
 
-it("keeps internal delegation reports, system context updates, and empty tool calls out of the supervisor transcript while showing every non-empty assistant reply consistently with QQ", () => {
+it("keeps internal reports, system updates and empty tool calls out of the desktop transcript while retaining progress filtered from QQ", () => {
   const notice = { type: "notice", text: "下属回报 · 核验文件 · 已回报\n已验证。\n任务 t1 · 对话 child · 执行 r1 · 消息 23" };
   const sysNotice = { type: "notice", text: "<system_context_update>\n[active_plan]\n1. [completed] check\n</system_context_update>" };
   const messages = [

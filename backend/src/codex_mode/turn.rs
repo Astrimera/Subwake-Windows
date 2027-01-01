@@ -85,6 +85,7 @@ struct PreparedTurnContext {
     configured_binding: String,
     binding: String,
     qq_bridge_enabled: bool,
+    classify_qq: bool,
     tools_enabled: bool,
     project_chat_tools: Vec<crate::provider::Definition>,
 }
@@ -462,6 +463,7 @@ impl Service {
         .await?;
         let qq_hint = crate::qq_bridge::prompt_hint_for_chat(&self.store, &chat.id).await;
         let qq_bridge_enabled = tools_enabled && !qq_hint.is_empty();
+        let classify_qq = chat.id == "top" && !qq_hint.is_empty();
         if qq_bridge_enabled {
             subwake_dev_parts.push(qq_hint.trim().to_owned());
         }
@@ -558,6 +560,7 @@ impl Service {
             configured_binding: profile.binding,
             binding,
             qq_bridge_enabled,
+            classify_qq,
             tools_enabled,
             project_chat_tools,
         })
@@ -586,6 +589,14 @@ impl Service {
             wire_input.insert(at, json!({"type":"message","role":"developer",
                 "content":[{"type":"input_text","text":text}]}));
         }
+        // Keep the format next to the live input even after compaction or a
+        // worker wake-up. It must never become part of the saved transcript.
+        let classify_qq = prep.classify_qq;
+        if classify_qq {
+            let at = wire_input.iter().rposition(|v| v["role"] == "user").unwrap_or(wire_input.len());
+            wire_input.insert(at, json!({"type":"message","role":"developer",
+                "content":[{"type":"input_text","text":crate::qq_bridge::notice::REMINDER}]}));
+        }
         let effective_effort = run
             .effort
             .as_deref()
@@ -608,7 +619,8 @@ impl Service {
         if !self.store.begin_model(run).await? {
             return Ok(());
         }
-        let reply = match provider::generate_raw_stream(
+        let notice_stream = std::sync::Mutex::new(crate::qq_bridge::notice::Stream::default());
+        let mut reply = match provider::generate_raw_stream_with_reset(
             &self.client,
             Some(&self.store),
             &prep.selected,
@@ -616,6 +628,13 @@ impl Service {
             Some(run.id.as_str()),
             request,
             |delta| {
+                let delta = if classify_qq {
+                    let Some(chunk) = notice_stream.lock().unwrap_or_else(|e| e.into_inner()).push(delta)
+                    else { return std::future::ready(Ok(())); };
+                    chunk
+                } else {
+                    delta
+                };
                 self.store.emit_ephemeral(
                     run,
                     "model.delta",
@@ -631,6 +650,7 @@ impl Service {
                 );
                 std::future::ready(Ok(()))
             },
+            || *notice_stream.lock().unwrap_or_else(|e| e.into_inner()) = Default::default(),
         )
         .await {
             Ok(reply) => reply,
@@ -648,6 +668,7 @@ impl Service {
             return Err(Fault::upstream("model returned tool calls when tools were disabled"));
         }
         // Replay only the redacted, committed history on the next iteration.
+        let notice = classify_qq.then(|| crate::qq_bridge::notice::extract(&mut reply.text)).flatten();
         let needs_follow_up = reply.count_continuation(consecutive_continuations);
         if needs_follow_up {
             tracing::debug!(run = %run.id, step, consecutive = *consecutive_continuations,
@@ -660,12 +681,13 @@ impl Service {
             provider_items: reply.provider_items,
         };
         let reply_seq = self.store
-            .record_reply_with_continuation(
+            .record_classified_reply(
                 run,
                 &assistant_item,
                 &reply.calls,
                 usage.clone(),
                 needs_follow_up,
+                notice,
             )
             .await?;
         session_arc.lock().await.context.pending_usage = reply_seq.map(|seq| (seq, usage));

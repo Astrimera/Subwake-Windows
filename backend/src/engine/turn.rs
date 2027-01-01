@@ -513,7 +513,15 @@ impl Service {
             instructions.push_str(&crate::store::persistent::instructions(
                 &selected.model.spec, tools_for_model.iter().any(|d| d.name == "sleep")));
         }
-        let definitions = serde_json::to_vec(tools_for_model)?.len();
+        let classify_qq = chat.id == "top" && !frozen.qq_hint.is_empty();
+        let delivery = if classify_qq {
+            Some(crate::qq_bridge::notice::Delivery::new(&self.store, &run.id, &selected, tools_for_model).await)
+        } else {
+            None
+        };
+        let structured = delivery.as_ref().is_some_and(|d| d.structured);
+        let definitions = serde_json::to_vec(tools_for_model)?.len()
+            + delivery.as_ref().map_or(0, |d| d.bytes());
         let calibration = super::context::calibration::profile(&chat.id, &selected.model.id);
         let bpt = calibration.bytes_per_token();
         let window = super::context::calibration::tokens_to_bytes(
@@ -593,7 +601,9 @@ impl Service {
             .await?;
         let is_scheduled =
             crate::store::responsibilities::is_scheduled_wakeup_cause(run.wakeup_cause.as_deref());
-        let delta_probe = Arc::new(std::sync::Mutex::new((String::new(), false)));
+        let delta_probe = Arc::new(std::sync::Mutex::new((
+            String::new(), false, crate::qq_bridge::notice::Stream::new(structured),
+        )));
         let reset_probe = delta_probe.clone();
         let response = match provider::generate_stream_with_reset(
             &self.client,
@@ -613,9 +623,21 @@ impl Service {
                 files: &files,
                 tools: tools_for_model,
             },
+            |request| {
+                if let Some(delivery) = &delivery {
+                    delivery.apply(request);
+                }
+            },
             |delta| {
                 let probe = delta_probe.clone();
                 async move {
+                    let delta = if classify_qq {
+                        let Some(chunk) = probe.lock().unwrap_or_else(|e| e.into_inner()).2.push(delta)
+                        else { return Ok(()); };
+                        chunk
+                    } else {
+                        delta
+                    };
                     if is_scheduled {
                         let emit_chunk = {
                             let mut guard = probe.lock().unwrap_or_else(|e| e.into_inner());
@@ -663,6 +685,7 @@ impl Service {
                 let mut guard = reset_probe.lock().unwrap_or_else(|e| e.into_inner());
                 guard.0.clear();
                 guard.1 = false;
+                guard.2 = crate::qq_bridge::notice::Stream::new(structured);
             },
         )
         .await
@@ -704,6 +727,8 @@ impl Service {
             bytes_per_token = calibrated_bpt,
             "Subwake model context metrics"
         );
+        let mut response = response;
+        let notice = delivery.as_ref().and_then(|d| d.finish(&mut response));
         let needs_follow_up = response.count_continuation(consecutive_continuations);
         let calls = response.calls;
         if !calls.is_empty()
@@ -735,7 +760,7 @@ impl Service {
             provider_items: response.provider_items,
         };
         self.store
-            .record_reply_with_continuation(run, &item, &calls, response.usage, needs_follow_up)
+            .record_classified_reply(run, &item, &calls, response.usage, needs_follow_up, notice)
             .await?;
         provider::check_continuation_limit(*consecutive_continuations)
     }

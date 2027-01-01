@@ -45,6 +45,7 @@ use tokio_util::sync::CancellationToken;
 mod native_tests;
 mod history;
 mod reconnect;
+mod top_replies;
 use reconnect::{NativeLogin, NativeReconnect};
 
 const EVENT_BODY_LIMIT: usize = 1024 * 1024;
@@ -1777,47 +1778,14 @@ impl QqBridge {
 
         let mut last_seq = watermark;
         for msg in messages {
-            if let Some(rid) = msg.run_id.as_deref() {
-                let run_meta: Option<(String, i64, Option<String>)> =
-                    sqlx::query_as("SELECT state, silent, wakeup_cause FROM runs WHERE id = ?")
-                        .bind(rid)
-                        .fetch_optional(&store.pool)
-                        .await?;
-                if let Some((state, silent, wakeup_cause)) = run_meta {
-                    if silent != 0 || store.local_delivery_only(rid).await? {
-                        last_seq = msg.seq;
-                        continue;
-                    }
-                    if crate::store::responsibilities::is_scheduled_wakeup_cause(
-                        wakeup_cause.as_deref(),
-                    ) && !matches!(
-                        state.as_str(),
-                        "succeeded"
-                            | "failed"
-                            | "cancelled"
-                            | "waiting_approval"
-                            | "waiting_workers"
-                            | "needs_recovery"
-                    ) {
-                        // Wait until the active scheduled step yields or finishes so silent heartbeats never leak intermediate text.
-                        break;
-                    }
-                }
+            let reply = top_replies::select(store, &msg).await?;
+            if matches!(reply, top_replies::Decision::Wait) {
+                break;
             }
             last_seq = msg.seq;
-            let Item::Assistant { text, .. } = msg.item else {
+            let top_replies::Decision::Send { key, text } = reply else {
                 continue;
             };
-            if text.trim().is_empty() || crate::store::responsibilities::is_silent_reply(&text) {
-                continue;
-            }
-            if !cfg.sync_all_replies
-                && !self
-                    .should_forward_when_selective(store, msg.run_id.as_deref())
-                    .await?
-            {
-                continue;
-            }
             let target_user = self
                 .target_for_run(store, cfg, msg.run_id.as_deref())
                 .await?;
@@ -1826,11 +1794,11 @@ impl QqBridge {
             };
 
             // Reply text has no tool approval. Only explicit qq_bridge calls may spool a file.
-            let drafts: Vec<_> = chunk_text(&mirrored_reply_text(&text), MAX_TEXT_CHUNK_CHARS)
+            let drafts: Vec<_> = chunk_text(&text, MAX_TEXT_CHUNK_CHARS)
                 .into_iter()
                 .enumerate()
                 .map(|(idx, chunk)| OutgoingDraft {
-                    dedup_key: format!("top_msg:{}:part:{idx}", msg.seq),
+                    dedup_key: format!("{key}:part:{idx}"),
                     qq_user: qq_user.clone(),
                     kind: "text".into(),
                     text_content: Some(chunk),
@@ -1944,37 +1912,6 @@ impl QqBridge {
             }
         }
         Ok(())
-    }
-
-    async fn should_forward_when_selective(
-        &self,
-        store: &Store,
-        run_id: Option<&str>,
-    ) -> Result<bool> {
-        let Some(rid) = run_id else {
-            return Ok(false);
-        };
-        if state_get(store, &format!("run_target:{rid}"))
-            .await?
-            .is_some()
-        {
-            return Ok(true);
-        }
-        let req_key: Option<String> =
-            sqlx::query_scalar("SELECT request_key FROM runs WHERE id = ?")
-                .bind(rid)
-                .fetch_optional(&store.pool)
-                .await?;
-        if req_key.as_deref().is_some_and(|k| k.starts_with("qq:")) {
-            return Ok(true);
-        }
-        let has_system_input: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM inputs WHERE run_id = ? AND user_authored = 0)",
-        )
-        .bind(rid)
-        .fetch_one(&store.pool)
-        .await?;
-        Ok(has_system_input)
     }
 
     async fn target_for_run(

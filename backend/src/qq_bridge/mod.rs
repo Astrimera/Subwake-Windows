@@ -5,6 +5,7 @@ pub(crate) mod groups;
 mod inbox;
 pub(crate) mod media;
 mod native;
+pub(crate) mod notice;
 pub(crate) mod napcat;
 pub(crate) mod onebot;
 pub(crate) mod runtime;
@@ -47,7 +48,7 @@ pub(crate) fn codex_wire_spec() -> Value {
 pub(crate) fn definition() -> Definition {
     Definition {
         name: TOOL.into(),
-        description: "Interact with Subwake's built-in QQ Bridge. Normal replies in a QQ-bridged chat are mirrored back to its authorized QQ user(s) automatically when the bridge is active. Use this tool to inspect bridge status or proactively push messages, images, or files to an authorized QQ user for the current chat. In a project chat bound to specific QQ user(s), sending is strictly restricted to that chat's bound QQ user(s) and that project's workspace root or the bridge outbox.".into(),
+        description: "Interact with Subwake's built-in QQ Bridge. The bridge automatically forwards key Coordinator replies and linked chat replies to authorized QQ users. Use this tool to inspect bridge status or explicitly send a requested message, image, or file. Avoid duplicating automatic replies or sending routine progress. In a project chat bound to specific QQ user(s), sending is strictly restricted to that chat's bound QQ user(s) and that project's workspace root or the bridge outbox.".into(),
         parameters: json!({
             "type": "object",
             "additionalProperties": false,
@@ -224,8 +225,8 @@ pub(crate) async fn prompt_hint_for_chat(store: &Store, chat_id: &str) -> String
             return String::new();
         }
         return format!(
-            "\n<qq_bridge>\nQQ Coordinator Bridge is ENABLED. Messages prefixed with `[QQ ...]` arrive from the user's QQ private chat, and your replies in this global chat are forwarded back to QQ automatically. For images and files, call the qq_bridge tool with send_image or send_file and the intended recipient. Plain text and Markdown links never attach a local file. Allowed roots for approved sends include the bridge outbox at {}, registered project roots, and configured send_roots.\n</qq_bridge>",
-            outbox.display()
+            "\n<qq_bridge>\nQQ Coordinator Bridge is ENABLED. Messages prefixed with `[QQ ...]` arrive from the user's QQ private chat. You choose which replies to forward. Ordinary desktop replies stay local. For multi-step requests give a brief natural acknowledgment. Include the solution when already known. Answer simple questions directly. Routine progress stays on the desktop. Use ask_user for a decision or missing information and avoid repeating the question in commentary. Make the final reply concise and self-contained. Never use send_message to echo replies or relay routine progress. For images and files, call the qq_bridge tool with send_image or send_file and the intended recipient. Plain text and Markdown links never attach a local file. Allowed roots for approved sends include the bridge outbox at {}, registered project roots, and configured send_roots.\n{}\n</qq_bridge>",
+            outbox.display(), notice::INSTRUCTIONS
         );
     }
     let Ok(bindings) = config::list_bindings_for_chat(store, chat_id).await else {
