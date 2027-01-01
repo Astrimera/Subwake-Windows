@@ -47,6 +47,7 @@ const V1_ROUTE_RULES = [
   { pattern: /^\/intensity-settings$/, methods: new Set(["GET", "PUT"]) },
   { pattern: /^\/orchestration-settings$/, methods: new Set(["GET", "PUT"]) },
   { pattern: /^\/agent-architecture$/, methods: new Set(["GET", "PUT"]) },
+  { pattern: /^\/cache-guard-settings$/, methods: new Set(["GET", "PUT"]) },
   { pattern: /^\/prompt-injection$/, methods: new Set(["GET", "PUT"]) },
   { pattern: /^\/prompt-injection\/import-codex-agents$/, methods: new Set(["POST"]) },
   { pattern: /^\/developer-mode$/, methods: new Set(["GET", "PUT"]) },
